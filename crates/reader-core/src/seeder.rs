@@ -94,7 +94,19 @@ impl RollingCacheManager {
         budget_bytes: u64,
         seeding_enabled: bool,
     ) -> Result<Self, ReaderCoreError> {
-        let cache_dir = data_dir.join("books");
+        Self::open_with_books_dir(data_dir, None, budget_bytes, seeding_enabled)
+    }
+
+    pub fn open_with_books_dir(
+        data_dir: &Path,
+        books_dir_override: Option<&Path>,
+        budget_bytes: u64,
+        seeding_enabled: bool,
+    ) -> Result<Self, ReaderCoreError> {
+        let cache_dir = books_dir_override
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| data_dir.join("books"));
         let torrents_dir = data_dir.join("hot_torrents");
         fs::create_dir_all(&cache_dir)?;
         fs::create_dir_all(&torrents_dir)?;
@@ -131,6 +143,88 @@ impl RollingCacheManager {
             budget_bytes,
             seeding_enabled,
         })
+    }
+
+    pub fn books_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// Updates the default storage directory for newly downloaded books and optionally moves all
+    /// currently cached books into the new folder (with cross-drive copy/remove fallback and clean
+    /// Hot-tier BitTorrent v2 seed re-attachment).
+    pub fn set_books_dir(
+        &mut self,
+        new_dir: &Path,
+        migrate_existing: bool,
+        session: &LibtorrentSession,
+    ) -> Result<usize, ReaderCoreError> {
+        if new_dir.as_os_str().is_empty() {
+            return Err(ReaderCoreError::InvalidRequest(
+                "books storage directory cannot be empty".into(),
+            ));
+        }
+        fs::create_dir_all(new_dir)?;
+        verify_writable_directory(new_dir)?;
+
+        self.cache_dir = new_dir.to_path_buf();
+        let mut moved = 0usize;
+
+        if migrate_existing {
+            let keys: Vec<String> = self.books.keys().cloned().collect();
+            for sha in keys {
+                let Some(entry) = self.books.get(&sha) else {
+                    continue;
+                };
+                if !entry.file_path.is_file() {
+                    continue;
+                }
+                let file_name = match entry.file_path.file_name() {
+                    Some(n) => n.to_owned(),
+                    None => continue,
+                };
+                let target_dir = self.cache_dir.join(&sha[..2]).join(&sha);
+                let target_path = target_dir.join(&file_name);
+                if entry.file_path == target_path {
+                    continue;
+                }
+
+                // Detach active libtorrent seed handle first so Windows doesn't lock the file.
+                if let Some(hid) = self.seed_handles.remove(&sha) {
+                    let _ = session.remove_torrent(hid, false);
+                }
+
+                fs::create_dir_all(&target_dir)?;
+                let old_path = entry.file_path.clone();
+                let old_parent = old_path.parent().map(Path::to_path_buf);
+                move_file_cross_device(&old_path, &target_path)?;
+                if let Some(parent) = old_parent {
+                    let _ = fs::remove_dir(&parent);
+                }
+
+                if let Some(entry_mut) = self.books.get_mut(&sha) {
+                    entry_mut.file_path = target_path;
+                    entry_mut.seeding_active = false;
+                    if self.seeding_enabled {
+                        if let Some(ref tp) = entry_mut.v2_torrent_path {
+                            if let Ok(tbytes) = fs::read(tp) {
+                                if let Ok(hid) = session
+                                    .add_torrent_bytes(&tbytes, &target_dir, true, false, false)
+                                {
+                                    self.seed_handles.insert(sha.clone(), hid);
+                                    entry_mut.seeding_active = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                moved += 1;
+            }
+            if moved > 0 {
+                self.save_index()?;
+            }
+        }
+
+        Ok(moved)
     }
 
     pub fn set_policy(&mut self, budget_bytes: u64, seeding_enabled: bool, session: &LibtorrentSession) -> Result<Vec<String>, ReaderCoreError> {
@@ -456,6 +550,24 @@ impl RollingCacheManager {
     }
 }
 
+fn verify_writable_directory(dir: &Path) -> Result<(), ReaderCoreError> {
+    let probe = dir.join(format!(".raivo_write_probe_{}", std::process::id()));
+    fs::write(&probe, b"ok")?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+fn move_file_cross_device(src: &Path, dst: &Path) -> Result<(), ReaderCoreError> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            fs::remove_file(src)?;
+            Ok(())
+        }
+    }
+}
+
 fn choose_piece_size(size: u64) -> i32 {
     if size <= 256 * 1024 {
         16_384
@@ -550,5 +662,45 @@ mod tests {
         assert!(mgr.get(&e2.file_sha256).is_none(), "oldest unpinned book must be evicted");
         assert!(mgr.get(&e3.file_sha256).is_some());
         assert!(mgr.summary(&session).used_bytes <= 85_000);
+    }
+
+    #[test]
+    fn custom_books_storage_dir_and_cross_folder_migration_preserves_books_and_seeds() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("app_data");
+        let custom_dir = tmp.path().join("external_books_drive");
+        let session = LibtorrentSession::new(&loopback_session_config()).unwrap();
+
+        let mut mgr = RollingCacheManager::open(&data_dir, 10 * 1024 * 1024, true).unwrap();
+        let payload = b"%PDF-1.4\nhello custom storage world\n%%EOF".to_vec();
+        let (entry, _) = mgr
+            .store_and_promote(
+                &payload,
+                Some("W-CUSTOM-1".into()),
+                "Storage Test PDF".into(),
+                Some("Tester".into()),
+                "pdf".into(),
+                Some("en".into()),
+                Some(2026),
+                "local-import".into(),
+                vec![],
+                &session,
+            )
+            .unwrap();
+        assert!(entry.file_path.starts_with(data_dir.join("books")));
+
+        let moved = mgr.set_books_dir(&custom_dir, true, &session).unwrap();
+        assert_eq!(moved, 1);
+        let updated = mgr.get(&entry.file_sha256).unwrap();
+        assert!(updated.file_path.starts_with(&custom_dir));
+        assert_eq!(fs::read(&updated.file_path).unwrap(), payload);
+
+        // Re-opening RollingCacheManager with custom_dir preserves the migrated book!
+        drop(mgr);
+        let reopened =
+            RollingCacheManager::open_with_books_dir(&data_dir, Some(&custom_dir), 10 * 1024 * 1024, true)
+                .unwrap();
+        assert_eq!(reopened.books_dir(), custom_dir.as_path());
+        assert!(reopened.get(&entry.file_sha256).is_some());
     }
 }

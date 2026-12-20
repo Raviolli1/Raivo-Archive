@@ -15,12 +15,13 @@ pub mod engine;
 pub mod epub;
 pub mod error;
 pub mod seeder;
+pub mod updater;
 pub mod wifi_sync;
 
 pub use config::{ReaderSettings, DEFAULT_ROLLING_CACHE_BYTES, DEFAULT_UPLOAD_LIMIT_KBPS};
 pub use engine::{
     AppStatusSnapshot, CuratorSyncStatus, CuratorSyncSummary, DownloadJob, DownloadRequest,
-    DownloadState, PackImportReport, ReaderEngine, ReaderSearchRequest,
+    DownloadState, PackImportReport, ReaderEngine, ReaderSearchRequest, StorageLocationUpdate,
 };
 pub use epub::{
     build_minimal_epub_bytes, parse_epub_bytes, parse_epub_file, sanitize_reader_html, EpubChapter,
@@ -28,4 +29,9 @@ pub use epub::{
 };
 pub use error::ReaderCoreError;
 pub use seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
+pub use updater::{
+    check_latest_github_release, download_and_verify_update, is_newer_version, parse_semver,
+    parse_sha256sums, DownloadedUpdate, UpdateCheckResult, DEFAULT_RELEASES_API_URL,
+    DEFAULT_RELEASES_PAGE_URL,
+};
 pub use wifi_sync::{WifiSyncServer, WifiSyncStatus};

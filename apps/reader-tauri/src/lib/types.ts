@@ -127,6 +127,7 @@ export interface ReaderSettings {
   download_rate_limit_kbps: number;
   background_seeding_enabled: boolean;
   privacy_transport: PrivacyTransport;
+  books_storage_dir: string | null;
   offline_sqlite_path: string | null;
   wifi_sync_port: number;
   wifi_sync_require_pin: boolean;
@@ -144,7 +145,9 @@ export interface WifiSyncStatus {
 }
 
 export interface AppStatusSnapshot {
+  app_version: string;
   data_dir: string;
+  effective_books_dir: string;
   libtorrent_version: string;
   listen_port: number;
   settings: ReaderSettings;
@@ -303,4 +306,35 @@ export interface StarterCatalogInfo {
   pack_url: string;
   already_subscribed: boolean;
 }
+
+export interface StorageLocationUpdate {
+  effective_books_dir: string;
+  is_custom: boolean;
+  books_moved: number;
+  status: AppStatusSnapshot;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string;
+  published_at: string | null;
+  installer_asset_name: string | null;
+  installer_download_url: string | null;
+  installer_size_bytes: number | null;
+  checksums_url: string | null;
+  direct_install_supported: boolean;
+  checked_at: number;
+}
+
+export interface UpdateInstallOutcome {
+  mode: 'windows_msi_launched' | 'opened_release_page' | string;
+  message: string;
+  installer_path: string | null;
+  sha256_hex: string | null;
+}
+
 

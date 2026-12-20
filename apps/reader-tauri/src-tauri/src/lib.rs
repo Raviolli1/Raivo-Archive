@@ -19,13 +19,15 @@ use manifest::{
 use reader_core::{
     build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, CuratorSyncSummary, DownloadJob,
     DownloadRequest, PackImportReport, ParsedEpubBook, ReaderEngine, ReaderSearchRequest,
-    ReaderSettings, ReadingProgress, WifiSyncStatus,
+    ReaderSettings, ReadingProgress, StorageLocationUpdate, UpdateCheckResult, WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tantivy_p2p_vfs::CatalogDocument;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_deep_link::DeepLinkExt;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tauri_plugin_dialog::DialogExt;
 
 /// Opt-in, 1-click removable Public-Domain Starter Catalog (Project Gutenberg + arXiv STEM).
 pub const STARTER_CATALOG_ALIAS: &str = "Raivo Public-Domain Starter";
@@ -512,6 +514,215 @@ async fn update_settings(
     .map_err(|e| e.to_string())?
 }
 
+/// Outcome returned after launching a verified installer update or opening the GitHub Release page.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInstallOutcome {
+    pub mode: String,
+    pub message: String,
+    pub installer_path: Option<PathBuf>,
+    pub sha256_hex: Option<String>,
+}
+
+#[tauri::command]
+async fn set_books_storage_dir(
+    state: State<'_, AppState>,
+    new_dir: Option<String>,
+    migrate_existing: bool,
+) -> Result<StorageLocationUpdate, String> {
+    let engine = Arc::clone(&state.engine);
+    let parsed = new_dir
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .set_books_storage_dir(parsed, migrate_existing)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn pick_books_storage_folder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let current = state.engine.effective_books_dir();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut builder = app
+                .dialog()
+                .file()
+                .set_title("Choose Default Folder for Downloaded Books");
+            if current.is_dir() {
+                builder = builder.set_directory(&current);
+            }
+            let picked = builder.blocking_pick_folder();
+            Ok(picked.and_then(|fp| {
+                fp.into_path()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, state);
+        Err("Folder picker is only available on desktop platforms.".into())
+    }
+}
+
+#[tauri::command]
+fn open_books_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.engine.effective_books_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    open_local_directory(&dir)
+}
+
+#[tauri::command]
+async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.check_for_updates(None).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn install_latest_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    update: UpdateCheckResult,
+) -> Result<UpdateInstallOutcome, String> {
+    #[cfg(target_os = "windows")]
+    if update.direct_install_supported {
+        let engine = Arc::clone(&state.engine);
+        let check_clone = update.clone();
+        let downloaded = tauri::async_runtime::spawn_blocking(move || {
+            engine
+                .download_update(&check_clone)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        std::process::Command::new("msiexec.exe")
+            .arg("/i")
+            .arg(&downloaded.installer_path)
+            .spawn()
+            .map_err(|e| format!("failed to launch Windows MSI installer: {e}"))?;
+
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            app_handle.exit(0);
+        });
+
+        let verified_note = if downloaded.checksum_verified {
+            "SHA-256 verified against SHA256SUMS.txt"
+        } else {
+            "downloaded from GitHub Releases"
+        };
+        return Ok(UpdateInstallOutcome {
+            mode: "windows_msi_launched".to_owned(),
+            message: format!(
+                "Launched Raivo Archive v{} installer ({verified_note}). Closing app so Windows Installer can upgrade in place…",
+                downloaded.version
+            ),
+            installer_path: Some(downloaded.installer_path),
+            sha256_hex: Some(downloaded.sha256_hex),
+        });
+    }
+
+    let _ = (app, state);
+    open_allowed_release_url(&update.release_url)?;
+    Ok(UpdateInstallOutcome {
+        mode: "opened_release_page".to_owned(),
+        message: format!(
+            "Opened GitHub Release {} in your browser.",
+            update.latest_tag
+        ),
+        installer_path: None,
+        sha256_hex: None,
+    })
+}
+
+#[tauri::command]
+fn open_release_page(url: String) -> Result<(), String> {
+    open_allowed_release_url(&url)
+}
+
+fn open_allowed_release_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let allowed_prefix = trimmed == "https://github.com/Raviolli1/Raivo-Archive"
+        || trimmed.starts_with("https://github.com/Raviolli1/Raivo-Archive/")
+        || trimmed == "https://raviolli1.github.io/Raivo-Archive"
+        || trimmed.starts_with("https://raviolli1.github.io/Raivo-Archive/");
+    let safe_chars = !trimmed.is_empty()
+        && trimmed.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-' | '_' | '~' | '#' | '?')
+        });
+    if !allowed_prefix || !safe_chars {
+        return Err("Refusing to open untrusted or malformed external URL.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .map_err(|e| format!("failed to open browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("failed to open browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("failed to open browser: {e}"))?;
+        Ok(())
+    }
+}
+
+fn open_local_directory(dir: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("failed to open Explorer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("failed to open Finder: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("failed to open file manager: {e}"))?;
+        Ok(())
+    }
+}
+
 /// First-run convenience command compiling a small local public-domain Phase 3 Tantivy shard
 /// + genuine `.epub` and `.pdf` fixtures so new users can test search, reading, and KOReader
 /// Wi-Fi Sync immediately without any CLI setup.
@@ -929,6 +1140,7 @@ pub fn run() {
 
     builder
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -1010,6 +1222,12 @@ pub fn run() {
             stop_wifi_sync,
             get_wifi_sync_status,
             update_settings,
+            set_books_storage_dir,
+            pick_books_storage_folder,
+            open_books_folder,
+            check_for_updates,
+            install_latest_update,
+            open_release_page,
             seed_sample_catalog,
         ])
         .run(tauri::generate_context!())

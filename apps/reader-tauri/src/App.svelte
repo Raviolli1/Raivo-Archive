@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import {
     addCuratorSubscription,
+    checkForUpdates,
     confirmImportCuratorPack,
     confirmSubscribeInvite,
     deleteLocalBook,
@@ -11,15 +12,20 @@
     getAppStatus,
     getStarterCatalogInfo,
     importLocalBook,
+    installLatestUpdate,
     isTauriRuntime,
     listCurators,
     listLocalLibrary,
     listRecommendedCurators,
     listenDeepLinks,
+    openBooksFolder,
+    openReleasePage,
+    pickBooksStorageFolder,
     previewCuratorInput,
     removeCuratorSubscription,
     searchCatalog,
     seedSampleCatalog,
+    setBooksStorageDir,
     startDownload,
     subscribeRecommendedCurator,
     syncCurators,
@@ -44,6 +50,7 @@
     PrivacyTransport,
     ReaderSettings,
     StarterCatalogInfo,
+    UpdateCheckResult,
     WifiSyncStatus,
   } from './lib/types';
 
@@ -67,6 +74,15 @@
   let showWifiModal = $state<boolean>(false);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Version tooltip & GitHub Releases updater state
+  let showUpdatePopover = $state<boolean>(false);
+  let versionWrapEl = $state<HTMLDivElement | null>(null);
+  let updateInfo = $state<UpdateCheckResult | null>(null);
+  let checkingUpdates = $state<boolean>(false);
+  let installingUpdate = $state<boolean>(false);
+  let updateError = $state<string | null>(null);
 
   // 1-Click Invite Link / Curator Pack confirmation flow
   let inviteOrPackInput = $state<string>('');
@@ -97,7 +113,10 @@
   let importPath = $state<string>('');
   let importTitle = $state<string>('');
 
-  // Settings draft
+  // Settings & storage location draft
+  let booksStorageDirDraft = $state<string>('');
+  let migrateExistingBooks = $state<boolean>(true);
+  let savingStorage = $state<boolean>(false);
   let cacheBudgetGb = $state<number>(10);
   let uploadLimitKbps = $state<number>(256);
   let backgroundSeeding = $state<boolean>(true);
@@ -108,6 +127,18 @@
   let socksPort = $state<number>(9050);
   let wgInterface = $state<string>('wg0');
   let offlineSqlitePath = $state<string>('');
+
+  const versionTooltip = $derived.by(() => {
+    const cur = status?.app_version ?? '0.4.0';
+    if (checkingUpdates) return `Raivo Archive v${cur} — Checking GitHub Releases…`;
+    if (updateInfo?.update_available) {
+      return `Raivo Archive v${cur} — Update available: ${updateInfo.latest_tag} (click to update)`;
+    }
+    if (updateInfo) {
+      return `Raivo Archive v${cur} — Up to date (latest ${updateInfo.latest_tag}). Click to check again.`;
+    }
+    return `Raivo Archive v${cur} — Click for version info & GitHub updates`;
+  });
 
   const localBySha = $derived(
     new Map(localBooks.map((b) => [b.file_sha256.toLowerCase(), b]))
@@ -148,6 +179,7 @@
   );
 
   function syncSettingsForm(s: ReaderSettings) {
+    booksStorageDirDraft = s.books_storage_dir ?? '';
     cacheBudgetGb = Math.max(1, Math.round(s.rolling_cache_budget_bytes / (1024 * 1024 * 1024)));
     uploadLimitKbps = s.upload_rate_limit_kbps;
     backgroundSeeding = s.background_seeding_enabled;
@@ -561,7 +593,149 @@
     }
   }
 
+  async function handleCheckUpdates(silent = false) {
+    if (checkingUpdates) return;
+    checkingUpdates = true;
+    updateError = null;
+    try {
+      const res = await checkForUpdates();
+      updateInfo = res;
+      if (res.update_available) {
+        notice = {
+          kind: 'info',
+          text: `Update available: Raivo Archive ${res.latest_tag} (current v${res.current_version}). Click the version badge to update.`,
+        };
+      } else if (!silent) {
+        notice = {
+          kind: 'info',
+          text: `Raivo Archive v${res.current_version} is up to date (latest ${res.latest_tag}).`,
+        };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      updateError = msg;
+      if (!silent) {
+        notice = { kind: 'error', text: msg };
+      }
+    } finally {
+      checkingUpdates = false;
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (!updateInfo || installingUpdate) return;
+    installingUpdate = true;
+    updateError = null;
+    notice = null;
+    try {
+      const outcome = await installLatestUpdate(updateInfo);
+      notice = { kind: 'info', text: outcome.message };
+      showUpdatePopover = false;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      updateError = msg;
+      notice = { kind: 'error', text: msg };
+    } finally {
+      installingUpdate = false;
+    }
+  }
+
+  async function handleOpenReleases(url?: string) {
+    notice = null;
+    try {
+      await openReleasePage(
+        url ?? updateInfo?.release_url ?? 'https://github.com/Raviolli1/Raivo-Archive/releases'
+      );
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function handlePickBooksFolder() {
+    notice = null;
+    try {
+      const picked = await pickBooksStorageFolder();
+      if (picked) {
+        booksStorageDirDraft = picked;
+      }
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function handleSaveBooksStorageDir(ev: SubmitEvent) {
+    ev.preventDefault();
+    if (savingStorage) return;
+    savingStorage = true;
+    notice = null;
+    try {
+      const target = booksStorageDirDraft.trim() || null;
+      const res = await setBooksStorageDir(target, migrateExistingBooks);
+      status = res.status;
+      await refreshAll();
+      const movedNote =
+        res.books_moved > 0
+          ? ` Moved ${res.books_moved} existing book${res.books_moved === 1 ? '' : 's'} and re-attached Hot v2 seeds.`
+          : '';
+      notice = {
+        kind: 'info',
+        text: `Downloaded books folder set to ${res.effective_books_dir}.${movedNote}`,
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      savingStorage = false;
+    }
+  }
+
+  async function handleResetBooksStorageDir() {
+    if (savingStorage) return;
+    savingStorage = true;
+    notice = null;
+    try {
+      const res = await setBooksStorageDir(null, migrateExistingBooks);
+      status = res.status;
+      await refreshAll();
+      const movedNote =
+        res.books_moved > 0
+          ? ` Moved ${res.books_moved} existing book${res.books_moved === 1 ? '' : 's'} back.`
+          : '';
+      notice = {
+        kind: 'info',
+        text: `Reset downloaded books folder to default (${res.effective_books_dir}).${movedNote}`,
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      savingStorage = false;
+    }
+  }
+
+  async function handleOpenBooksFolder() {
+    notice = null;
+    try {
+      await openBooksFolder();
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  function handleWindowClick(ev: MouseEvent) {
+    if (
+      showUpdatePopover &&
+      versionWrapEl &&
+      ev.target instanceof Node &&
+      !versionWrapEl.contains(ev.target)
+    ) {
+      showUpdatePopover = false;
+    }
+  }
+
   function handleGlobalKey(ev: KeyboardEvent) {
+    if (ev.key === 'Escape' && showUpdatePopover) {
+      showUpdatePopover = false;
+      return;
+    }
     if (ev.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
       ev.preventDefault();
       activeTab = 'discover';
@@ -571,6 +745,7 @@
 
   onMount(async () => {
     window.addEventListener('keydown', handleGlobalKey);
+    window.addEventListener('click', handleWindowClick);
     await refreshAll();
     await runSearch();
 
@@ -581,12 +756,20 @@
     if (pending.length > 0) {
       await openInvitePreview(pending[0]);
     }
+
+    if (isTauriRuntime() && status?.settings.privacy_transport.mode !== 'i2p_sam') {
+      autoUpdateTimer = setTimeout(() => {
+        void handleCheckUpdates(true);
+      }, 2000);
+    }
   });
 
   onDestroy(() => {
     window.removeEventListener('keydown', handleGlobalKey);
+    window.removeEventListener('click', handleWindowClick);
     unlistenDeepLinks?.();
     if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
   });
 </script>
 
@@ -596,6 +779,106 @@
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">R</div>
         <h1>Raivo Archive</h1>
+        <div class="version-wrap" bind:this={versionWrapEl}>
+          <button
+            id="version-update-pill"
+            type="button"
+            class={`version-pill ${updateInfo?.update_available ? 'has-update' : ''}`}
+            title={versionTooltip}
+            aria-expanded={showUpdatePopover}
+            aria-haspopup="dialog"
+            onclick={() => {
+              showUpdatePopover = !showUpdatePopover;
+              if (showUpdatePopover && !updateInfo && !checkingUpdates) {
+                void handleCheckUpdates(true);
+              }
+            }}
+          >
+            <span class={`version-dot ${updateInfo?.update_available ? 'update' : ''}`}></span>
+            {#if checkingUpdates}
+              Checking…
+            {:else if updateInfo?.update_available}
+              Update {updateInfo.latest_tag}
+            {:else}
+              v{status?.app_version ?? '0.4.0'}
+            {/if}
+          </button>
+
+          {#if showUpdatePopover}
+            <div class="version-popover" role="dialog" aria-label="Raivo Archive Version and Updates">
+              <div class="version-popover-head">
+                <strong>Raivo Archive v{status?.app_version ?? '0.4.0'}</strong>
+                {#if updateInfo?.update_available}
+                  <span class="tag tag-accent">{updateInfo.latest_tag} ready</span>
+                {:else if updateInfo}
+                  <span class="tag tag-sage">Up to date</span>
+                {/if}
+              </div>
+
+              {#if updateError}
+                <p style="margin: 6px 0 10px; font-size: 0.82rem; color: var(--danger);">
+                  {updateError}
+                </p>
+              {:else if updateInfo?.update_available}
+                <p style="margin: 4px 0 6px; font-size: 0.82rem; color: var(--ink-secondary);">
+                  GitHub Release <strong>{updateInfo.latest_tag}</strong> is available{#if updateInfo.installer_size_bytes} ({formatBytes(updateInfo.installer_size_bytes)}){/if}.
+                  {#if updateInfo.direct_install_supported}
+                    Verified against <code>SHA256SUMS.txt</code> before launch.
+                  {/if}
+                </p>
+                {#if updateInfo.release_notes}
+                  <div class="version-popover-notes">{updateInfo.release_notes.slice(0, 600)}</div>
+                {/if}
+              {:else if updateInfo}
+                <p style="margin: 4px 0 10px; font-size: 0.82rem; color: var(--ink-secondary);">
+                  Running the latest GitHub Release ({updateInfo.latest_tag}).
+                </p>
+              {:else}
+                <p style="margin: 4px 0 10px; font-size: 0.82rem; color: var(--ink-secondary);">
+                  {checkingUpdates
+                    ? 'Checking GitHub Releases for a newer version…'
+                    : 'Check GitHub Releases for newer builds and SHA-256 verified installers.'}
+                </p>
+              {/if}
+
+              <div class="action-row" style="flex-wrap: wrap;">
+                {#if updateInfo?.update_available}
+                  <button
+                    id="popover-install-update-btn"
+                    type="button"
+                    class="btn btn-primary"
+                    disabled={installingUpdate}
+                    onclick={() => void handleInstallUpdate()}
+                  >
+                    {#if installingUpdate}
+                      Downloading &amp; Verifying…
+                    {:else if updateInfo.direct_install_supported}
+                      Download &amp; Install {updateInfo.latest_tag}
+                    {:else}
+                      Open {updateInfo.latest_tag} on GitHub
+                    {/if}
+                  </button>
+                {/if}
+                <button
+                  id="popover-check-updates-btn"
+                  type="button"
+                  class="btn btn-secondary"
+                  disabled={checkingUpdates || installingUpdate}
+                  onclick={() => void handleCheckUpdates(false)}
+                >
+                  {checkingUpdates ? 'Checking…' : 'Check for Updates'}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost"
+                  onclick={() => void handleOpenReleases()}
+                >
+                  Releases
+                </button>
+              </div>
+            </div>
+          {/if}
+        </div>
       </div>
 
       <form
@@ -643,7 +926,7 @@
         <button
           id="tab-settings"
           class={`nav-tab ${activeTab === 'settings' ? 'active' : ''}`}
-          onclick={() => (activeTab = 'settings')}>Seeding</button
+          onclick={() => (activeTab = 'settings')}>Settings</button
         >
       </nav>
 
@@ -1113,6 +1396,86 @@
       </section>
     {:else if activeTab === 'settings'}
       <section class="panel">
+        <div class="meter-header" style="margin-bottom: 6px;">
+          <div>
+            <h2 style="margin: 0;">Downloaded Books Storage Location</h2>
+          </div>
+          <div class="meta-line">
+            {#if status?.settings.books_storage_dir}
+              <span class="tag tag-accent">Custom Folder</span>
+            {:else}
+              <span class="tag tag-sage">Default App Data</span>
+            {/if}
+            <button
+              id="open-books-folder-btn"
+              type="button"
+              class="btn btn-secondary"
+              onclick={() => void handleOpenBooksFolder()}
+            >
+              Open Folder
+            </button>
+          </div>
+        </div>
+        <p class="panel-sub">
+          Choose where newly downloaded EPUBs and PDFs are stored and seeded from (for example, an external drive or synced folder).
+        </p>
+
+        {#if status}
+          <div class="url-box" title={status.effective_books_dir}>
+            <code>{status.effective_books_dir}</code>
+          </div>
+        {/if}
+
+        <form onsubmit={handleSaveBooksStorageDir}>
+          <div class="field" style="margin-bottom: 12px;">
+            <label for="set-books-dir">Default Books Folder Path (leave blank for default)</label>
+            <div class="path-input-row">
+              <input
+                id="set-books-dir"
+                type="text"
+                placeholder={status?.effective_books_dir ?? '/path/to/Books'}
+                bind:value={booksStorageDirDraft}
+              />
+              <button
+                id="browse-books-dir-btn"
+                type="button"
+                class="btn btn-secondary"
+                disabled={savingStorage}
+                onclick={() => void handlePickBooksFolder()}
+              >
+                Browse…
+              </button>
+              <button
+                id="reset-books-dir-btn"
+                type="button"
+                class="btn btn-ghost"
+                disabled={savingStorage || (!status?.settings.books_storage_dir && !booksStorageDirDraft.trim())}
+                onclick={() => void handleResetBooksStorageDir()}
+              >
+                Reset to Default
+              </button>
+            </div>
+          </div>
+
+          <label class="facet-toggle" style="cursor: pointer; margin-bottom: 14px; display: inline-flex;">
+            <input id="set-migrate-books" type="checkbox" bind:checked={migrateExistingBooks} />
+            Move existing downloaded books ({localBooks.length}) to the new folder and re-attach Hot v2 seeds
+          </label>
+
+          <div class="action-row">
+            <button
+              id="save-books-dir-btn"
+              type="submit"
+              class="btn btn-primary"
+              disabled={savingStorage}
+            >
+              {savingStorage ? 'Applying Storage Location…' : 'Apply Storage Location'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel">
         <h2>Gentle Background Seeding &amp; Privacy</h2>
         <p class="panel-sub">
           Casual readers strengthen the Hot BitTorrent v2 swarm automatically within a capped rolling cache (default 10 GiB) and polite upload bandwidth limit (default 256 KiB/s). Pinned books are never evicted.
@@ -1187,13 +1550,75 @@
           </button>
         </form>
       </section>
+
+      <section class="panel">
+        <div class="meter-header" style="margin-bottom: 6px;">
+          <div>
+            <h2 style="margin: 0;">App Version &amp; Updates</h2>
+          </div>
+          <div class="meta-line">
+            <span class="mono">v{status?.app_version ?? '0.4.0'}</span>
+            {#if updateInfo?.update_available}
+              <span class="tag tag-accent">Update {updateInfo.latest_tag} available</span>
+            {:else if updateInfo}
+              <span class="tag tag-sage">Up to date</span>
+            {/if}
+          </div>
+        </div>
+        <p class="panel-sub">
+          Updates are fetched directly from official GitHub Releases and verified against <code>SHA256SUMS.txt</code> before installing.
+          {#if status?.settings.privacy_transport.mode === 'i2p_sam'}
+            Clearnet GitHub checks are paused while <strong>I2P SAM</strong> mode is active.
+          {/if}
+        </p>
+
+        {#if updateError}
+          <p style="margin: 0 0 12px; font-size: 0.85rem; color: var(--danger);">{updateError}</p>
+        {/if}
+
+        <div class="action-row" style="flex-wrap: wrap;">
+          <button
+            id="settings-check-updates-btn"
+            type="button"
+            class="btn btn-secondary"
+            disabled={checkingUpdates || installingUpdate}
+            onclick={() => void handleCheckUpdates(false)}
+          >
+            {checkingUpdates ? 'Checking GitHub Releases…' : 'Check for Updates'}
+          </button>
+          {#if updateInfo?.update_available}
+            <button
+              id="settings-install-update-btn"
+              type="button"
+              class="btn btn-primary"
+              disabled={installingUpdate}
+              onclick={() => void handleInstallUpdate()}
+            >
+              {#if installingUpdate}
+                Downloading &amp; Verifying…
+              {:else if updateInfo.direct_install_supported}
+                Download &amp; Install {updateInfo.latest_tag}
+              {:else}
+                Open {updateInfo.latest_tag} on GitHub
+              {/if}
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn btn-ghost"
+            onclick={() => void handleOpenReleases()}
+          >
+            View GitHub Releases
+          </button>
+        </div>
+      </section>
     {/if}
   </main>
 
   <footer class="footer-bar">
     <div class="footer-inner">
       <span>
-        {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
+        Raivo Archive v{status?.app_version ?? '0.4.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
       </span>
       <span>
         Zero central servers · Zero DNS dependency · Peer port {status?.listen_port ?? '—'}

@@ -29,6 +29,7 @@ hex.workspace = true
 tantivy-p2p-vfs.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-deep-link = "2"
+tauri-plugin-dialog = "2"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

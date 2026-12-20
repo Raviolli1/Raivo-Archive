@@ -27,6 +27,9 @@ pub struct ReaderSettings {
     pub background_seeding_enabled: bool,
     /// Privacy transport mode (`Clearnet`, `I2pSam`, `Socks5`, or `WireGuardInterface`).
     pub privacy_transport: PrivacyTransport,
+    /// Optional custom directory where downloaded books are stored (defaults to `<data_dir>/books`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub books_storage_dir: Option<PathBuf>,
     /// Optional local offline SQLite FTS5 catalog path for 100% air-gapped instant search.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_sqlite_path: Option<PathBuf>,
@@ -55,6 +58,7 @@ impl Default for ReaderSettings {
                 enable_dht: true,
                 dht_loopback_mode: false,
             },
+            books_storage_dir: None,
             offline_sqlite_path: None,
             wifi_sync_port: 0,
             wifi_sync_require_pin: true,

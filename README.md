@@ -20,13 +20,14 @@ It is engineered from the ground up with **zero central servers, zero DNS depend
 
 You do **not** need a terminal, Docker, or any technical knowledge to use Raivo Archive or help strengthen the library.
 
-### 1. Install the App (Windows)
+### 1. Install & Update the App (Windows)
 1. Open [GitHub Releases](https://github.com/Raviolli1/Raivo-Archive/releases) and download the latest **`Raivo.Archive_<version>_x64_en-US.msi`** installer.
    - *(Optional)* Verify the download against `SHA256SUMS.txt` on the same release page.
 2. Double-click the `.msi` file to install **Raivo Archive**.
    - If Windows SmartScreen displays a warning for an unsigned open-source installer, click **More info → Run anyway**.
    - Required WebView2 components are installed automatically if missing, and future `.msi` releases upgrade cleanly in place.
 3. Launch **Raivo Archive** from your Start Menu.
+4. **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.4.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—Raivo Archive downloads the `.msi`, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the in-place Windows upgrade automatically (on Linux/macOS it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
 
 ### 2. Try It Right Away (Live Public-Domain Starter Catalog)
 When you open Raivo Archive for the first time, click **Connect Public-Domain Starter Catalog** in the **Discover** tab:
@@ -62,10 +63,11 @@ No USB cables or cloud accounts needed—Raivo Archive includes a local Wi-Fi sh
    - **KOReader / Moon+ Reader / PocketBook**: Open **Search → OPDS catalog → Add catalog** on your eReader and enter the **OPDS Catalog URL** displayed in the window (along with the 6-digit PIN if enabled).
    - **Kindle / Kobo / Phone**: Scan the on-screen **QR code** or open the **Browser Shelf** URL in your eReader's web browser, then tap any book to download it straight onto your device.
 
-### 6. How You Automatically Contribute Back
+### 6. Customize Storage, Updates & How You Contribute Back
 Simply keeping Raivo Archive open helps keep popular books fast and available for everyone else:
 - By default, every book you read is gently shared back to the peer-to-peer swarm within a polite **10 GiB rolling cache** and a **256 KiB/s upload cap** so it never clogs your home internet or fills your drive.
-- Open the **Seeding** tab at any time to customize your contribution:
+- Open the **Settings** tab at any time to customize storage, seeding, privacy, and updates:
+  - **Choose where books are saved**: Under **Downloaded Books Storage Location**, click **Browse…** to pick any local folder, external drive, or synced directory, optionally check **Move existing downloaded books** to migrate your library and re-attach Hot v2 seeds automatically (including across drives), click **Open Folder** to view your books in Explorer/Finder, or **Reset to Default** anytime.
   - **Give more (or less) space**: Drag **Rolling Cache Budget** anywhere from `1 GiB` to `200 GiB`.
   - **Control bandwidth**: Set **Upload Rate Limit** (`0` = unlimited) or uncheck **Auto-seed cached Hot v2 books in background** when on a metered/mobile connection.
   - **Use a VPN, Tor, or I2P**: Under **Swarm Privacy Transport**, switch from Direct Clearnet to **I2P SAM v3 Bridge**, **SOCKS5 Proxy**, or **WireGuard / VPN Interface Bind**, then click **Apply Seeding & Privacy Policy**.
@@ -177,6 +179,8 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 ### Native Desktop & Mobile Reader (`apps/reader-tauri`)
 - **Instant Faceted Search**: Query across subscribed curators by full text, ISBN-13, DOI, format (`EPUB` / `PDF`), language, publication year range, and STEM/vector flag—or operate 100% air-gapped using a compressed offline SQLite FTS5 catalog.
 - **1-Click Downloads & Gentle Background Seeding**: Automatically resolves books from local cache, fast per-file BitTorrent v2 swarms, institutional open-access `BEP 19` WebSeeds, or surgical legacy v1 container piece slices. Defaults to a polite **10 GiB rolling LRU cache** (user-pinned favorites are never evicted) and a **256 KiB/s background upload cap**.
+- **Configurable Books Storage Location**: Choose any custom local or external folder for downloaded books via a native OS folder picker (`Settings → Downloaded Books Storage Location`), with writability verification, one-click folder opening, Reset to Default, and optional safe cross-drive migration that detaches and re-attaches Hot v2 seeds cleanly.
+- **In-App GitHub Release Updater & Version Tooltip**: Topbar version badge with hover tooltip and update popover checks official GitHub Releases (respecting `SOCKS5h` and fail-closed `I2P SAM` privacy modes), verifies downloaded Windows `.msi` installers against `SHA256SUMS.txt`, and launches clean in-place upgrades.
 - **Built-In Offline EPUB & PDF Reader**: Pure-Rust EPUB 2/3 parser with strict XSS-safe XHTML sanitization (table of contents drawer, Light Paper / Warm Sepia / Night Ink reading themes, font scaling), bundled offline `pdfjs-dist` canvas rendering, and persisted reading bookmarks.
 - **Send to eReader / KOReader Wi-Fi Sync**: One-click embedded local LAN server exposing a standard **OPDS 1.2 Acquisition Feed** (`/opds` for KOReader, Moon+ Reader, PocketBook, and Calibre), a zero-JS E-Ink browser shelf (`/`) for Kindle and Kobo, an offline-generated SVG QR code, and an optional 6-digit pairing PIN.
 - **Desktop & Mobile Ready**: Native Tauri v2 application targeting Windows (`.msi`), Linux, macOS, Android (SDK ≥ 24), and iOS (≥ 15.0).

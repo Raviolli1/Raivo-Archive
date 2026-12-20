@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { formatBytes, governanceLabel, shortHash, sourceTierLabel } from './format';
 import {
+  checkForUpdates,
   enableStarterCatalog,
   getAppStatus,
   getStarterCatalogInfo,
+  installLatestUpdate,
   listLocalLibrary,
   openEpubBook,
+  pickBooksStorageFolder,
   searchCatalog,
+  setBooksStorageDir,
   startDownload,
   startWifiSync,
   stopWifiSync,
@@ -38,6 +42,8 @@ describe('dual-mode reader backend contract', () => {
     const status = await getAppStatus();
     expect(status.settings.rolling_cache_budget_bytes).toBe(10 * 1024 * 1024 * 1024);
     expect(status.settings.upload_rate_limit_kbps).toBe(256);
+    expect(status.app_version).toBeTruthy();
+    expect(status.effective_books_dir).toBeTruthy();
 
     const starter = await getStarterCatalogInfo();
     expect(starter.already_subscribed).toBe(false);
@@ -77,6 +83,20 @@ describe('dual-mode reader backend contract', () => {
     expect(sync.running).toBe(true);
     expect(sync.opds_url).toContain('/opds?pin=');
     expect(await stopWifiSync()).toBe(true);
+
+    const picked = await pickBooksStorageFolder();
+    expect(picked).toBe('/Books/Raivo-Archive');
+    const moved = await setBooksStorageDir(picked, true);
+    expect(moved.is_custom).toBe(true);
+    expect(moved.effective_books_dir).toBe('/Books/Raivo-Archive');
+    expect(moved.books_moved).toBeGreaterThanOrEqual(1);
+    const reset = await setBooksStorageDir(null, false);
+    expect(reset.is_custom).toBe(false);
+
+    const update = await checkForUpdates();
+    expect(update.latest_tag.startsWith('v')).toBe(true);
+    const install = await installLatestUpdate(update);
+    expect(install.mode).toBe('opened_release_page');
   });
 });
 

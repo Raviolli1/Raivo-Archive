@@ -19,6 +19,9 @@ import type {
   ReadingProgress,
   SampleBootstrapResult,
   StarterCatalogInfo,
+  StorageLocationUpdate,
+  UpdateCheckResult,
+  UpdateInstallOutcome,
   WifiSyncStatus,
 } from './types';
 
@@ -43,6 +46,7 @@ let previewSettings: ReaderSettings = {
     enable_dht: true,
     dht_loopback_mode: false,
   },
+  books_storage_dir: null,
   offline_sqlite_path: null,
   wifi_sync_port: 8088,
   wifi_sync_require_pin: true,
@@ -190,7 +194,10 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
   const used = previewBooks.reduce((a, b) => a + b.size_bytes, 0);
   const uploaded = previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
   return {
+    app_version: '0.4.0',
     data_dir: '~/.local/share/org.raivoarchive.reader',
+    effective_books_dir:
+      previewSettings.books_storage_dir ?? '~/.local/share/org.raivoarchive.reader/books',
     libtorrent_version: '2.0.10.0',
     listen_port: 48291,
     settings: previewSettings,
@@ -704,4 +711,83 @@ export async function syncCurators(): Promise<CuratorSyncSummary> {
     })),
   };
 }
+
+export async function setBooksStorageDir(
+  newDir: string | null,
+  migrateExisting: boolean
+): Promise<StorageLocationUpdate> {
+  if (isTauriRuntime()) {
+    return invoke<StorageLocationUpdate>('set_books_storage_dir', {
+      newDir,
+      migrateExisting,
+    });
+  }
+  const normalized = newDir?.trim() ? newDir.trim() : null;
+  previewSettings = { ...previewSettings, books_storage_dir: normalized };
+  const st = await getAppStatus();
+  return {
+    effective_books_dir: st.effective_books_dir,
+    is_custom: normalized !== null,
+    books_moved: migrateExisting ? previewBooks.length : 0,
+    status: st,
+  };
+}
+
+export async function pickBooksStorageFolder(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_books_storage_folder');
+  }
+  return '/Books/Raivo-Archive';
+}
+
+export async function openBooksFolder(): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('open_books_folder');
+  }
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  if (isTauriRuntime()) {
+    return invoke<UpdateCheckResult>('check_for_updates');
+  }
+  return {
+    current_version: '0.4.0',
+    latest_version: '0.4.0',
+    latest_tag: 'v0.4.0',
+    update_available: false,
+    release_url: 'https://github.com/Raviolli1/Raivo-Archive/releases/tag/v0.4.0',
+    release_notes: 'Preview mode — running the latest version.',
+    published_at: new Date().toISOString(),
+    installer_asset_name: 'Raivo.Archive_0.4.0_x64_en-US.msi',
+    installer_download_url:
+      'https://github.com/Raviolli1/Raivo-Archive/releases/download/v0.4.0/Raivo.Archive_0.4.0_x64_en-US.msi',
+    installer_size_bytes: 11_894_784,
+    checksums_url:
+      'https://github.com/Raviolli1/Raivo-Archive/releases/download/v0.4.0/SHA256SUMS.txt',
+    direct_install_supported: false,
+    checked_at: Math.floor(Date.now() / 1000),
+  };
+}
+
+export async function installLatestUpdate(
+  update: UpdateCheckResult
+): Promise<UpdateInstallOutcome> {
+  if (isTauriRuntime()) {
+    return invoke<UpdateInstallOutcome>('install_latest_update', { update });
+  }
+  return {
+    mode: 'opened_release_page',
+    message: `Opened GitHub Release ${update.latest_tag}.`,
+    installer_path: null,
+    sha256_hex: null,
+  };
+}
+
+export async function openReleasePage(url: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('open_release_page', { url });
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
 

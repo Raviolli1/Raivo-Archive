@@ -80,10 +80,21 @@ struct CachedCuratorSearcher {
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Result returned after changing the default storage directory for downloaded books.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageLocationUpdate {
+    pub effective_books_dir: PathBuf,
+    pub is_custom: bool,
+    pub books_moved: usize,
+    pub status: AppStatusSnapshot,
+}
+
 /// High-level application snapshot rendered in the top bar / status panel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppStatusSnapshot {
+    pub app_version: String,
     pub data_dir: PathBuf,
+    pub effective_books_dir: PathBuf,
     pub libtorrent_version: String,
     pub listen_port: u16,
     pub settings: ReaderSettings,
@@ -199,8 +210,9 @@ impl ReaderEngine {
         let session_cfg = build_session_config(&settings, loopback_mode);
         let session = Arc::new(LibtorrentSession::new(&session_cfg)?);
 
-        let mut cache = RollingCacheManager::open(
+        let mut cache = RollingCacheManager::open_with_books_dir(
             data_dir,
+            settings.books_storage_dir.as_deref(),
             settings.rolling_cache_budget_bytes,
             settings.background_seeding_enabled,
         )?;
@@ -228,6 +240,10 @@ impl ReaderEngine {
         &self.data_dir
     }
 
+    pub fn effective_books_dir(&self) -> PathBuf {
+        self.cache.lock().unwrap().books_dir().to_path_buf()
+    }
+
     pub fn listen_port(&self) -> u16 {
         self.session.lock().unwrap().listen_port()
     }
@@ -235,7 +251,12 @@ impl ReaderEngine {
     pub fn status_snapshot(&self) -> AppStatusSnapshot {
         let settings = self.settings.lock().unwrap().clone();
         let session = Arc::clone(&self.session.lock().unwrap());
-        let cache_summary = self.cache.lock().unwrap().summary(&session);
+        let (cache_summary, effective_books_dir) = {
+            let mut c = self.cache.lock().unwrap();
+            let dir = c.books_dir().to_path_buf();
+            let summary = c.summary(&session);
+            (summary, dir)
+        };
         let subscribed_curators = self
             .subscriptions
             .lock()
@@ -269,7 +290,9 @@ impl ReaderEngine {
             .map(WifiSyncServer::status);
 
         AppStatusSnapshot {
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
             data_dir: self.data_dir.clone(),
+            effective_books_dir,
             libtorrent_version: libtorrent_bridge::version(),
             listen_port: session.listen_port(),
             settings,
@@ -280,18 +303,38 @@ impl ReaderEngine {
         }
     }
 
-    /// Updates rolling cache budget, upload rate cap, background seeding toggle, or privacy mode.
-    pub fn update_settings(&self, new_settings: ReaderSettings) -> Result<AppStatusSnapshot, ReaderCoreError> {
-        let mut settings_guard = self.settings.lock().unwrap();
-        let privacy_changed = settings_guard.privacy_transport != new_settings.privacy_transport;
-        let need_session_rebuild = settings_guard.upload_rate_limit_kbps
-            != new_settings.upload_rate_limit_kbps
-            || settings_guard.download_rate_limit_kbps != new_settings.download_rate_limit_kbps
-            || privacy_changed;
+    /// Updates rolling cache budget, upload rate cap, background seeding toggle, storage dir, or privacy mode.
+    pub fn update_settings(&self, mut new_settings: ReaderSettings) -> Result<AppStatusSnapshot, ReaderCoreError> {
+        new_settings.books_storage_dir = normalize_optional_dir(new_settings.books_storage_dir);
+        let target_books_dir = new_settings
+            .books_storage_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("books"));
 
-        new_settings.save_atomic(&self.settings_path)?;
-        *settings_guard = new_settings.clone();
-        drop(settings_guard);
+        let (privacy_changed, need_session_rebuild, books_dir_changed) = {
+            let settings_guard = self.settings.lock().unwrap();
+            let privacy_changed = settings_guard.privacy_transport != new_settings.privacy_transport;
+            let need_session_rebuild = settings_guard.upload_rate_limit_kbps
+                != new_settings.upload_rate_limit_kbps
+                || settings_guard.download_rate_limit_kbps != new_settings.download_rate_limit_kbps
+                || privacy_changed;
+            let books_dir_changed = settings_guard.books_storage_dir != new_settings.books_storage_dir;
+            (privacy_changed, need_session_rebuild, books_dir_changed)
+        };
+
+        if books_dir_changed {
+            let session = Arc::clone(&self.session.lock().unwrap());
+            self.cache
+                .lock()
+                .unwrap()
+                .set_books_dir(&target_books_dir, false, &session)?;
+        }
+
+        {
+            let mut settings_guard = self.settings.lock().unwrap();
+            new_settings.save_atomic(&self.settings_path)?;
+            *settings_guard = new_settings.clone();
+        }
 
         if privacy_changed {
             self.shard_cache.lock().unwrap().clear();
@@ -321,6 +364,73 @@ impl ReaderEngine {
 
         self.refresh_wifi_sync_catalog();
         Ok(self.status_snapshot())
+    }
+
+    /// Configures the default storage directory for downloaded books (`None` resets to `<data_dir>/books`)
+    /// and optionally migrates all existing downloaded books into the new folder.
+    pub fn set_books_storage_dir(
+        &self,
+        new_dir: Option<PathBuf>,
+        migrate_existing: bool,
+    ) -> Result<StorageLocationUpdate, ReaderCoreError> {
+        let normalized = normalize_optional_dir(new_dir);
+        let is_custom = normalized.is_some();
+        let effective = normalized
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("books"));
+
+        let session = Arc::clone(&self.session.lock().unwrap());
+        let books_moved = self
+            .cache
+            .lock()
+            .unwrap()
+            .set_books_dir(&effective, migrate_existing, &session)?;
+
+        {
+            let mut settings_guard = self.settings.lock().unwrap();
+            settings_guard.books_storage_dir = normalized;
+            settings_guard.save_atomic(&self.settings_path)?;
+        }
+
+        self.refresh_wifi_sync_catalog();
+        Ok(StorageLocationUpdate {
+            effective_books_dir: effective,
+            is_custom,
+            books_moved,
+            status: self.status_snapshot(),
+        })
+    }
+
+    /// Checks the latest GitHub Release against the running app version while honoring the user's
+    /// configured privacy transport (`SOCKS5h` in SOCKS5 mode, fail-closed in I2P SAM mode).
+    pub fn check_for_updates(
+        &self,
+        api_url_override: Option<&str>,
+    ) -> Result<crate::updater::UpdateCheckResult, ReaderCoreError> {
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+        let api_url = api_url_override.unwrap_or(crate::updater::DEFAULT_RELEASES_API_URL);
+        crate::updater::check_latest_github_release(
+            env!("CARGO_PKG_VERSION"),
+            api_url,
+            socks5_proxy.as_deref(),
+            Duration::from_secs(15),
+        )
+    }
+
+    /// Downloads and strictly SHA-256-verifies the platform installer for `check` into
+    /// `<data_dir>/updates/`.
+    pub fn download_update(
+        &self,
+        check: &crate::updater::UpdateCheckResult,
+    ) -> Result<crate::updater::DownloadedUpdate, ReaderCoreError> {
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+        let updates_dir = self.data_dir.join("updates");
+        crate::updater::download_and_verify_update(
+            check,
+            &updates_dir,
+            socks5_proxy.as_deref(),
+            Duration::from_secs(180),
+        )
     }
 
     /// Subscribes (or updates) an independent curator with a pinned Ed25519 / M-of-N policy.
@@ -1566,6 +1676,17 @@ fn build_session_config(settings: &ReaderSettings, loopback_mode: bool) -> Sessi
         cfg.allow_multiple_connections_per_ip = true;
     }
     cfg
+}
+
+fn normalize_optional_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
+    dir.and_then(|p| {
+        let trimmed = p.to_string_lossy().trim().to_owned();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    })
 }
 
 fn fallback_title_from_path(path: &Path) -> String {
