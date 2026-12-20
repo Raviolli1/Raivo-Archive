@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "pack_name": "Raivo Public-Domain Starter Pack",
+  "description": "Verified public-domain & open-access catalog: Project Gutenberg, Internet Archive BitTorrent swarms, OAPEN academic books, arXiv STEM, and Standard Ebooks.",
+  "maintainer": "Raivo Archive",
+  "updated_at": 1797801884,
+  "curators": [
+    {
+      "alias": "Raivo Public-Domain Starter",
+      "governance": {
+        "mode": "single_key",
+        "public_key": "ed25519:9c98d48be4eea154e4fc2bdda499ce3c7d39acab1364e9888c8116dc3fb55d37"
+      },
+      "description": "Opt-in public-domain & open-access starter catalog (Project Gutenberg EPUBs, Internet Archive BitTorrent swarms, OAPEN academic OA books, arXiv STEM PDFs, and Standard Ebooks). 1-click removable.",
+      "trust_priority": 75,
+      "dht_salt": "dlib:v1",
+      "mirror_urls": [
+        "https://raviolli1.github.io/Raivo-Archive/catalog"
+      ]
+    }
+  ]
+}

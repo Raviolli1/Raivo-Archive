@@ -1,0 +1,21 @@
+{
+  "payload": {
+    "schema_version": 1,
+    "curator_pubkey": "ed25519:9c98d48be4eea154e4fc2bdda499ce3c7d39acab1364e9888c8116dc3fb55d37",
+    "curator_name": "Raivo Public-Domain Starter",
+    "sequence": 2,
+    "timestamp": 1797801884,
+    "base_index_bt2": "btmh:122096b3ae480af7d1ed5d39a2acff571a6d53faa6ee497f40db6c4e4aab8b31aae0",
+    "base_manifest_sha256": "92c3d716d43e354aa4884afc32f696e42e19e13a2824715fcf6f9fc4d03668a5",
+    "delta_segments": [],
+    "bootstrap_relays": [
+      "https://raviolli1.github.io/Raivo-Archive/catalog"
+    ]
+  },
+  "signatures": [
+    {
+      "signer_pubkey_hex": "9c98d48be4eea154e4fc2bdda499ce3c7d39acab1364e9888c8116dc3fb55d37",
+      "signature_hex": "f9a30256a1661128b8a2c9fb1431925aab161768b85621d4547ebf422da74c0cc9f0a8bbd33503a2320d3ef1e4a5d7633ac1708360a0f72b95e07cdab7713d07"
+    }
+  ]
+}
