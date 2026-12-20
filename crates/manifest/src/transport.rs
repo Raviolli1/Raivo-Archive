@@ -443,44 +443,131 @@ impl TorOnionHttpTransport {
         policy: &GovernancePolicy,
         min_sequence: Option<u64>,
     ) -> Result<(SignedRootManifest, VerifiedManifestReport), ManifestError> {
-        let parsed = ParsedUrl::parse(&self.url, "http")?;
-        if parsed.host.ends_with(".onion") && self.socks5_proxy.is_none() {
-            return Err(ManifestError::Transport {
-                transport: format!("tor-http:{}", self.url),
-                message: "refusing to resolve .onion host without a SOCKS5h proxy (DNS leak protection)".into(),
-            });
-        }
-
-        let mut stream = open_tcp_or_socks5h(
-            &parsed.host,
-            parsed.port,
+        let body = fetch_http_bytes(
+            &self.url,
             self.socks5_proxy.as_deref(),
             self.timeout,
+            MAX_MANIFEST_DOWNLOAD_BYTES,
         )?;
-
-        let host_header = if parsed.port == 80 {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
-        };
-        let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: decentralized-library/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-            parsed.path, host_header
-        );
-        stream.write_all(req.as_bytes()).map_err(|e| ManifestError::Transport {
-            transport: self.url.clone(),
-            message: format!("HTTP write failed: {e}"),
-        })?;
-        stream.flush().map_err(|e| ManifestError::Transport {
-            transport: self.url.clone(),
-            message: format!("HTTP flush failed: {e}"),
-        })?;
-
-        let body = read_http_response_body(&mut stream, &self.url)?;
         let manifest: SignedRootManifest = serde_json::from_slice(&body)?;
         let report = manifest.verify(policy, min_sequence)?;
         Ok((manifest, report))
     }
+}
+
+/// Downloads raw bytes from an `http://`, `https://`, or Tor `.onion` URL with a hard byte cap.
+/// Refuses `.onion` hosts unless `socks5_proxy` (`host:port`) is provided (preventing clearnet DNS leaks).
+pub fn fetch_http_bytes(
+    url: &str,
+    socks5_proxy: Option<&str>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ManifestError> {
+    let low = url.trim().to_ascii_lowercase();
+    if low.starts_with("https://") {
+        let host_part = url
+            .trim()
+            .get(8..)
+            .unwrap_or("")
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if host_part.ends_with(".onion") && socks5_proxy.is_none() {
+            return Err(ManifestError::Transport {
+                transport: format!("https:{url}"),
+                message: "refusing to resolve .onion host without a SOCKS5h proxy (DNS leak protection)".into(),
+            });
+        }
+        let mut builder = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .user_agent("raivo-archive/0.2");
+        if let Some(proxy_addr) = socks5_proxy {
+            let proxy_url = if proxy_addr.contains("://") {
+                proxy_addr.to_owned()
+            } else {
+                format!("socks5h://{proxy_addr}")
+            };
+            let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| ManifestError::Transport {
+                transport: url.to_owned(),
+                message: format!("invalid SOCKS5h proxy '{proxy_addr}': {e}"),
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        let client = builder.build().map_err(|e| ManifestError::Transport {
+            transport: url.to_owned(),
+            message: format!("failed to build HTTPS client: {e}"),
+        })?;
+        let resp = client
+            .get(url.trim())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .map_err(|e| ManifestError::Transport {
+                transport: url.to_owned(),
+                message: format!("HTTPS request failed: {e}"),
+            })?;
+        if !resp.status().is_success() {
+            return Err(ManifestError::Transport {
+                transport: url.to_owned(),
+                message: format!("HTTP status {}", resp.status()),
+            });
+        }
+        let mut buf = Vec::new();
+        let mut limited = resp.take((max_bytes + 1) as u64);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| ManifestError::Transport {
+                transport: url.to_owned(),
+                message: format!("failed reading HTTPS response body: {e}"),
+            })?;
+        if buf.len() > max_bytes {
+            return Err(ManifestError::Transport {
+                transport: url.to_owned(),
+                message: format!("HTTP payload exceeded safety cap of {max_bytes} bytes"),
+            });
+        }
+        return Ok(buf);
+    }
+
+    let parsed = ParsedUrl::parse(url, "http")?;
+    if parsed.host.ends_with(".onion") && socks5_proxy.is_none() {
+        return Err(ManifestError::Transport {
+            transport: format!("tor-http:{url}"),
+            message: "refusing to resolve .onion host without a SOCKS5h proxy (DNS leak protection)".into(),
+        });
+    }
+
+    let mut stream = open_tcp_or_socks5h(&parsed.host, parsed.port, socks5_proxy, timeout)?;
+
+    let host_header = if parsed.port == 80 {
+        parsed.host.clone()
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: raivo-archive/0.2\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        parsed.path, host_header
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| ManifestError::Transport {
+        transport: url.to_owned(),
+        message: format!("HTTP write failed: {e}"),
+    })?;
+    stream.flush().map_err(|e| ManifestError::Transport {
+        transport: url.to_owned(),
+        message: format!("HTTP flush failed: {e}"),
+    })?;
+
+    let body = read_http_response_body(&mut stream, url)?;
+    if body.len() > max_bytes {
+        return Err(ManifestError::Transport {
+            transport: url.to_owned(),
+            message: format!("HTTP payload exceeded safety cap of {max_bytes} bytes"),
+        });
+    }
+    Ok(body)
 }
 
 /// Local/synced filesystem mirror transport (e.g. offline USB, Syncthing, or static web root).
@@ -1253,6 +1340,7 @@ mod tests {
             offline_sqlite_bt2: None,
             bootstrap_relays: vec!["onion:testlibrary.onion/manifest.json".into()],
             key_rotation: None,
+            recommended_curators: vec![],
         };
         let mut m = SignedRootManifest::sign_new(payload, signers[0]).unwrap();
         for kp in &signers[1..] {

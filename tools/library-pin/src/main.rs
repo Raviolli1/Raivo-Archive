@@ -10,11 +10,13 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, ValueEnum};
+use manifest::BEP44_DEFAULT_SALT;
 use pin_daemon::{
-    load_candidates_from_path, parse_byte_budget, BalancerConfig, KillSwitchSupervisor, PinDaemon,
-    PinDaemonConfig, PrivacyTransport,
+    load_candidates_from_path, parse_byte_budget, parse_curator_specs, BalancerConfig,
+    CuratorCatalogResolver, KillSwitchSupervisor, PinDaemon, PinDaemonConfig, PrivacyTransport,
+    SwarmCandidate,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum TransportMode {
@@ -32,7 +34,7 @@ enum TransportMode {
 #[command(
     name = "library-pin",
     version,
-    about = "Library@Home headless auto-pinning daemon with BEP 33 rarity balancing and fail-closed privacy transports"
+    about = "Library@Home headless auto-pinning daemon with BEP 33 rarity balancing, zero-file curator resolution, and fail-closed privacy transports"
 )]
 struct Cli {
     /// Maximum disk space budget allocated to auto-pinned shards (e.g. `500GB`, `2TB`, `256MiB`).
@@ -73,9 +75,30 @@ struct Cli {
     #[arg(long, default_value = "./library_pin_data", env = "LIBRARY_PIN_STORAGE_DIR")]
     storage_dir: PathBuf,
 
-    /// Path to a `.torrent` directory, `PinCatalogFile` JSON, or Phase 4 `SignedRootManifest` JSON.
+    /// Optional path to a `.torrent` directory, `PinCatalogFile` JSON, or `SignedRootManifest` JSON.
     #[arg(long, env = "LIBRARY_PIN_CATALOG")]
     catalog: Option<PathBuf>,
+
+    /// Zero-file curator auto-resolution target(s): `pk:...`, `ed25519:...`, `raivo://subscribe?...`,
+    /// `raivo://pack?...`, Curator Pack URL, or path to a `CuratorPack`/`GovernancePolicy` JSON.
+    #[arg(long = "curator", env = "LIBRARY_PIN_CURATOR")]
+    curators: Vec<String>,
+
+    /// Optional extra Nostr WebSocket relays (`wss://...`) for `--curator` manifest resolution.
+    #[arg(long = "nostr-relay", env = "LIBRARY_PIN_NOSTR_RELAYS", value_delimiter = ',')]
+    nostr_relays: Vec<String>,
+
+    /// Optional extra HTTP/HTTPS/Tor `.onion` manifest mirrors for `--curator` resolution.
+    #[arg(long = "mirror-url", env = "LIBRARY_PIN_MIRROR_URLS", value_delimiter = ',')]
+    mirror_urls: Vec<String>,
+
+    /// Default BEP 44 DHT salt for `--curator` resolution.
+    #[arg(long, default_value = BEP44_DEFAULT_SALT, env = "LIBRARY_PIN_DHT_SALT")]
+    dht_salt: String,
+
+    /// Optional SOCKS5h proxy (`host:port`, e.g. Tor `127.0.0.1:9050`) for anonymous manifest/pack fetches.
+    #[arg(long, env = "LIBRARY_PIN_MANIFEST_PROXY")]
+    manifest_proxy: Option<String>,
 
     /// Target minimum distinct seeders per shard before volunteers deprioritize it (BEP 33).
     #[arg(long, default_value_t = 10)]
@@ -179,6 +202,37 @@ fn build_transport(cli: &Cli) -> Result<PrivacyTransport> {
     }
 }
 
+fn collect_cycle_candidates(
+    catalog_path: Option<&PathBuf>,
+    curator_resolver: Option<&CuratorCatalogResolver>,
+    daemon: &PinDaemon,
+) -> Result<Vec<SwarmCandidate>> {
+    let mut combined = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(path) = catalog_path {
+        for cand in load_candidates_from_path(path)? {
+            if seen.insert(cand.infohash.to_ascii_lowercase()) {
+                combined.push(cand);
+            }
+        }
+    }
+
+    if let Some(resolver) = curator_resolver {
+        let summary = resolver.resolve_candidates(daemon.session())?;
+        for fail in &summary.failures {
+            warn!(detail = %fail, "curator resolution warning");
+        }
+        for cand in summary.candidates {
+            if seen.insert(cand.infohash.to_ascii_lowercase()) {
+                combined.push(cand);
+            }
+        }
+    }
+
+    Ok(combined)
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -207,7 +261,66 @@ fn main() -> Result<()> {
     let catalog_path = cli
         .catalog
         .as_ref()
-        .ok_or_else(|| anyhow!("--catalog <path> is required unless --probe-only is set"))?;
+        .filter(|p| !p.as_os_str().is_empty())
+        .cloned();
+    let raw_curators: Vec<String> = cli
+        .curators
+        .iter()
+        .flat_map(|item| item.lines())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let extra_relays: Vec<String> = cli
+        .nostr_relays
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let extra_mirrors: Vec<String> = cli
+        .mirror_urls
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let manifest_proxy = cli
+        .manifest_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if catalog_path.is_none() && raw_curators.is_empty() {
+        bail!("provide --curator <pk:...|raivo://...|pack.json> and/or --catalog <path> (unless --probe-only is set)");
+    }
+
+    let effective_pack_proxy = match &transport {
+        PrivacyTransport::Socks5 { host, port, .. } => Some(format!("{host}:{port}")),
+        _ => manifest_proxy.clone(),
+    };
+
+    let curator_resolver = if !raw_curators.is_empty() {
+        let mut specs = Vec::new();
+        for raw in &raw_curators {
+            specs.extend(parse_curator_specs(
+                raw,
+                &cli.dht_salt,
+                &extra_relays,
+                &extra_mirrors,
+                effective_pack_proxy.as_deref(),
+                Duration::from_secs(15),
+            )?);
+        }
+        info!(curators = specs.len(), "configured zero-file curator auto-resolution");
+        Some(CuratorCatalogResolver::new(
+            &cli.storage_dir,
+            specs,
+            transport.clone(),
+            manifest_proxy,
+            Duration::from_secs(15),
+        ))
+    } else {
+        None
+    };
 
     let mut balancer_cfg = BalancerConfig::with_budget(budget_bytes);
     balancer_cfg.target_redundancy = cli.target_redundancy;
@@ -239,9 +352,10 @@ fn main() -> Result<()> {
     );
 
     if cli.once {
-        let candidates = load_candidates_from_path(catalog_path)?;
+        let candidates =
+            collect_cycle_candidates(catalog_path.as_ref(), curator_resolver.as_ref(), &daemon)?;
         if candidates.is_empty() {
-            bail!("catalog {} contains zero shard candidates", catalog_path.display());
+            bail!("configured --curator / --catalog sources yielded zero shard candidates");
         }
         let scraper = daemon.live_bep33_scraper();
         let mut report = daemon.run_rebalance_cycle(&candidates, &scraper)?;
@@ -256,8 +370,8 @@ fn main() -> Result<()> {
 
     // Continuous headless daemon loop
     loop {
-        match load_candidates_from_path(catalog_path) {
-            Ok(candidates) => {
+        match collect_cycle_candidates(catalog_path.as_ref(), curator_resolver.as_ref(), &daemon) {
+            Ok(candidates) if !candidates.is_empty() => {
                 let scraper = daemon.live_bep33_scraper();
                 match daemon.run_rebalance_cycle(&candidates, &scraper) {
                     Ok(rep) => {
@@ -274,8 +388,11 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            Ok(_) => {
+                warn!("no shard candidates resolved in this cycle; retrying after interval");
+            }
             Err(err) => {
-                error!(%err, path = %catalog_path.display(), "failed to reload pin catalog");
+                error!(%err, "failed to resolve pin candidates");
             }
         }
         std::thread::sleep(Duration::from_secs(cli.interval_secs.max(1)));

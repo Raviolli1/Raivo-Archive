@@ -14,6 +14,7 @@
 //!   and [`FederatedCatalogSearcher`] merging Phase 3 shards deduplicated by `file_sha256`.
 
 pub mod bep44;
+pub mod discovery;
 pub mod error;
 pub mod federation;
 pub mod keygen;
@@ -25,19 +26,23 @@ pub use bep44::{
     bep44_signing_buffer, CompactDhtPointer, SignedBep44Record, BEP44_DEFAULT_SALT,
     BEP44_MAX_SALT_BYTES, BEP44_MAX_VALUE_BYTES,
 };
+pub use discovery::{
+    fetch_curator_pack_from_url, parse_raivo_uri, CuratorInvite, CuratorPack, RaivoLink,
+    CURATOR_PACK_SCHEMA_VERSION, MAX_CURATOR_PACK_BYTES,
+};
 pub use error::ManifestError;
 pub use federation::{
-    CuratorSubscription, CuratorSubscriptionStore, FederatedCatalogSearcher, FederatedSearchHit,
-    FederatedSearchResponse,
+    CuratorSubscription, CuratorSubscriptionStore, DiscoveredCurator, FederatedCatalogSearcher,
+    FederatedSearchHit, FederatedSearchResponse,
 };
 pub use keygen::{verify_ed25519_strict, CuratorKeyFile, CuratorKeypair};
 pub use model::{
     format_bt2_uri, normalize_bt2_hash, CuratorSignature, DeltaPointer, GovernancePolicy,
-    KeyRotationNotice, RootManifestPayload, SignedRootManifest, VerifiedManifestReport,
-    MANIFEST_SCHEMA_VERSION,
+    KeyRotationNotice, RecommendedCurator, RootManifestPayload, SignedRootManifest,
+    VerifiedManifestReport, MANIFEST_SCHEMA_VERSION,
 };
 pub use transport::{
-    AntiRollbackWatermarkStore, Bep44PublishReport, LibtorrentBep44Transport,
+    fetch_http_bytes, AntiRollbackWatermarkStore, Bep44PublishReport, LibtorrentBep44Transport,
     LocalFileMirrorTransport, MultiTransportResolution, MultiTransportResolver,
     NostrEnvelopeTransport, NostrManifestEvent, TorOnionHttpTransport, TransportOutcome,
     NOSTR_MANIFEST_KIND,

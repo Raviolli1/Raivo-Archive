@@ -212,3 +212,63 @@ export interface SampleBootstrapResult {
   books_imported: number;
   shard_dir: string;
 }
+
+export type GovernancePolicy =
+  | { mode: 'single_key'; public_key: string }
+  | {
+      mode: 'threshold_quorum';
+      threshold: number;
+      signers: string[];
+      dht_slot_pubkey?: string | null;
+    };
+
+export interface CuratorInvite {
+  alias: string;
+  governance: GovernancePolicy;
+  description?: string | null;
+  trust_priority: number;
+  dht_salt: string;
+  nostr_relays: string[];
+  mirror_urls: string[];
+  local_shard_dir?: string | null;
+}
+
+export interface CuratorPack {
+  schema_version: number;
+  pack_name: string;
+  description?: string | null;
+  maintainer?: string | null;
+  updated_at?: number | null;
+  curators: CuratorInvite[];
+}
+
+export type CuratorImportPreview =
+  | {
+      kind: 'single_invite';
+      canonical_id: string;
+      invite: CuratorInvite;
+    }
+  | {
+      kind: 'pack';
+      source_url: string | null;
+      pack: CuratorPack;
+    };
+
+export interface PackImportReport {
+  pack_name: string;
+  curators_imported: number;
+  subscriptions: CuratorSubscription[];
+}
+
+export interface DiscoveredCurator {
+  canonical_id: string;
+  alias: string;
+  governance: GovernancePolicy;
+  description?: string | null;
+  suggested_priority: number;
+  nostr_relays: string[];
+  mirror_urls: string[];
+  local_shard_dir?: string | null;
+  recommended_by: string[];
+  already_subscribed: boolean;
+}

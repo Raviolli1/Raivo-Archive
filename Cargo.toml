@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license-file = "LICENSE"
 
@@ -51,6 +51,7 @@ md-5 = "0.10"
 parquet = { version = "54", default-features = false, features = ["arrow", "zstd"] }
 pkg-config = "0.3"
 rayon = "1.10"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls", "socks"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

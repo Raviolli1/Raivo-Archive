@@ -13,12 +13,12 @@ use libtorrent_bridge::{
     default_session_config, loopback_dht_session_config, LibtorrentSession,
 };
 use manifest::{
-    format_bt2_uri, normalize_bt2_hash, parse_ed25519_pubkey, CompactDhtPointer,
-    CuratorKeypair, CuratorSubscription, CuratorSubscriptionStore, DeltaPointer,
-    FederatedCatalogSearcher, GovernancePolicy, LibtorrentBep44Transport,
-    LocalFileMirrorTransport, MultiTransportResolver, NostrEnvelopeTransport,
-    NostrManifestEvent, RootManifestPayload, SignedRootManifest, TorOnionHttpTransport,
-    BEP44_DEFAULT_SALT, MANIFEST_SCHEMA_VERSION,
+    format_bt2_uri, normalize_bt2_hash, parse_ed25519_pubkey, parse_raivo_uri, CompactDhtPointer,
+    CuratorInvite, CuratorKeypair, CuratorPack, CuratorSubscription, CuratorSubscriptionStore,
+    DeltaPointer, FederatedCatalogSearcher, GovernancePolicy, LibtorrentBep44Transport,
+    LocalFileMirrorTransport, MultiTransportResolver, NostrEnvelopeTransport, NostrManifestEvent,
+    RaivoLink, RecommendedCurator, RootManifestPayload, SignedRootManifest, TorOnionHttpTransport,
+    BEP44_DEFAULT_SALT, CURATOR_PACK_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION,
 };
 use sha2::{Digest, Sha256};
 use tantivy_p2p_vfs::{
@@ -90,6 +90,9 @@ enum Commands {
         /// Repeatable bootstrap relays/mirrors (`wss://...`, `onion:...`, `i2p:...`).
         #[arg(long = "relay")]
         relays: Vec<String>,
+        /// Repeatable Web-of-Trust peer curator `raivo://subscribe?...` invite links to vouch for.
+        #[arg(long = "recommend-invite")]
+        recommend_invites: Vec<String>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -235,6 +238,42 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         offset: usize,
     },
+
+    /// Generate a clickable `raivo://subscribe?...` 1-click invite link for any key or M-of-N quorum policy.
+    Invite {
+        #[arg(long)]
+        alias: String,
+        #[arg(long)]
+        pubkey: Option<String>,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        trust_priority: u32,
+        #[arg(long, default_value = BEP44_DEFAULT_SALT)]
+        dht_salt: String,
+        #[arg(long = "nostr-relay")]
+        nostr_relays: Vec<String>,
+        #[arg(long = "mirror-url")]
+        mirror_urls: Vec<String>,
+    },
+
+    /// Export a shareable OPML-style Curator Pack JSON from a subscriptions store and/or `raivo://` invites.
+    ExportPack {
+        #[arg(long)]
+        pack_name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        maintainer: Option<String>,
+        #[arg(long)]
+        store: Option<PathBuf>,
+        #[arg(long = "invite")]
+        invites: Vec<String>,
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -266,6 +305,7 @@ fn main() -> Result<()> {
             delta_shard_manifests,
             offline_sqlite_bt2,
             relays,
+            recommend_invites,
             output,
         } => cmd_init_manifest(
             key,
@@ -278,6 +318,7 @@ fn main() -> Result<()> {
             delta_shard_manifests,
             offline_sqlite_bt2,
             relays,
+            recommend_invites,
             output,
         ),
         Commands::CoSign {
@@ -388,6 +429,33 @@ fn main() -> Result<()> {
             store, curators, text, format, language, isbn13, doi, is_stem, year_min, year_max,
             limit, offset,
         ),
+        Commands::Invite {
+            alias,
+            pubkey,
+            policy,
+            description,
+            trust_priority,
+            dht_salt,
+            nostr_relays,
+            mirror_urls,
+        } => cmd_invite(
+            alias,
+            pubkey,
+            policy,
+            description,
+            trust_priority,
+            dht_salt,
+            nostr_relays,
+            mirror_urls,
+        ),
+        Commands::ExportPack {
+            pack_name,
+            description,
+            maintainer,
+            store,
+            invites,
+            output,
+        } => cmd_export_pack(pack_name, description, maintainer, store, invites, output),
     }
 }
 
@@ -494,6 +562,7 @@ fn cmd_init_manifest(
     delta_shard_manifests: Vec<PathBuf>,
     offline_sqlite_bt2: Option<String>,
     relays: Vec<String>,
+    recommend_invites: Vec<String>,
     output: PathBuf,
 ) -> Result<()> {
     let (kp, _) = CuratorKeypair::load_key_file(&key)?;
@@ -548,6 +617,22 @@ fn cmd_init_manifest(
         });
     }
 
+    let mut recommended_curators = Vec::with_capacity(recommend_invites.len());
+    for raw_uri in &recommend_invites {
+        match parse_raivo_uri(raw_uri)? {
+            RaivoLink::Subscribe(inv) => recommended_curators.push(RecommendedCurator {
+                alias: inv.alias,
+                governance: inv.governance,
+                description: inv.description,
+                suggested_priority: inv.trust_priority,
+                nostr_relays: inv.nostr_relays,
+                mirror_urls: inv.mirror_urls,
+                local_shard_dir: inv.local_shard_dir,
+            }),
+            _ => bail!("--recommend-invite requires a raivo://subscribe?... URI"),
+        }
+    }
+
     let payload = RootManifestPayload {
         schema_version: MANIFEST_SCHEMA_VERSION,
         curator_pubkey,
@@ -562,6 +647,7 @@ fn cmd_init_manifest(
             .transpose()?,
         bootstrap_relays: relays,
         key_rotation: None,
+        recommended_curators,
     };
 
     let signed = SignedRootManifest::sign_new(payload, &kp)?;
@@ -873,3 +959,84 @@ fn open_local_shard_dir(dir: &Path) -> Result<MultiShardSearcher> {
     let vfs = ChunkedVfsDirectory::new(sm, fetcher, 64, None);
     Ok(MultiShardSearcher::open(vfs, vec![])?)
 }
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_invite(
+    alias: String,
+    pubkey: Option<String>,
+    policy: Option<PathBuf>,
+    description: Option<String>,
+    trust_priority: u32,
+    dht_salt: String,
+    nostr_relays: Vec<String>,
+    mirror_urls: Vec<String>,
+) -> Result<()> {
+    let governance = load_governance(pubkey, policy)?;
+    let invite = CuratorInvite {
+        alias,
+        governance,
+        description,
+        trust_priority,
+        dht_salt,
+        nostr_relays,
+        mirror_urls,
+        local_shard_dir: None,
+    };
+    let uri = invite.to_uri()?;
+    let summary = serde_json::json!({
+        "canonical_id": invite.canonical_id()?,
+        "invite_uri": uri,
+        "invite": invite,
+    });
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+fn cmd_export_pack(
+    pack_name: String,
+    description: Option<String>,
+    maintainer: Option<String>,
+    store: Option<PathBuf>,
+    invites: Vec<String>,
+    output: PathBuf,
+) -> Result<()> {
+    let mut entries: Vec<CuratorInvite> = Vec::new();
+    if let Some(store_path) = store {
+        let reg = CuratorSubscriptionStore::load_or_default(&store_path)?;
+        for sub in &reg.subscriptions {
+            entries.push(CuratorInvite::from_subscription(sub)?);
+        }
+    }
+    for raw in &invites {
+        match parse_raivo_uri(raw)? {
+            RaivoLink::Subscribe(inv) => entries.push(inv),
+            RaivoLink::PackInline(p) => entries.extend(p.curators),
+            RaivoLink::PackUrl { .. } => {
+                bail!("--invite expects a raivo://subscribe?... or inline raivo://pack?data=... URI")
+            }
+        }
+    }
+    let pack = CuratorPack {
+        schema_version: CURATOR_PACK_SCHEMA_VERSION,
+        pack_name,
+        description,
+        maintainer,
+        updated_at: Some(now_unix_secs()),
+        curators: entries,
+    };
+    let pretty = pack.to_json_pretty()?;
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&output, &pretty)?;
+    let summary = serde_json::json!({
+        "saved_to": output,
+        "curators": pack.curators.len(),
+        "inline_uri": pack.to_inline_uri()?,
+    });
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+

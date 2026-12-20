@@ -433,6 +433,7 @@ mod tests {
             offline_sqlite_bt2: Some(format!("btmh:1220{}", "77".repeat(32))),
             bootstrap_relays: vec!["onion:abcdef1234567890.onion/manifest.json".into()],
             key_rotation: None,
+            recommended_curators: vec![],
         };
         let signed = SignedRootManifest::sign_new(payload, &kp).unwrap();
         let ptr = CompactDhtPointer::from_manifest(&signed, None).unwrap();

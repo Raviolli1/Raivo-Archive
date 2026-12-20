@@ -195,6 +195,34 @@ pub struct KeyRotationNotice {
     pub reason: Option<String>,
 }
 
+fn default_recommended_priority() -> u32 {
+    50
+}
+
+/// Web-of-Trust peer curator cryptographically vouched for inside a curator's signed root manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendedCurator {
+    /// Human-friendly curator name (e.g. "Public Domain Classics").
+    pub alias: String,
+    /// Pinned governance policy (SingleKey or M-of-N ThresholdQuorum).
+    pub governance: GovernancePolicy,
+    /// Short plain-English description of the curator's catalog focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Suggested default trust priority (`1..=1000`, default `50`).
+    #[serde(default = "default_recommended_priority")]
+    pub suggested_priority: u32,
+    /// Optional backup Nostr relays (`wss://...` / `ws://...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nostr_relays: Vec<String>,
+    /// Optional static HTTP/HTTPS or Tor `.onion` manifest mirrors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_urls: Vec<String>,
+    /// Optional local shard directory hint (used for offline or bundled sample catalogs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_shard_dir: Option<String>,
+}
+
 /// Unsigned root manifest payload published by a curator or curator quorum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootManifestPayload {
@@ -206,14 +234,14 @@ pub struct RootManifestPayload {
     pub sequence: u64,
     /// Publication Unix epoch timestamp in seconds.
     pub timestamp: u64,
-    /// BitTorrent v2 infohash of the immutable Phase 3 Base Tantivy shard (`btmh:1220<64-hex>` or `<64-hex>`).
+    /// BitTorrent v2 infohash of the immutable Base Tantivy shard (`btmh:1220<64-hex>` or `<64-hex>`).
     pub base_index_bt2: String,
     /// SHA-256 hex digest of the base shard's `shard_manifest.json`.
     pub base_manifest_sha256: String,
-    /// Ordered list (oldest -> newest) of incremental Phase 3 Delta Tantivy shards.
+    /// Ordered list (oldest -> newest) of incremental Delta Tantivy shards.
     #[serde(default)]
     pub delta_segments: Vec<DeltaPointer>,
-    /// Optional BitTorrent v2 infohash of the Phase 3 offline SQLite FTS5 + `zstd` bundle.
+    /// Optional BitTorrent v2 infohash of the offline SQLite FTS5 + `zstd` bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_sqlite_bt2: Option<String>,
     /// Censorship-resistant bootstrap relays & mirrors (`i2p:...`, `onion:...`, `wss://...`, `https://...`).
@@ -222,6 +250,9 @@ pub struct RootManifestPayload {
     /// Optional signed handoff to a successor governance policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_rotation: Option<KeyRotationNotice>,
+    /// Optional Web-of-Trust sibling curators vouched for by this curator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_curators: Vec<RecommendedCurator>,
 }
 
 impl RootManifestPayload {
@@ -260,6 +291,15 @@ impl RootManifestPayload {
                         .into(),
                 });
             }
+        }
+        for rec in &self.recommended_curators {
+            if rec.alias.trim().is_empty() {
+                return Err(ManifestError::InvalidManifestField {
+                    field: "recommended_curators[].alias",
+                    reason: "recommended curator alias cannot be empty".into(),
+                });
+            }
+            rec.governance.validate()?;
         }
         Ok(())
     }
@@ -519,6 +559,7 @@ mod tests {
                 "onion:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion".into(),
             ],
             key_rotation: None,
+            recommended_curators: vec![],
         }
     }
 

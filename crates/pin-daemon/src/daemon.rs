@@ -84,51 +84,62 @@ pub fn load_candidates_from_path(path: &Path) -> Result<Vec<SwarmCandidate>, Pin
         return Ok(cat.candidates);
     }
     if let Ok(root) = serde_json::from_slice::<SignedRootManifest>(&raw) {
-        let mut out = Vec::new();
-        let base_hex = hex::encode(normalize_bt2_hash(&root.payload.base_index_bt2)?);
-        out.push(SwarmCandidate {
-            shard_id: format!("{}-base-seq{}", root.payload.curator_name, root.payload.sequence),
-            infohash: base_hex.clone(),
-            size_bytes: 512 * 1024 * 1024, // Conservative default estimate when torrent metadata isn't local yet
-            tier: ShardTier::SearchIndex,
-            torrent_path: None,
-            magnet_uri: Some(format!("magnet:?xt=urn:btmh:1220{base_hex}")),
-            web_seeds: vec![],
-            direct_peers: vec![],
-        });
-        for delta in &root.payload.delta_segments {
-            let dh = hex::encode(normalize_bt2_hash(&delta.bt2_infohash)?);
-            out.push(SwarmCandidate {
-                shard_id: delta.shard_id.clone(),
-                infohash: dh.clone(),
-                size_bytes: 32 * 1024 * 1024,
-                tier: ShardTier::SearchIndex,
-                torrent_path: None,
-                magnet_uri: Some(format!("magnet:?xt=urn:btmh:1220{dh}")),
-                web_seeds: vec![],
-                direct_peers: vec![],
-            });
-        }
-        if let Some(ref offline) = root.payload.offline_sqlite_bt2 {
-            let oh = hex::encode(normalize_bt2_hash(offline)?);
-            out.push(SwarmCandidate {
-                shard_id: format!("{}-offline-sqlite", root.payload.curator_name),
-                infohash: oh.clone(),
-                size_bytes: 1_500_000_000,
-                tier: ShardTier::SearchIndex,
-                torrent_path: None,
-                magnet_uri: Some(format!("magnet:?xt=urn:btmh:1220{oh}")),
-                web_seeds: vec![],
-                direct_peers: vec![],
-            });
-        }
-        return Ok(out);
+        return candidates_from_signed_manifest(&root);
     }
 
     Err(PinDaemonError::InvalidCatalog(format!(
         "could not parse {} as a .torrent directory, PinCatalogFile JSON, or SignedRootManifest JSON",
         path.display()
     )))
+}
+
+/// Extracts BitTorrent v2 shard candidates (`base_index_bt2`, `delta_segments`, and optional
+/// `offline_sqlite_bt2`) from a verified [`SignedRootManifest`].
+pub fn candidates_from_signed_manifest(
+    root: &SignedRootManifest,
+) -> Result<Vec<SwarmCandidate>, PinDaemonError> {
+    let mut out = Vec::new();
+    let base_hex = hex::encode(normalize_bt2_hash(&root.payload.base_index_bt2)?);
+    out.push(SwarmCandidate {
+        shard_id: format!(
+            "{}-base-seq{}",
+            root.payload.curator_name, root.payload.sequence
+        ),
+        infohash: base_hex.clone(),
+        size_bytes: 512 * 1024 * 1024, // Conservative default estimate when torrent metadata isn't local yet
+        tier: ShardTier::SearchIndex,
+        torrent_path: None,
+        magnet_uri: Some(format!("magnet:?xt=urn:btmh:1220{base_hex}")),
+        web_seeds: vec![],
+        direct_peers: vec![],
+    });
+    for delta in &root.payload.delta_segments {
+        let dh = hex::encode(normalize_bt2_hash(&delta.bt2_infohash)?);
+        out.push(SwarmCandidate {
+            shard_id: delta.shard_id.clone(),
+            infohash: dh.clone(),
+            size_bytes: 32 * 1024 * 1024,
+            tier: ShardTier::SearchIndex,
+            torrent_path: None,
+            magnet_uri: Some(format!("magnet:?xt=urn:btmh:1220{dh}")),
+            web_seeds: vec![],
+            direct_peers: vec![],
+        });
+    }
+    if let Some(ref offline) = root.payload.offline_sqlite_bt2 {
+        let oh = hex::encode(normalize_bt2_hash(offline)?);
+        out.push(SwarmCandidate {
+            shard_id: format!("{}-offline-sqlite", root.payload.curator_name),
+            infohash: oh.clone(),
+            size_bytes: 1_500_000_000,
+            tier: ShardTier::SearchIndex,
+            torrent_path: None,
+            magnet_uri: Some(format!("magnet:?xt=urn:btmh:1220{oh}")),
+            web_seeds: vec![],
+            direct_peers: vec![],
+        });
+    }
+    Ok(out)
 }
 
 fn infer_tier_from_name(name: &str) -> ShardTier {
@@ -618,7 +629,8 @@ mod tests {
         fs::write(&t_healthy_path, &t_healthy.torrent_bytes).unwrap();
         fs::write(&t_rare_path, &t_rare.torrent_bytes).unwrap();
 
-        // 1. Spin up 3 loopback DHT nodes; Node 0 also seeds both torrents
+        // 1. Spin up 3 loopback DHT nodes + a separate non-DHT origin seeder hosting both torrents
+        //    so `h_rare` is NOT implicitly announced to the DHT before BEP 33 scraping.
         let dht_cfg = loopback_dht_session_config();
         let dht_nodes: Vec<LibtorrentSession> = (0..3)
             .map(|_| LibtorrentSession::new(&dht_cfg).unwrap())
@@ -635,16 +647,17 @@ mod tests {
             }
         }
 
-        let h_healthy = dht_nodes[0]
+        let origin_seeder = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        let h_healthy = origin_seeder
             .add_torrent_bytes(&t_healthy.torrent_bytes, &origin_dir, true, false, false)
             .unwrap();
-        let h_rare = dht_nodes[0]
+        let h_rare = origin_seeder
             .add_torrent_bytes(&t_rare.torrent_bytes, &origin_dir, true, false, false)
             .unwrap();
-        dht_nodes[0]
+        origin_seeder
             .wait_for_seeding(h_healthy, Duration::from_secs(5))
             .unwrap();
-        dht_nodes[0]
+        origin_seeder
             .wait_for_seeding(h_rare, Duration::from_secs(5))
             .unwrap();
 
@@ -681,7 +694,7 @@ mod tests {
         .unwrap();
         std::thread::sleep(Duration::from_millis(600));
 
-        let origin_peer = format!("127.0.0.1:{}", dht_ports[0]);
+        let origin_peer = format!("127.0.0.1:{}", origin_seeder.listen_port());
         let candidates = vec![
             SwarmCandidate {
                 shard_id: "healthy-pack".into(),

@@ -29,18 +29,17 @@ You do **not** need a terminal, Docker, or any technical knowledge to use Raivo 
 3. Launch **Raivo Archive** from your Start Menu.
 
 ### 2. Try It Right Away
-When you open Raivo Archive for the first time, click **Load Public-Domain Sample Catalog** in the **Discover** tab. This loads sample public-domain EPUB and PDF books across two sample curators so you can test searching, reading, and eReader syncing immediately.
+When you open Raivo Archive for the first time, click **Load Public-Domain Sample Catalog** in the **Discover** tab. This loads sample public-domain EPUB and PDF books across two demo sample curators—plus a third sibling sample curator under **Recommended by Your Curators**—so you can test search, Web-of-Trust 1-click subscriptions, offline reading, and eReader Wi-Fi Sync immediately.
 
-### 3. Subscribe to Community Catalogs ("Curators")
-Because Raivo Archive has **no central website to take down**, book catalogs are published by independent volunteer groups called **Curators**. Each curator is identified by a cryptographic key (usually starting with `pk:` or `ed25519:`) instead of a domain name.
+### 3. Subscribe to Community Catalogs with 1 Click (`raivo://` Links, Packs & Web of Trust)
+Because Raivo Archive has **no central website to take down**, catalogs are published by independent volunteer groups called **Curators**. You **never** need to contact anyone privately or copy-paste JSON files:
 
-1. Click the **Curators** tab at the top of the app.
-2. Enter a friendly name under **Curator Alias** (for example, `Open Science Collective`).
-3. Paste the curator's public key into **Ed25519 Key (`pk:`/`ed25519:`) or M-of-N Policy JSON**.
-   - *(Optional)* If the curator shares a backup Nostr relay (`wss://...`) or local shard folder, paste it into the optional field.
-4. Click **Verify & Subscribe**.
+- **1-Click `raivo://` Invite Links (Easiest)**: Whenever a community posts a `raivo://subscribe?...` or `raivo://pack?...` link on a website, forum, blog, or chat, just **click the link** (the Windows `.msi` installer registers `raivo://` automatically) or paste it into **Curators → Add Curator by Invite Link or Pack** and click **Preview & Subscribe**. Review the confirmation popup and click **Subscribe to Curator**.
+- **OPML-Style Curator Packs (`.json` or URL)**: Paste a community Curator Pack URL (`https://.../starter-pack.json`) or click **Import Pack (.json)** to subscribe to an entire bundle of vetted curators at once (with checkboxes so you choose which ones to follow).
+- **Web-of-Trust In-App Discovery**: Once you follow even *one* curator, open the **Curators** tab and check **Recommended by Your Curators**. Sibling curators cryptographically vouched for inside your curators' signed manifests appear automatically with a **1-Click Subscribe** button.
+- **Share with Friends**: Click **Copy Invite Link** on any curator card (or **Export My Pack (.json)**) to share your favorite catalogs with a single link or file.
 
-> **Tip:** You can subscribe to as many curators as you want—for example, one for general literature, one for academic papers, and one for community metadata fixes. Raivo Archive merges results locally, removes duplicate files automatically, and lets curators with a higher **Trust Priority** win when fixing titles or authors.
+> **Note:** Curators shown in the built-in sample catalog (*Sample Science & Math*, *Sample Public-Domain Classics*, *Sample Reference & Errata*) are local offline demos—not external organizations. Manual raw `pk:` / `M-of-N` quorum entry remains available under **Curators → Advanced** for power users.
 
 ### 4. Search, Download & Read Offline
 1. Open the **Discover** tab and type in the search bar (or press `/` anywhere in the app). You can search by title, author, ISBN, or DOI and narrow results by **Format** (`EPUB` / `PDF`), **Language**, **Years**, or **STEM / Vector PDF**.
@@ -66,7 +65,7 @@ Simply keeping Raivo Archive open helps keep popular books fast and available fo
   - **Give more (or less) space**: Drag **Rolling Cache Budget** anywhere from `1 GiB` to `200 GiB`.
   - **Control bandwidth**: Set **Upload Rate Limit** (`0` = unlimited) or uncheck **Auto-seed cached Hot v2 books in background** when on a metered/mobile connection.
   - **Use a VPN, Tor, or I2P**: Under **Swarm Privacy Transport**, switch from Direct Clearnet to **I2P SAM v3 Bridge**, **SOCKS5 Proxy**, or **WireGuard / VPN Interface Bind**, then click **Apply Seeding & Privacy Policy**.
-- **Other non-technical ways to help**: Share trusted curator keys with friends, seed your favorite public-domain or open-access books by importing and pinning them, or report bugs and usability issues on [GitHub Issues](https://github.com/Raviolli1/Raivo-Archive/issues).
+- **Other non-technical ways to help**: Share `raivo://` invite links or exported Curator Packs with friends, seed your favorite public-domain or open-access books by importing and pinning them, or report bugs and usability issues on [GitHub Issues](https://github.com/Raviolli1/Raivo-Archive/issues).
 
 ---
 
@@ -74,7 +73,8 @@ Simply keeping Raivo Archive open helps keep popular books fast and available fo
 
 Everyday readers keep popular books alive; **volunteer hosters protect the rare, long-tail, and endangered books** so no part of the archive ever goes extinct.
 
-The headless **`library-pin`** daemon is designed to be **set-and-forget** and **privacy-first**:
+The headless **`library-pin`** daemon is designed to be **zero-file, set-and-forget, and privacy-first**:
+- **Zero-file curator onboarding (`--curator`)**: Pass any `raivo://subscribe?...` invite link, `pk:...` key, or Curator Pack URL once—`library-pin` automatically resolves cryptographically signed manifest updates over Mainline DHT (`BEP 44`), Nostr relays, and mirrors, caches verified manifests locally, and rejects rollbacks automatically.
 - **Hard disk cap**: Give it `100GB`, `500GB`, or `4TB`—it never exceeds your budget.
 - **Automatic rarity balancing**: Periodically inspects swarm health via BitTorrent Mainline DHT scrapes (`BEP 33`), automatically downloads and seeds under-replicated shards (`< 10` seeders by default) using randomized weighting (preventing volunteers from all dogpiling the same file), and can evict well-replicated surplus shards (`> 25` seeders) to rescue endangered ones.
 - **Fail-closed kill-switch**: In `i2p`, `socks5`, and `wireguard` modes, `library-pin` refuses to start if the anonymous transport is down and immediately pauses `libtorrent` if the tunnel drops while running—never falling back to your home IP.
@@ -82,28 +82,31 @@ The headless **`library-pin`** daemon is designed to be **set-and-forget** and *
 ### Option A (Recommended): 1-Command Docker + I2P Node
 Best for a home server, NAS (Unraid / TrueNAS / Synology), Raspberry Pi, or spare Linux PC. Runs `library-pin` paired with an isolated `i2pd` SAM v3.1 sidecar container—clearnet DHT, LSD, UPnP, and mixed peers are hard-disabled.
 
-**Prerequisites:** Docker and Docker Compose, spare storage, and a curator catalog file (a curator's `root_manifest.json`, a `PinCatalogFile` JSON, or a directory of `.torrent` files).
+**Prerequisites:** Docker and Docker Compose, spare storage, and either a `raivo://` invite link / Curator Pack (`LIBRARY_PIN_CURATOR`) or a local manifest/torrent directory (`LIBRARY_PIN_CATALOG`).
 
 ```bash
 # 1. Clone the repository
 git clone https://github.com/Raviolli1/Raivo-Archive.git
 cd Raivo-Archive
 
-# 2. Provide your curator's catalog file (mounted read-only at /config/catalog.json)
-mkdir -p deploy/config
-cp /path/to/root_manifest.json deploy/config/catalog.json
+# 2. Start the isolated I2P router + Library@Home auto-pinner
+#    (Zero-file mode: pass a raivo:// invite link, pk: key, or Curator Pack URL + optional anonymous proxy)
+LIBRARY_PIN_DISK_BUDGET=500GB \
+LIBRARY_PIN_CURATOR="raivo://subscribe?alias=Example&pk=pk:..." \
+docker compose -f deploy/docker-compose.library-pin.yml up -d
 
-# 3. Start the isolated I2P router + Library@Home auto-pinner (adjust disk budget to taste)
-LIBRARY_PIN_DISK_BUDGET=500GB docker compose -f deploy/docker-compose.library-pin.yml up -d
+#    Or if using a local root_manifest.json / .torrent folder in deploy/config/:
+#    LIBRARY_PIN_DISK_BUDGET=500GB LIBRARY_PIN_CATALOG=/config/catalog.json \
+#      docker compose -f deploy/docker-compose.library-pin.yml up -d
 
-# 4. Watch live logs to confirm I2P SAM handshake & shard pinning
+# 3. Watch live logs to confirm I2P SAM handshake & shard pinning
 docker compose -f deploy/docker-compose.library-pin.yml logs -f library-pin
 ```
 
-To change your disk budget later, update `LIBRARY_PIN_DISK_BUDGET` (e.g. `2TB`) and re-run `docker compose -f deploy/docker-compose.library-pin.yml up -d`. Pinned shards and state persist safely in the `library_pin_data` Docker volume.
+To change your disk budget later, update `LIBRARY_PIN_DISK_BUDGET` (e.g. `2TB`) and re-run `docker compose -f deploy/docker-compose.library-pin.yml up -d`. Pinned shards, verified manifests, and anti-rollback watermarks persist safely in the `library_pin_data` Docker volume.
 
 ### Option B: Bare-Metal Linux / Seedbox with WireGuard VPN or SOCKS5
-If you already run a WireGuard VPN interface (`wg0`) or a SOCKS5 proxy on a Linux host or VPS, build `library-pin` (see [Linux build prerequisites](#linux-ubuntu-2404--debian)) and run it directly:
+If you already run a WireGuard VPN interface (`wg0`) or a SOCKS5 proxy on a Linux host or VPS, build `library-pin` (see [Linux build prerequisites](#linux-ubuntu-2404--debian)) and point `--curator` directly at a `raivo://` invite link, `pk:...` key, or Curator Pack URL:
 
 ```bash
 # 1. Build the release binary
@@ -112,38 +115,38 @@ cargo build --release -p library-pin
 # 2. Verify your VPN / proxy kill-switch BEFORE seeding anything (--probe-only)
 ./target/release/library-pin --transport wireguard --wg-interface wg0 --probe-only
 
-# 3. Run a single test rebalance cycle and inspect the JSON report (--once)
+# 3. Run a single test resolve + rebalance cycle and inspect the JSON report (--once)
 ./target/release/library-pin \
   --disk-budget 500GB \
   --transport wireguard --wg-interface wg0 \
-  --catalog /path/to/root_manifest.json \
+  --curator "raivo://subscribe?alias=Example&pk=pk:..." \
   --storage-dir /var/lib/library-pin \
   --once
 
-# 4. Run continuously with optional bandwidth caps (e.g. 2 MiB/s upload, 5 MiB/s download)
+# 4. Run continuously with automatic manifest refresh and bandwidth caps (e.g. 2 MiB/s up, 5 MiB/s down)
 ./target/release/library-pin \
   --disk-budget 500GB \
   --transport wireguard --wg-interface wg0 \
-  --catalog /path/to/root_manifest.json \
+  --curator "raivo://subscribe?alias=Example&pk=pk:..." \
   --storage-dir /var/lib/library-pin \
   --upload-limit-kbps 2048 \
   --download-limit-kbps 5120
 ```
 
-For a **SOCKS5 proxy** (e.g., Tor or a private VPN SOCKS5 endpoint), swap the transport flags:
+For a **SOCKS5 proxy** (e.g., Tor `127.0.0.1:9050` or a private VPN SOCKS5 endpoint), swap the transport flags—all Nostr, HTTPS, and `.onion` manifest fetches automatically route through `SOCKS5h` with zero clearnet DNS leaks:
 ```bash
 ./target/release/library-pin \
   --disk-budget 250GB \
   --transport socks5 --socks5-proxy 127.0.0.1:9050 \
-  --catalog /path/to/root_manifest.json \
+  --curator "raivo://subscribe?alias=Example&pk=pk:..." \
   --storage-dir /var/lib/library-pin
 ```
 
 ### Option C: Institutional Mirrors, WebSeeds & Curators
 Universities, libraries, and high-bandwidth public-domain mirrors can contribute even further:
-- **High-Bandwidth Clearnet Pinning**: Run `library-pin --transport clearnet` for public-domain and open-access collections.
+- **High-Bandwidth Clearnet Pinning**: Run `library-pin --transport clearnet --curator <pk:...>` for public-domain and open-access collections.
 - **Static HTTP Mirrors (`BEP 19` WebSeeds & Search Shards)**: Host static `128 KiB` Tantivy search chunks or open-access book files on any cheap object storage, CDN, or Tor `.onion` static server—zero backend code or database required.
-- **Publish a Community Catalog**: Form an independent single-key or `M-of-N` quorum curator collective and publish signed root manifests over Mainline DHT (`BEP 44`), Nostr relays, and static mirrors using the [Operator & Curator CLI Workflows](#operator--curator-cli-workflows).
+- **Publish a Community Catalog**: Form an independent single-key or `M-of-N` quorum curator collective, publish signed root manifests over Mainline DHT (`BEP 44`), Nostr relays, and static mirrors, and generate clickable `raivo://subscribe?...` invite links using `curator-cli invite` in the [Operator & Curator CLI Workflows](#operator--curator-cli-workflows).
 
 ### Key Hoster Tuning Options (`library-pin`)
 
@@ -151,12 +154,16 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 | :--- | :--- | :--- |
 | `--disk-budget` / `LIBRARY_PIN_DISK_BUDGET` | `500GB` | Hard disk cap for auto-pinned shards (supports `GB`, `GiB`, `TB`, `TiB`, `MB`). |
 | `--transport` / `LIBRARY_PIN_TRANSPORT` | `i2p` | Privacy transport: `i2p` (default, fail-closed), `socks5`, `wireguard`, or `clearnet`. |
-| `--catalog` / `LIBRARY_PIN_CATALOG` | *(required)* | Path to a curator `SignedRootManifest` JSON, `PinCatalogFile` JSON, or `.torrent` folder. |
-| `--storage-dir` / `LIBRARY_PIN_STORAGE_DIR` | `./library_pin_data` | Directory for downloaded shards and atomic `pin_state.json`. |
+| `--curator` / `LIBRARY_PIN_CURATOR` | *(optional)* | Zero-file auto-resolving curator target: `pk:...`, `raivo://subscribe?...`, `raivo://pack?...`, Curator Pack URL, or `CuratorPack`/`GovernancePolicy` JSON path. |
+| `--catalog` / `LIBRARY_PIN_CATALOG` | *(optional)* | Local path to a `SignedRootManifest` JSON, `PinCatalogFile` JSON, or `.torrent` folder (can be combined with `--curator`). |
+| `--nostr-relay` / `LIBRARY_PIN_NOSTR_RELAYS` | *(none)* | Extra Nostr WebSocket relays (`wss://...`) for `--curator` manifest resolution. |
+| `--mirror-url` / `LIBRARY_PIN_MIRROR_URLS` | *(none)* | Extra HTTP/HTTPS/Tor `.onion` manifest mirrors for `--curator` resolution. |
+| `--manifest-proxy` / `LIBRARY_PIN_MANIFEST_PROXY` | *(none)* | Optional `SOCKS5h` proxy (`host:port`) for anonymous manifest/pack resolution (auto-set in `--transport socks5`). |
+| `--storage-dir` / `LIBRARY_PIN_STORAGE_DIR` | `./library_pin_data` | Directory for downloaded shards, cached verified manifests, anti-rollback watermarks, and `pin_state.json`. |
 | `--target-redundancy` | `10` | Minimum desired seeders per shard; shards below this count are prioritized. |
 | `--eviction-surplus` | `25` | Seeder count above which a shard may be evicted to rescue an endangered shard. |
 | `--upload-limit-kbps` / `--download-limit-kbps` | `0` *(unlimited)* | Optional bandwidth caps in KiB/s to keep host connections responsive. |
-| `--interval-secs` | `300` | Seconds between health scrapes, rebalancing, and kill-switch checks. |
+| `--interval-secs` | `300` | Seconds between manifest refreshes, health scrapes, rebalancing, and kill-switch checks. |
 | `--probe-only` / `--once` | `false` | Test the privacy kill-switch only (`--probe-only`) or run one rebalance cycle (`--once`). |
 
 ---
@@ -185,10 +192,10 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
   - Primary: `<1,000`-byte canonical bencode pointers published directly to the BitTorrent Mainline DHT via **`BEP 44` / `PKARR`** (`pk:<z-base-32>`).
   - Fallbacks: **Nostr** (`NIP-01` / `NIP-33` `kind: 30078` over RFC 6455 WebSocket) and **Tor `.onion` / HTTP mirrors** routed strictly over RFC 1928 `SOCKS5h` (`ATYP=0x03`, preventing clearnet DNS leaks).
   - Persisted atomic anti-rollback watermarks reject stale sequence numbers across restarts and untrusted mirrors; signed key-rotation notices allow seamless curator key handoffs.
-- **Federated Subscriptions**: Subscribe to any number of independent curators (e.g., *Open Science Collective*, *Public Domain Classics*, *Community Metadata Errata*). Search merges locally, deduplicates by `file_sha256`, tracks `curators_vouching`, and lets higher trust priority win metadata errata overrides.
+- **1-Click Discovery (`raivo://` Invites, Curator Packs & Web of Trust)**: Curators generate clickable `raivo://subscribe?...` links (registered automatically by the Windows `.msi`) and OPML-style JSON Curator Packs (`raivo://pack?...`), and can cryptographically vouch for sibling curators inside `recommended_curators`. Search merges locally across subscribed curators, deduplicates by `file_sha256`, tracks `curators_vouching`, and lets higher trust priority win metadata errata overrides.
 
 ### `Library@Home` Auto-Pinning Daemon & Privacy Layer (`crates/pin-daemon`, `tools/library-pin`)
-- Headless daemon (`library-pin --disk-budget 500GB --transport i2p`) that samples swarm health via iterative **`BEP 33` DHT Bloom-filter scrapes** (`BFsd` / `BFpe`), prioritizes under-replicated shards (`estimated_seeds < target_redundancy`) using **anti-stampede randomized weighted selection**, and can evict over-replicated surplus shards to rescue endangered works strictly within disk budget.
+- Headless daemon (`library-pin --disk-budget 500GB --transport i2p --curator <raivo://...|pk:...>`) that automatically resolves and updates verified curator manifests, samples swarm health via iterative **`BEP 33` DHT Bloom-filter scrapes** (`BFsd` / `BFpe`), prioritizes under-replicated shards (`estimated_seeds < target_redundancy`) using **anti-stampede randomized weighted selection**, and can evict over-replicated surplus shards to rescue endangered works strictly within disk budget.
 - **Fail-Closed Privacy Transports**: Native **I2P SAM v3.1** TCP client (`HELLO`, `DEST GENERATE`, `NAMING LOOKUP` with clearnet DHT and mixed peers hard-disabled), **SOCKS5** proxy probing (RFC 1928 / RFC 1929), and **WireGuard / VPN** interface binding (`listen_interfaces` + `outgoing_interfaces`) guarded by a live `KillSwitchSupervisor` that immediately pauses `libtorrent` if the anonymous tunnel drops.
 
 ### Offline Curation & Container Byte-Offset Indexing (`pipeline/`, `crates/container-index`, `tools/container-indexer`)
@@ -355,7 +362,7 @@ cargo run --release -p search-index -- build-offline-sqlite \
   --output-dir /data/offline_sqlite_bundle
 ```
 
-### 3. Sign (`M-of-N` Quorum), Publish & Resolve Serverless Manifests
+### 3. Sign (`M-of-N` Quorum), Publish & Share `raivo://` Invite Links / Packs
 ```bash
 cargo run --release -p curator-cli -- keygen --label alice --output /keys/alice.json
 cargo run --release -p curator-cli -- keygen --label bob   --output /keys/bob.json
@@ -365,9 +372,17 @@ cargo run --release -p curator-cli -- init-policy \
   --threshold 2 --signer /keys/alice.json --signer /keys/bob.json --signer /keys/carol.json \
   --output /data/quorum_2of3.json
 
+# Generate a clickable 1-click raivo:// invite link for readers & hosters
+cargo run --release -p curator-cli -- invite \
+  --alias "My Community Catalog" --policy /data/quorum_2of3.json \
+  --description "Verified open-access & public-domain books" \
+  --nostr-relay wss://relay.example.invalid \
+  --mirror-url https://mirror.example.invalid/manifest.json
+
+# Build & sign root manifest (optionally vouching for peer curators via --recommend-invite)
 cargo run --release -p curator-cli -- init-manifest \
   --key /keys/alice.json --policy /data/quorum_2of3.json \
-  --curator-name "Open Science Collective" --sequence 1 \
+  --curator-name "My Community Catalog" --sequence 1 \
   --base-shard-manifest /data/search_base_shard/index_manifest.json \
   --output /data/root_manifest_v1.json
 
@@ -378,19 +393,26 @@ cargo run --release -p curator-cli -- publish \
   --dht-bootstrap router.bittorrent.com:6881 \
   --nostr-relay ws://127.0.0.1:7777/ \
   --mirror-file /var/www/onion/manifest.json
+
+# Bundle multiple raivo:// invites into a shareable OPML-style Curator Pack JSON
+cargo run --release -p curator-cli -- export-pack \
+  --pack-name "Community Starter Pack" \
+  --invite "raivo://subscribe?alias=My+Community+Catalog&pk=pk:..." \
+  --output /data/starter-pack.json
 ```
 
 ### 4. Run a `Library@Home` Volunteer Auto-Pinning Node
 ```bash
-# Fail-closed I2P SAM v3.1 (default)
+# Zero-file mode over WireGuard VPN (auto-resolves & updates verified manifests)
+cargo run --release -p library-pin -- \
+  --disk-budget 500GB --transport wireguard --wg-interface wg0 \
+  --curator "raivo://subscribe?alias=My+Community+Catalog&pk=pk:..." \
+  --storage-dir /var/lib/library-pin
+
+# Fail-closed I2P SAM v3.1 (default) with local manifest or anonymous proxy
 cargo run --release -p library-pin -- \
   --disk-budget 500GB --transport i2p --i2p-sam 127.0.0.1:7656 \
   --catalog /data/root_manifest_v1.json --storage-dir /var/lib/library-pin
-
-# Or bind strictly to a WireGuard interface with live kill-switch supervision
-cargo run --release -p library-pin -- \
-  --disk-budget 500GB --transport wireguard --wg-interface wg0 \
-  --catalog /data/torrents_catalog/ --storage-dir /var/lib/library-pin
 ```
 
 ---

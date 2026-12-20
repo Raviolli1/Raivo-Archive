@@ -19,9 +19,11 @@ use base64::Engine as _;
 use bt_slicer::{FetchRequest, FetchTier, HybridArchiveClient};
 use libtorrent_bridge::{LibtorrentSession, SessionConfig};
 use manifest::{
-    CuratorSubscription, CuratorSubscriptionStore, FederatedCatalogSearcher, FederatedSearchHit,
-    FederatedSearchResponse, GovernancePolicy, SignedRootManifest,
+    fetch_curator_pack_from_url, parse_raivo_uri, CuratorInvite, CuratorPack, CuratorSubscription,
+    CuratorSubscriptionStore, DiscoveredCurator, FederatedCatalogSearcher, FederatedSearchHit,
+    FederatedSearchResponse, GovernancePolicy, RaivoLink, SignedRootManifest, BEP44_DEFAULT_SALT,
 };
+use pin_daemon::PrivacyTransport;
 use serde::{Deserialize, Serialize};
 use tantivy_p2p_vfs::{
     CatalogDocument, ChunkedVfsDirectory, LocalChunkFetcher, MultiShardSearcher,
@@ -33,6 +35,14 @@ use crate::epub::{parse_epub_file, ParsedEpubBook};
 use crate::error::ReaderCoreError;
 use crate::seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
 use crate::wifi_sync::{WifiSyncServer, WifiSyncStatus};
+
+/// Summary returned after importing one or more curators from a shareable [`CuratorPack`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackImportReport {
+    pub pack_name: String,
+    pub curators_imported: usize,
+    pub subscriptions: Vec<CuratorSubscription>,
+}
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -299,6 +309,135 @@ impl ReaderEngine {
 
     pub fn list_curators(&self) -> Vec<CuratorSubscription> {
         self.subscriptions.lock().unwrap().subscriptions.clone()
+    }
+
+    /// Subscribes to a curator from a validated [`CuratorInvite`].
+    pub fn subscribe_invite(
+        &self,
+        invite: CuratorInvite,
+    ) -> Result<Vec<CuratorSubscription>, ReaderCoreError> {
+        let sub = invite.to_subscription()?;
+        let mut store = self.subscriptions.lock().unwrap();
+        store.upsert(sub)?;
+        store.save_atomic(&self.subs_path)?;
+        Ok(store.subscriptions.clone())
+    }
+
+    /// Parses and subscribes to a single `raivo://subscribe?...` invite URI.
+    pub fn subscribe_invite_uri(
+        &self,
+        uri: &str,
+    ) -> Result<Vec<CuratorSubscription>, ReaderCoreError> {
+        match parse_raivo_uri(uri)? {
+            RaivoLink::Subscribe(invite) => self.subscribe_invite(invite),
+            RaivoLink::PackInline(pack) => Ok(self.import_curator_pack(pack, None)?.subscriptions),
+            RaivoLink::PackUrl { url, .. } => {
+                let pack = self.fetch_curator_pack_url(&url)?;
+                Ok(self.import_curator_pack(pack, None)?.subscriptions)
+            }
+        }
+    }
+
+    /// Imports selected (or all) curators from a shareable [`CuratorPack`].
+    pub fn import_curator_pack(
+        &self,
+        pack: CuratorPack,
+        selected_canonical_ids: Option<&[String]>,
+    ) -> Result<PackImportReport, ReaderCoreError> {
+        pack.validate()?;
+        let mut store = self.subscriptions.lock().unwrap();
+        let mut imported = 0usize;
+        for invite in &pack.curators {
+            let cid = invite.canonical_id()?;
+            if let Some(selected) = selected_canonical_ids {
+                if !selected.iter().any(|s| s == &cid) {
+                    continue;
+                }
+            }
+            store.upsert(invite.to_subscription()?)?;
+            imported += 1;
+        }
+        store.save_atomic(&self.subs_path)?;
+        Ok(PackImportReport {
+            pack_name: pack.pack_name,
+            curators_imported: imported,
+            subscriptions: store.subscriptions.clone(),
+        })
+    }
+
+    /// Downloads and validates a remote [`CuratorPack`] JSON URL, respecting configured SOCKS5 proxy.
+    pub fn fetch_curator_pack_url(&self, url: &str) -> Result<CuratorPack, ReaderCoreError> {
+        let socks5_proxy = match &self.settings.lock().unwrap().privacy_transport {
+            PrivacyTransport::Socks5 { host, port, .. } => Some(format!("{host}:{port}")),
+            _ => None,
+        };
+        Ok(fetch_curator_pack_from_url(
+            url,
+            socks5_proxy.as_deref(),
+            Duration::from_secs(15),
+        )?)
+    }
+
+    /// Generates a clickable `raivo://subscribe?...` invite link for an existing subscribed curator.
+    pub fn export_curator_invite(&self, alias_or_id: &str) -> Result<String, ReaderCoreError> {
+        let store = self.subscriptions.lock().unwrap();
+        let sub = store.find(alias_or_id).ok_or_else(|| {
+            ReaderCoreError::InvalidRequest(format!("curator '{alias_or_id}' not found"))
+        })?;
+        Ok(CuratorInvite::from_subscription(sub)?.to_uri()?)
+    }
+
+    /// Exports all currently subscribed curators as a shareable OPML-style [`CuratorPack`].
+    pub fn export_curator_pack(
+        &self,
+        pack_name: String,
+        description: Option<String>,
+    ) -> Result<CuratorPack, ReaderCoreError> {
+        let store = self.subscriptions.lock().unwrap();
+        if store.subscriptions.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest(
+                "subscribe to at least one curator before exporting a Curator Pack".into(),
+            ));
+        }
+        Ok(CuratorPack::from_subscriptions(
+            pack_name,
+            description,
+            None,
+            &store.subscriptions,
+        )?)
+    }
+
+    /// Lists sibling curators cryptographically vouched for by currently subscribed curators'
+    /// verified manifests (Web-of-Trust discovery).
+    pub fn list_recommended_curators(&self) -> Vec<DiscoveredCurator> {
+        self.subscriptions.lock().unwrap().recommended_curators()
+    }
+
+    /// One-click subscribes to a Web-of-Trust recommended curator by its canonical ID.
+    pub fn subscribe_recommended_curator(
+        &self,
+        canonical_id: &str,
+    ) -> Result<Vec<CuratorSubscription>, ReaderCoreError> {
+        let recs = self.list_recommended_curators();
+        let rec = recs
+            .into_iter()
+            .find(|r| r.canonical_id == canonical_id)
+            .ok_or_else(|| {
+                ReaderCoreError::InvalidRequest(format!(
+                    "recommended curator '{canonical_id}' not found in verified manifests"
+                ))
+            })?;
+        let invite = CuratorInvite {
+            alias: rec.alias,
+            governance: rec.governance,
+            description: rec.description,
+            trust_priority: rec.suggested_priority,
+            dht_salt: BEP44_DEFAULT_SALT.to_owned(),
+            nostr_relays: rec.nostr_relays,
+            mirror_urls: rec.mirror_urls,
+            local_shard_dir: rec.local_shard_dir,
+        };
+        self.subscribe_invite(invite)
     }
 
     /// Executes a faceted search across all subscribed curators' Phase 3 Tantivy shards

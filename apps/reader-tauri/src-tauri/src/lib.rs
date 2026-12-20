@@ -7,26 +7,43 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use index_compiler::{compile_tantivy_shard, ShardCompileOptions};
 use manifest::{
-    parse_ed25519_pubkey, CuratorKeypair, CuratorSubscription, FederatedSearchResponse,
-    GovernancePolicy,
+    parse_ed25519_pubkey, parse_raivo_uri, CuratorInvite, CuratorKeypair, CuratorPack,
+    CuratorSubscription, DiscoveredCurator, FederatedSearchResponse, GovernancePolicy, RaivoLink,
+    RecommendedCurator, RootManifestPayload, SignedRootManifest, MANIFEST_SCHEMA_VERSION,
 };
 use reader_core::{
     build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, DownloadJob, DownloadRequest,
-    ParsedEpubBook, ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress,
-    WifiSyncStatus,
+    PackImportReport, ParsedEpubBook, ReaderEngine, ReaderSearchRequest, ReaderSettings,
+    ReadingProgress, WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tantivy_p2p_vfs::CatalogDocument;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
+use tauri_plugin_deep_link::DeepLinkExt;
 
 /// Shared application state managed by Tauri v2 across all IPC commands.
 pub struct AppState {
     pub engine: Arc<ReaderEngine>,
+    pub pending_deep_links: Mutex<Vec<String>>,
+}
+
+/// Preview payload returned to the UI confirmation modal before subscribing to an invite or pack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CuratorImportPreview {
+    SingleInvite {
+        canonical_id: String,
+        invite: CuratorInvite,
+    },
+    Pack {
+        source_url: Option<String>,
+        pack: CuratorPack,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,6 +136,130 @@ fn remove_curator_subscription(
     state
         .engine
         .remove_curator(&alias_or_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn take_pending_deep_links(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let mut guard = state.pending_deep_links.lock().unwrap();
+    Ok(std::mem::take(&mut *guard))
+}
+
+#[tauri::command]
+async fn preview_curator_input(
+    state: State<'_, AppState>,
+    input: String,
+) -> Result<CuratorImportPreview, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err("Paste a raivo:// invite link, a Curator Pack URL, or Curator Pack JSON.".into());
+        }
+        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("raivo://") {
+            match parse_raivo_uri(trimmed).map_err(|e| e.to_string())? {
+                RaivoLink::Subscribe(invite) => {
+                    let canonical_id = invite.canonical_id().map_err(|e| e.to_string())?;
+                    Ok(CuratorImportPreview::SingleInvite {
+                        canonical_id,
+                        invite,
+                    })
+                }
+                RaivoLink::PackInline(pack) => Ok(CuratorImportPreview::Pack {
+                    source_url: None,
+                    pack,
+                }),
+                RaivoLink::PackUrl { url, .. } => {
+                    let pack = engine
+                        .fetch_curator_pack_url(&url)
+                        .map_err(|e| e.to_string())?;
+                    Ok(CuratorImportPreview::Pack {
+                        source_url: Some(url),
+                        pack,
+                    })
+                }
+            }
+        } else if trimmed.starts_with('{') {
+            let pack = CuratorPack::from_json_str(trimmed).map_err(|e| e.to_string())?;
+            Ok(CuratorImportPreview::Pack {
+                source_url: None,
+                pack,
+            })
+        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let pack = engine
+                .fetch_curator_pack_url(trimmed)
+                .map_err(|e| e.to_string())?;
+            Ok(CuratorImportPreview::Pack {
+                source_url: Some(trimmed.to_owned()),
+                pack,
+            })
+        } else {
+            Err("Unrecognized format. Paste a raivo://subscribe?... link, a Curator Pack https:// URL, or Curator Pack JSON.".into())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn confirm_subscribe_invite(
+    state: State<'_, AppState>,
+    invite: CuratorInvite,
+) -> Result<Vec<CuratorSubscription>, String> {
+    state
+        .engine
+        .subscribe_invite(invite)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn confirm_import_curator_pack(
+    state: State<'_, AppState>,
+    pack: CuratorPack,
+    selected_canonical_ids: Option<Vec<String>>,
+) -> Result<PackImportReport, String> {
+    state
+        .engine
+        .import_curator_pack(pack, selected_canonical_ids.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_curator_invite(
+    state: State<'_, AppState>,
+    alias_or_id: String,
+) -> Result<String, String> {
+    state
+        .engine
+        .export_curator_invite(&alias_or_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_curator_pack(
+    state: State<'_, AppState>,
+    pack_name: String,
+    description: Option<String>,
+) -> Result<CuratorPack, String> {
+    state
+        .engine
+        .export_curator_pack(pack_name, description)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_recommended_curators(state: State<'_, AppState>) -> Result<Vec<DiscoveredCurator>, String> {
+    Ok(state.engine.list_recommended_curators())
+}
+
+#[tauri::command]
+fn subscribe_recommended_curator(
+    state: State<'_, AppState>,
+    canonical_id: String,
+) -> Result<Vec<CuratorSubscription>, String> {
+    state
+        .engine
+        .subscribe_recommended_curator(&canonical_id)
         .map_err(|e| e.to_string())
 }
 
@@ -485,26 +626,120 @@ pub fn bootstrap_sample_public_domain_library(
 
     let k1 = CuratorKeypair::generate().map_err(|e| e.to_string())?;
     let k2 = CuratorKeypair::generate().map_err(|e| e.to_string())?;
+    let k3 = CuratorKeypair::generate().map_err(|e| e.to_string())?;
+
+    // Compile a 3rd sample shard vouched for via Web-of-Trust `recommended_curators`
+    // so new users can test 1-click recommended curator discovery immediately!
+    let shard_c = sample_root.join("shard_sample_reference");
+    let docs_c = vec![CatalogDocument {
+        work_cluster_id: "W-SHANNON-ERRATA".into(),
+        title: "A Mathematical Theory of Communication (Annotated 1948 Reprint)".into(),
+        author: Some("Claude E. Shannon".into()),
+        isbn13: None,
+        doi: Some("10.1002/j.1538-7305.1948.tb01338.x".into()),
+        language: Some("en".into()),
+        format: "pdf".into(),
+        year: Some(1948),
+        is_stem: true,
+        filesize: pdf1.len() as u64,
+        demand_score: 145.0,
+        file_sha256: Some(sha3),
+        file_md5: None,
+        bt2_merkle_root: None,
+        v1_infohash: None,
+        v2_infohash: None,
+        collection_name: Some("sample-reference-v2".into()),
+        oa_pdf_url: None,
+        retrieval_json: None,
+    }];
+    compile_tantivy_shard(
+        &docs_c,
+        &shard_c,
+        &ShardCompileOptions {
+            shard_id: "sample-reference-errata".into(),
+            build_torrent: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let signed_a = SignedRootManifest::sign_new(
+        RootManifestPayload {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            curator_pubkey: k1.ed25519_uri(),
+            curator_name: "Sample Science & Math".into(),
+            sequence: 1,
+            timestamp: 1_797_724_800,
+            base_index_bt2: format!("btmh:1220{}", "11".repeat(32)),
+            base_manifest_sha256: "22".repeat(32),
+            delta_segments: vec![],
+            offline_sqlite_bt2: None,
+            bootstrap_relays: vec![],
+            key_rotation: None,
+            recommended_curators: vec![RecommendedCurator {
+                alias: "Sample Reference & Errata".into(),
+                governance: GovernancePolicy::single_key(&k3.public_key_bytes()),
+                description: Some(
+                    "Demo sibling curator with annotated metadata errata (click Subscribe to try Web-of-Trust discovery)."
+                        .into(),
+                ),
+                suggested_priority: 120,
+                nostr_relays: vec![],
+                mirror_urls: vec![],
+                local_shard_dir: Some(shard_c.to_string_lossy().into_owned()),
+            }],
+        },
+        &k1,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let signed_b = SignedRootManifest::sign_new(
+        RootManifestPayload {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            curator_pubkey: k2.ed25519_uri(),
+            curator_name: "Sample Public-Domain Classics".into(),
+            sequence: 1,
+            timestamp: 1_797_724_801,
+            base_index_bt2: format!("btmh:1220{}", "33".repeat(32)),
+            base_manifest_sha256: "44".repeat(32),
+            delta_segments: vec![],
+            offline_sqlite_bt2: None,
+            bootstrap_relays: vec![],
+            key_rotation: None,
+            recommended_curators: vec![RecommendedCurator {
+                alias: "Sample Reference & Errata".into(),
+                governance: GovernancePolicy::single_key(&k3.public_key_bytes()),
+                description: None,
+                suggested_priority: 120,
+                nostr_relays: vec![],
+                mirror_urls: vec![],
+                local_shard_dir: Some(shard_c.to_string_lossy().into_owned()),
+            }],
+        },
+        &k2,
+    )
+    .map_err(|e| e.to_string())?;
+
     engine
         .upsert_curator(
-            "Open Science Collective".into(),
+            "Sample Science & Math".into(),
             GovernancePolicy::single_key(&k1.public_key_bytes()),
             80,
             Some(shard_a.clone()),
             vec![],
             vec![],
-            None,
+            Some(signed_a),
         )
         .map_err(|e| e.to_string())?;
     engine
         .upsert_curator(
-            "Public Domain Classics".into(),
+            "Sample Public-Domain Classics".into(),
             GovernancePolicy::single_key(&k2.public_key_bytes()),
             100,
             Some(shard_b),
             vec![],
             vec![],
-            None,
+            Some(signed_b),
         )
         .map_err(|e| e.to_string())?;
 
@@ -583,7 +818,20 @@ pub fn run() {
         )
         .init();
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }));
+    }
+
+    builder
+        .plugin(tauri_plugin_deep_link::init())
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -591,9 +839,47 @@ pub fn run() {
                 .unwrap_or_else(|_| PathBuf::from("./raivo_archive_data"));
             let engine = ReaderEngine::open(&data_dir, false)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+
+            let mut initial_links = Vec::new();
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for u in urls {
+                    let s = u.to_string();
+                    if s.len() >= 8 && s[..8].eq_ignore_ascii_case("raivo://") {
+                        initial_links.push(s);
+                    }
+                }
+            }
+            for arg in std::env::args().skip(1) {
+                if arg.len() >= 8
+                    && arg[..8].eq_ignore_ascii_case("raivo://")
+                    && !initial_links.iter().any(|existing| existing == &arg)
+                {
+                    initial_links.push(arg);
+                }
+            }
+
             app.manage(AppState {
                 engine: Arc::new(engine),
+                pending_deep_links: Mutex::new(initial_links),
             });
+
+            let app_handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    let s = url.to_string();
+                    if s.len() >= 8 && s[..8].eq_ignore_ascii_case("raivo://") {
+                        if let Some(state) = app_handle.try_state::<AppState>() {
+                            state.pending_deep_links.lock().unwrap().push(s.clone());
+                        }
+                        let _ = app_handle.emit("raivo-deep-link", &s);
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -602,6 +888,14 @@ pub fn run() {
             list_curators,
             add_curator_subscription,
             remove_curator_subscription,
+            take_pending_deep_links,
+            preview_curator_input,
+            confirm_subscribe_invite,
+            confirm_import_curator_pack,
+            export_curator_invite,
+            export_curator_pack,
+            list_recommended_curators,
+            subscribe_recommended_curator,
             start_download,
             list_downloads,
             list_local_library,
@@ -627,7 +921,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sample_bootstrap_creates_valid_pdf_and_federated_epub_catalog() {
+    fn sample_bootstrap_creates_valid_pdf_federated_catalog_and_web_of_trust_recs() {
         let dir = std::env::temp_dir().join(format!(
             "raivo_archive_tauri_test_{}",
             std::process::id()
@@ -647,18 +941,43 @@ mod tests {
             .unwrap();
         assert_eq!(hits.hits.len(), 1);
         assert_eq!(hits.hits[0].curators_vouching.len(), 2);
-        assert_eq!(hits.hits[0].primary_curator, "Public Domain Classics");
+        assert_eq!(hits.hits[0].primary_curator, "Sample Public-Domain Classics");
 
-        // Verify valid PDF bytes readable via base64 helper
-        let pdf_hits = engine
+        // Verify Web-of-Trust recommended curator vouched by BOTH sample curators
+        let recs = engine.list_recommended_curators();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].alias, "Sample Reference & Errata");
+        assert_eq!(recs[0].recommended_by.len(), 2);
+        assert!(!recs[0].already_subscribed);
+
+        // 1-Click subscribe to recommended curator activates its errata priority (120)
+        let after = engine
+            .subscribe_recommended_curator(&recs[0].canonical_id)
+            .unwrap();
+        assert_eq!(after.len(), 3);
+        let shannon_hits = engine
             .search(ReaderSearchRequest {
                 text: "Communication".into(),
                 format: Some("pdf".into()),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(pdf_hits.hits.len(), 1);
-        let sha = pdf_hits.hits[0].doc.file_sha256.as_deref().unwrap();
+        assert_eq!(shannon_hits.hits.len(), 1);
+        assert_eq!(shannon_hits.hits[0].primary_curator, "Sample Reference & Errata");
+        assert_eq!(shannon_hits.hits[0].curators_vouching.len(), 2);
+
+        // Export clickable raivo:// invite link and round-trip verify
+        let invite_uri = engine
+            .export_curator_invite("Sample Public-Domain Classics")
+            .unwrap();
+        assert!(invite_uri.starts_with("raivo://subscribe?"));
+        let pack = engine
+            .export_curator_pack("My Starter Pack".into(), Some("Exported".into()))
+            .unwrap();
+        assert_eq!(pack.curators.len(), 3);
+
+        // Verify valid PDF bytes readable via base64 helper
+        let sha = shannon_hits.hits[0].doc.file_sha256.as_deref().unwrap();
         let b64 = engine.read_pdf_base64(sha).unwrap();
         assert!(b64.starts_with("JVBERi0xLjQ")); // "%PDF-1.4" in Base64!
 

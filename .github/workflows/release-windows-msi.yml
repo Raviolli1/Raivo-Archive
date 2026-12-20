@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to create or update (e.g. v0.1.0)"
+        description: "Release tag to create or update (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
         type: string
       publish_release:
         description: "Publish MSI and SHA256SUMS.txt to GitHub Releases"
@@ -165,11 +165,14 @@ jobs:
               "",
               "### Quick Install",
               "1. Download the ``.msi`` installer below (optionally verify with ``SHA256SUMS.txt``).",
-              "2. Double-click to install **Raivo Archive** (includes automatic WebView2 bootstrapping and clean in-place upgrades).",
+              "2. Double-click to install **Raivo Archive** (automatically registers the ``raivo://`` 1-click invite protocol, bootstraps WebView2, and supports clean in-place upgrades).",
               "3. Launch **Raivo Archive** from the Start Menu.",
               "",
-              "### Included",
-              "- Native desktop reader (Tauri v2 + Svelte 5 + Rust + statically linked ``libtorrent-rasterbar`` 2.0)",
+              "### Highlights",
+              "- **1-Click ``raivo://`` Invite Links & Curator Packs**: Click any ``raivo://subscribe?...`` or ``raivo://pack?...`` link (or import a ``.json`` / HTTPS Curator Pack) with a confirmation dialog—no raw keys or JSON editing required.",
+              "- **Web-of-Trust Curator Discovery**: Automatically surface sibling curators cryptographically vouched for inside your subscribed curators' signed manifests with 1-click Subscribe.",
+              "- **Zero-File Hoster Onboarding**: ``library-pin --curator <pk:...|raivo://...|pack.json>`` automatically resolves and updates verified manifests over Mainline DHT, Nostr, and Tor/HTTPS mirrors.",
+              "- Native desktop reader (Tauri v2 + Svelte 5 + Rust + statically linked ``libtorrent-rasterbar`` 2.1)",
               "- Federated zero-backend faceted search + offline SQLite FTS5 support",
               "- Built-in offline EPUB 2/3 & PDF reader with reading bookmarks",
               "- 1-click KOReader / OPDS 1.2 local Wi-Fi Sync with offline QR code & 6-digit PIN",

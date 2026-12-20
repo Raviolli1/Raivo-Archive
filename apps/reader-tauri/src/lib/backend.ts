@@ -1,11 +1,17 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AppStatusSnapshot,
   CachedBookEntry,
   CatalogDocument,
+  CuratorImportPreview,
+  CuratorInvite,
+  CuratorPack,
   CuratorSubscription,
+  DiscoveredCurator,
   DownloadJob,
   FederatedSearchResponse,
+  PackImportReport,
   ParsedEpubBook,
   ReaderSearchRequest,
   ReaderSettings,
@@ -44,7 +50,7 @@ let previewWifi: WifiSyncStatus | null = null;
 const previewProgress = new Map<string, ReadingProgress>();
 let previewCurators: CuratorSubscription[] = [
   {
-    alias: 'Open Science Collective',
+    alias: 'Sample Science & Math',
     governance: {
       mode: 'threshold_quorum',
       threshold: 2,
@@ -56,10 +62,10 @@ let previewCurators: CuratorSubscription[] = [
     nostr_relays: ['wss://relay.example.invalid'],
     mirror_urls: [],
     last_seen_sequence: 42,
-    local_shard_dir: '/local/shards/open-science',
+    local_shard_dir: '/local/shards/sample-science',
   },
   {
-    alias: 'Public Domain Classics',
+    alias: 'Sample Public-Domain Classics',
     governance: { mode: 'single_key', public_key: 'ed25519:4e2a90c188b211f0' },
     trust_priority: 100,
     enabled: true,
@@ -67,7 +73,22 @@ let previewCurators: CuratorSubscription[] = [
     nostr_relays: [],
     mirror_urls: [],
     last_seen_sequence: 19,
-    local_shard_dir: '/local/shards/public-domain',
+    local_shard_dir: '/local/shards/sample-classics',
+  },
+];
+
+let previewRecommended: DiscoveredCurator[] = [
+  {
+    canonical_id: 'pk:sampleerratacuratorkey000000000000000000000000000000',
+    alias: 'Sample Reference & Errata',
+    governance: { mode: 'single_key', public_key: 'ed25519:9a8b7c6d5e4f3021' },
+    description: 'Demo sibling curator with annotated metadata errata vouched by your sample curators.',
+    suggested_priority: 120,
+    nostr_relays: [],
+    mirror_urls: [],
+    local_shard_dir: null,
+    recommended_by: ['Sample Public-Domain Classics', 'Sample Science & Math'],
+    already_subscribed: false,
   },
 ];
 
@@ -455,4 +476,164 @@ export async function seedSampleCatalog(): Promise<SampleBootstrapResult> {
     books_imported: previewBooks.length,
     shard_dir: '/preview/sample_public_domain',
   };
+}
+
+export async function takePendingDeepLinks(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>('take_pending_deep_links');
+  }
+  return [];
+}
+
+export async function listenDeepLinks(
+  handler: (uri: string) => void
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return listen<string>('raivo-deep-link', (event) => {
+    if (typeof event.payload === 'string' && event.payload.trim()) {
+      handler(event.payload.trim());
+    }
+  });
+}
+
+export async function previewCuratorInput(input: string): Promise<CuratorImportPreview> {
+  if (isTauriRuntime()) {
+    return invoke<CuratorImportPreview>('preview_curator_input', { input });
+  }
+  const trimmed = input.trim();
+  if (trimmed.startsWith('{')) {
+    const pack = JSON.parse(trimmed) as CuratorPack;
+    return { kind: 'pack', source_url: null, pack };
+  }
+  if (trimmed.toLowerCase().startsWith('raivo://subscribe?')) {
+    const params = new URLSearchParams(trimmed.slice('raivo://subscribe?'.length));
+    const alias = params.get('alias') ?? params.get('name') ?? 'Community Curator';
+    const pk = params.get('pk') ?? params.get('key') ?? 'pk:preview';
+    return {
+      kind: 'single_invite',
+      canonical_id: pk,
+      invite: {
+        alias,
+        governance: { mode: 'single_key', public_key: pk },
+        description: params.get('desc'),
+        trust_priority: Number(params.get('priority') ?? '50') || 50,
+        dht_salt: params.get('salt') ?? 'dlib:v1',
+        nostr_relays: params.getAll('relay'),
+        mirror_urls: params.getAll('mirror'),
+        local_shard_dir: null,
+      },
+    };
+  }
+  throw new Error('Paste a raivo://subscribe?... link, a Curator Pack URL, or Curator Pack JSON.');
+}
+
+export async function confirmSubscribeInvite(
+  invite: CuratorInvite
+): Promise<CuratorSubscription[]> {
+  if (isTauriRuntime()) {
+    return invoke<CuratorSubscription[]>('confirm_subscribe_invite', { invite });
+  }
+  previewCurators = [
+    ...previewCurators.filter((c) => c.alias !== invite.alias),
+    {
+      alias: invite.alias,
+      governance: invite.governance,
+      trust_priority: invite.trust_priority,
+      enabled: true,
+      dht_salt: invite.dht_salt,
+      nostr_relays: invite.nostr_relays,
+      mirror_urls: invite.mirror_urls,
+      last_seen_sequence: 0,
+      local_shard_dir: invite.local_shard_dir ?? null,
+    },
+  ];
+  return [...previewCurators];
+}
+
+export async function confirmImportCuratorPack(
+  pack: CuratorPack,
+  selectedCanonicalIds: string[] | null = null
+): Promise<PackImportReport> {
+  if (isTauriRuntime()) {
+    return invoke<PackImportReport>('confirm_import_curator_pack', {
+      pack,
+      selectedCanonicalIds,
+    });
+  }
+  for (const inv of pack.curators) {
+    await confirmSubscribeInvite(inv);
+  }
+  return {
+    pack_name: pack.pack_name,
+    curators_imported: pack.curators.length,
+    subscriptions: [...previewCurators],
+  };
+}
+
+export async function exportCuratorInvite(aliasOrId: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_curator_invite', { aliasOrId });
+  }
+  const sub = previewCurators.find((c) => c.alias === aliasOrId);
+  if (!sub) throw new Error(`Curator "${aliasOrId}" not found.`);
+  const pk = sub.governance.mode === 'single_key' ? sub.governance.public_key : 'quorum';
+  return `raivo://subscribe?alias=${encodeURIComponent(sub.alias)}&pk=${encodeURIComponent(pk)}`;
+}
+
+export async function exportCuratorPack(
+  packName: string,
+  description: string | null = null
+): Promise<CuratorPack> {
+  if (isTauriRuntime()) {
+    return invoke<CuratorPack>('export_curator_pack', { packName, description });
+  }
+  return {
+    schema_version: 1,
+    pack_name: packName,
+    description,
+    maintainer: null,
+    updated_at: Math.floor(Date.now() / 1000),
+    curators: previewCurators.map((c) => ({
+      alias: c.alias,
+      governance: c.governance,
+      description: null,
+      trust_priority: c.trust_priority,
+      dht_salt: c.dht_salt,
+      nostr_relays: c.nostr_relays,
+      mirror_urls: c.mirror_urls,
+      local_shard_dir: c.local_shard_dir,
+    })),
+  };
+}
+
+export async function listRecommendedCurators(): Promise<DiscoveredCurator[]> {
+  if (isTauriRuntime()) {
+    return invoke<DiscoveredCurator[]>('list_recommended_curators');
+  }
+  return [...previewRecommended];
+}
+
+export async function subscribeRecommendedCurator(
+  canonicalId: string
+): Promise<CuratorSubscription[]> {
+  if (isTauriRuntime()) {
+    return invoke<CuratorSubscription[]>('subscribe_recommended_curator', { canonicalId });
+  }
+  const rec = previewRecommended.find((r) => r.canonical_id === canonicalId);
+  if (!rec) throw new Error('Recommended curator not found.');
+  previewRecommended = previewRecommended.map((r) =>
+    r.canonical_id === canonicalId ? { ...r, already_subscribed: true } : r
+  );
+  return confirmSubscribeInvite({
+    alias: rec.alias,
+    governance: rec.governance,
+    description: rec.description ?? null,
+    trust_priority: rec.suggested_priority,
+    dht_salt: 'dlib:v1',
+    nostr_relays: rec.nostr_relays,
+    mirror_urls: rec.mirror_urls,
+    local_shard_dir: rec.local_shard_dir ?? null,
+  });
 }

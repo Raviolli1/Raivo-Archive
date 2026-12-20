@@ -214,6 +214,102 @@ impl CuratorSubscriptionStore {
         sub.latest_manifest = Some(manifest);
         Ok(report)
     }
+
+    /// Aggregates cryptographically signed `recommended_curators` from all enabled
+    /// subscriptions' verified `latest_manifest`s into a deduplicated Web-of-Trust
+    /// discovery list, ordered by number of vouching curators descending.
+    pub fn recommended_curators(&self) -> Vec<DiscoveredCurator> {
+        let subscribed_ids: std::collections::HashSet<String> = self
+            .subscriptions
+            .iter()
+            .filter_map(|s| s.governance.canonical_id().ok())
+            .collect();
+
+        let mut merged: HashMap<String, DiscoveredCurator> = HashMap::new();
+
+        for sub in &self.subscriptions {
+            if !sub.enabled {
+                continue;
+            }
+            let Some(ref manifest) = sub.latest_manifest else {
+                continue;
+            };
+            for rec in &manifest.payload.recommended_curators {
+                let Ok(cid) = rec.governance.canonical_id() else {
+                    continue;
+                };
+                if let Some(entry) = merged.get_mut(&cid) {
+                    if !entry.recommended_by.iter().any(|r| r == &sub.alias) {
+                        entry.recommended_by.push(sub.alias.clone());
+                    }
+                    if entry.description.is_none() && rec.description.is_some() {
+                        entry.description = rec.description.clone();
+                    }
+                    if entry.local_shard_dir.is_none() && rec.local_shard_dir.is_some() {
+                        entry.local_shard_dir = rec.local_shard_dir.clone();
+                    }
+                    for r in &rec.nostr_relays {
+                        if !entry.nostr_relays.iter().any(|x| x == r) {
+                            entry.nostr_relays.push(r.clone());
+                        }
+                    }
+                    for m in &rec.mirror_urls {
+                        if !entry.mirror_urls.iter().any(|x| x == m) {
+                            entry.mirror_urls.push(m.clone());
+                        }
+                    }
+                } else {
+                    merged.insert(
+                        cid.clone(),
+                        DiscoveredCurator {
+                            canonical_id: cid.clone(),
+                            alias: rec.alias.clone(),
+                            governance: rec.governance.clone(),
+                            description: rec.description.clone(),
+                            suggested_priority: rec.suggested_priority,
+                            nostr_relays: rec.nostr_relays.clone(),
+                            mirror_urls: rec.mirror_urls.clone(),
+                            local_shard_dir: rec.local_shard_dir.clone(),
+                            recommended_by: vec![sub.alias.clone()],
+                            already_subscribed: subscribed_ids.contains(&cid),
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut out: Vec<DiscoveredCurator> = merged.into_values().collect();
+        for item in &mut out {
+            item.recommended_by.sort();
+        }
+        out.sort_by(|a, b| {
+            a.already_subscribed
+                .cmp(&b.already_subscribed)
+                .then_with(|| b.recommended_by.len().cmp(&a.recommended_by.len()))
+                .then_with(|| a.alias.cmp(&b.alias))
+        });
+        out
+    }
+}
+
+/// Web-of-Trust curator discovered through one or more subscribed curators' signed manifests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredCurator {
+    pub canonical_id: String,
+    pub alias: String,
+    pub governance: GovernancePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub suggested_priority: u32,
+    #[serde(default)]
+    pub nostr_relays: Vec<String>,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_shard_dir: Option<String>,
+    /// Aliases of your currently subscribed curators that cryptographically vouch for this curator.
+    pub recommended_by: Vec<String>,
+    pub already_subscribed: bool,
 }
 
 /// A search hit merged across one or more independent subscribed curators.
@@ -587,6 +683,7 @@ mod tests {
                     effective_sequence: 11,
                     reason: Some("Upgrade single key to 2-of-2 multi-curator quorum".into()),
                 }),
+                recommended_curators: vec![],
             },
             &old_key,
         )
@@ -610,6 +707,7 @@ mod tests {
                 offline_sqlite_bt2: None,
                 bootstrap_relays: vec![],
                 key_rotation: None,
+                recommended_curators: vec![],
             },
             &old_key,
         )
@@ -636,6 +734,7 @@ mod tests {
                 offline_sqlite_bt2: None,
                 bootstrap_relays: vec![],
                 key_rotation: None,
+                recommended_curators: vec![],
             },
             &new_k1,
         )
@@ -653,5 +752,135 @@ mod tests {
         let sub = reloaded.find("gutenberg-mirror").unwrap();
         assert_eq!(sub.governance, new_quorum);
         assert_eq!(sub.last_seen_sequence, 11);
+    }
+
+    #[test]
+    fn web_of_trust_recommendations_aggregate_deduplicate_and_cover_signature() {
+        use crate::model::RecommendedCurator;
+
+        let cur_a = CuratorKeypair::generate().unwrap();
+        let cur_b = CuratorKeypair::generate().unwrap();
+        let peer_x = CuratorKeypair::generate().unwrap();
+        let peer_y = CuratorKeypair::generate().unwrap();
+
+        let peer_x_gov = GovernancePolicy::single_key(&peer_x.public_key_bytes());
+        let peer_y_gov = GovernancePolicy::single_key(&peer_y.public_key_bytes());
+
+        let mut store = CuratorSubscriptionStore::default();
+        store
+            .upsert(
+                CuratorSubscription::new(
+                    "Curator A",
+                    GovernancePolicy::single_key(&cur_a.public_key_bytes()),
+                    80,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        store
+            .upsert(
+                CuratorSubscription::new(
+                    "Curator B",
+                    GovernancePolicy::single_key(&cur_b.public_key_bytes()),
+                    90,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let m_a = SignedRootManifest::sign_new(
+            RootManifestPayload {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                curator_pubkey: cur_a.ed25519_uri(),
+                curator_name: "Curator A".into(),
+                sequence: 1,
+                timestamp: 1_797_724_800,
+                base_index_bt2: format!("btmh:1220{}", "11".repeat(32)),
+                base_manifest_sha256: "22".repeat(32),
+                delta_segments: vec![],
+                offline_sqlite_bt2: None,
+                bootstrap_relays: vec![],
+                key_rotation: None,
+                recommended_curators: vec![
+                    RecommendedCurator {
+                        alias: "Peer X Errata".into(),
+                        governance: peer_x_gov.clone(),
+                        description: Some("Metadata corrections".into()),
+                        suggested_priority: 95,
+                        nostr_relays: vec!["wss://relay1.example.invalid".into()],
+                        mirror_urls: vec![],
+                        local_shard_dir: None,
+                    },
+                    RecommendedCurator {
+                        alias: "Peer Y Archives".into(),
+                        governance: peer_y_gov.clone(),
+                        description: Some("Historical scans".into()),
+                        suggested_priority: 60,
+                        nostr_relays: vec![],
+                        mirror_urls: vec![],
+                        local_shard_dir: None,
+                    },
+                ],
+            },
+            &cur_a,
+        )
+        .unwrap();
+
+        // Tampering with recommended_curators after signing MUST break verification!
+        let mut tampered = m_a.clone();
+        tampered.payload.recommended_curators[0].alias = "Injected Evil Alias".into();
+        assert!(store.apply_verified_manifest("Curator A", tampered).is_err());
+
+        store.apply_verified_manifest("Curator A", m_a).unwrap();
+
+        let m_b = SignedRootManifest::sign_new(
+            RootManifestPayload {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                curator_pubkey: cur_b.ed25519_uri(),
+                curator_name: "Curator B".into(),
+                sequence: 1,
+                timestamp: 1_797_724_801,
+                base_index_bt2: format!("btmh:1220{}", "33".repeat(32)),
+                base_manifest_sha256: "44".repeat(32),
+                delta_segments: vec![],
+                offline_sqlite_bt2: None,
+                bootstrap_relays: vec![],
+                key_rotation: None,
+                recommended_curators: vec![RecommendedCurator {
+                    alias: "Peer X Errata".into(),
+                    governance: peer_x_gov.clone(),
+                    description: None,
+                    suggested_priority: 95,
+                    nostr_relays: vec!["wss://relay2.example.invalid".into()],
+                    mirror_urls: vec!["https://mirror.example.invalid/x.json".into()],
+                    local_shard_dir: None,
+                }],
+            },
+            &cur_b,
+        )
+        .unwrap();
+        store.apply_verified_manifest("Curator B", m_b).unwrap();
+
+        // Peer X is vouched by BOTH Curator A and Curator B -> ranks #1 with merged relays/mirrors
+        let recs = store.recommended_curators();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].alias, "Peer X Errata");
+        assert_eq!(recs[0].recommended_by, vec!["Curator A", "Curator B"]);
+        assert_eq!(recs[0].nostr_relays.len(), 2);
+        assert_eq!(recs[0].mirror_urls.len(), 1);
+        assert!(!recs[0].already_subscribed);
+
+        // Once subscribed, Peer X flips to already_subscribed = true
+        store
+            .upsert(CuratorSubscription::new("Peer X Errata", peer_x_gov, 95).unwrap())
+            .unwrap();
+        let recs_after = store.recommended_curators();
+        let px = recs_after
+            .iter()
+            .find(|r| r.alias == "Peer X Errata")
+            .unwrap();
+        assert!(px.already_subscribed);
+        // Unsubscribed Peer Y now sorts ahead of already-subscribed Peer X
+        assert_eq!(recs_after[0].alias, "Peer Y Archives");
     }
 }

@@ -12,6 +12,7 @@
 
 pub mod balancer;
 pub mod bep33;
+pub mod curator_source;
 pub mod daemon;
 pub mod error;
 pub mod privacy;
@@ -24,9 +25,13 @@ pub use bep33::{
     Bep33BloomFilter, LibtorrentBep33Scraper, SwarmScrapeEstimate, SwarmScraper,
     BEP33_FILTER_BITS, BEP33_FILTER_BYTES,
 };
+pub use curator_source::{
+    parse_curator_specs, CuratorCatalogResolver, CuratorResolutionSummary, CuratorSeedSpec,
+    ResolvedCuratorStatus,
+};
 pub use daemon::{
-    load_candidates_from_path, PinCatalogFile, PinDaemon, PinDaemonConfig, PinStateStore,
-    PinnedShardRecord, RebalanceCycleReport,
+    candidates_from_signed_manifest, load_candidates_from_path, PinCatalogFile, PinDaemon,
+    PinDaemonConfig, PinStateStore, PinnedShardRecord, RebalanceCycleReport,
 };
 pub use error::PinDaemonError;
 pub use privacy::{

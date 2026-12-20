@@ -2,27 +2,41 @@
   import { onDestroy, onMount } from 'svelte';
   import {
     addCuratorSubscription,
+    confirmImportCuratorPack,
+    confirmSubscribeInvite,
     deleteLocalBook,
+    exportCuratorInvite,
+    exportCuratorPack,
     getAppStatus,
     importLocalBook,
     isTauriRuntime,
     listCurators,
     listLocalLibrary,
+    listRecommendedCurators,
+    listenDeepLinks,
+    previewCuratorInput,
     removeCuratorSubscription,
     searchCatalog,
     seedSampleCatalog,
     startDownload,
+    subscribeRecommendedCurator,
+    takePendingDeepLinks,
     togglePinBook,
     updateSettings,
   } from './lib/backend';
   import { formatBytes, governanceLabel, shortHash, sourceTierLabel } from './lib/format';
+  import CuratorImportModal from './lib/components/CuratorImportModal.svelte';
   import ReaderModal from './lib/components/ReaderModal.svelte';
   import WifiSyncModal from './lib/components/WifiSyncModal.svelte';
   import type {
     AppStatusSnapshot,
     CachedBookEntry,
     CatalogDocument,
+    CuratorImportPreview,
+    CuratorInvite,
+    CuratorPack,
     CuratorSubscription,
+    DiscoveredCurator,
     FederatedSearchResponse,
     PrivacyTransport,
     ReaderSettings,
@@ -36,6 +50,7 @@
   let searchResult = $state<FederatedSearchResponse | null>(null);
   let localBooks = $state<CachedBookEntry[]>([]);
   let curators = $state<CuratorSubscription[]>([]);
+  let recommendedCurators = $state<DiscoveredCurator[]>([]);
   let wifiSync = $state<WifiSyncStatus | null>(null);
 
   let notice = $state<{ kind: 'info' | 'error'; text: string } | null>(null);
@@ -44,6 +59,15 @@
   let openReaderBook = $state<CachedBookEntry | null>(null);
   let showWifiModal = $state<boolean>(false);
   let searchInputEl = $state<HTMLInputElement | null>(null);
+
+  // 1-Click Invite Link / Curator Pack confirmation flow
+  let inviteOrPackInput = $state<string>('');
+  let previewLoading = $state<boolean>(false);
+  let importPreview = $state<CuratorImportPreview | null>(null);
+  let importModalBusy = $state<boolean>(false);
+  let importModalError = $state<string | null>(null);
+  let copiedInviteAlias = $state<string | null>(null);
+  let unlistenDeepLinks: (() => void) | null = null;
 
   // Faceted search filters
   let queryText = $state<string>('');
@@ -54,7 +78,7 @@
   let filterStemOnly = $state<boolean>(false);
   let filterCurator = $state<string>('');
 
-  // Curator form
+  // Manual Curator form (Advanced)
   let newCuratorAlias = $state<string>('');
   let newCuratorKey = $state<string>('');
   let newCuratorPriority = $state<number>(70);
@@ -117,15 +141,17 @@
 
   async function refreshAll() {
     try {
-      const [st, books, curs] = await Promise.all([
+      const [st, books, curs, recs] = await Promise.all([
         getAppStatus(),
         listLocalLibrary(),
         listCurators(),
+        listRecommendedCurators(),
       ]);
       status = st;
       wifiSync = st.wifi_sync;
       localBooks = books;
       curators = curs;
+      recommendedCurators = recs;
       syncSettingsForm(st.settings);
     } catch (err) {
       notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
@@ -326,6 +352,125 @@
     }
   }
 
+  async function openInvitePreview(rawInput: string) {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return;
+    previewLoading = true;
+    importModalError = null;
+    notice = null;
+    try {
+      importPreview = await previewCuratorInput(trimmed);
+      activeTab = 'curators';
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      previewLoading = false;
+    }
+  }
+
+  async function handlePackFileSelected(ev: Event) {
+    const input = ev.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      await openInvitePreview(text);
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      input.value = '';
+    }
+  }
+
+  async function handleConfirmInvite(invite: CuratorInvite) {
+    importModalBusy = true;
+    importModalError = null;
+    try {
+      curators = await confirmSubscribeInvite(invite);
+      importPreview = null;
+      inviteOrPackInput = '';
+      await refreshAll();
+      await runSearch();
+      notice = { kind: 'info', text: `Subscribed to "${invite.alias}".` };
+    } catch (err) {
+      importModalError = err instanceof Error ? err.message : String(err);
+    } finally {
+      importModalBusy = false;
+    }
+  }
+
+  async function handleConfirmPack(pack: CuratorPack) {
+    importModalBusy = true;
+    importModalError = null;
+    try {
+      const rep = await confirmImportCuratorPack(pack, null);
+      curators = rep.subscriptions;
+      importPreview = null;
+      inviteOrPackInput = '';
+      await refreshAll();
+      await runSearch();
+      notice = {
+        kind: 'info',
+        text: `Imported ${rep.curators_imported} curator${rep.curators_imported === 1 ? '' : 's'} from "${rep.pack_name}".`,
+      };
+    } catch (err) {
+      importModalError = err instanceof Error ? err.message : String(err);
+    } finally {
+      importModalBusy = false;
+    }
+  }
+
+  async function handleCopyInviteLink(alias: string) {
+    notice = null;
+    try {
+      const uri = await exportCuratorInvite(alias);
+      await navigator.clipboard.writeText(uri);
+      copiedInviteAlias = alias;
+      notice = { kind: 'info', text: `Copied clickable raivo:// invite link for "${alias}".` };
+      setTimeout(() => {
+        if (copiedInviteAlias === alias) copiedInviteAlias = null;
+      }, 2200);
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function handleExportPack() {
+    notice = null;
+    try {
+      const pack = await exportCuratorPack('My Raivo Archive Pack', 'Exported curator subscriptions');
+      const json = JSON.stringify(pack, null, 2);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'raivo-curator-pack.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      notice = {
+        kind: 'info',
+        text: `Exported ${pack.curators.length} curator${pack.curators.length === 1 ? '' : 's'} to raivo-curator-pack.json.`,
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function handleSubscribeRecommended(rec: DiscoveredCurator) {
+    notice = null;
+    try {
+      curators = await subscribeRecommendedCurator(rec.canonical_id);
+      await refreshAll();
+      await runSearch();
+      notice = {
+        kind: 'info',
+        text: `Subscribed to "${rec.alias}" (vouched by ${rec.recommended_by.join(', ')}).`,
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
   function handleGlobalKey(ev: KeyboardEvent) {
     if (ev.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
       ev.preventDefault();
@@ -338,10 +483,19 @@
     window.addEventListener('keydown', handleGlobalKey);
     await refreshAll();
     await runSearch();
+
+    unlistenDeepLinks = await listenDeepLinks((uri) => {
+      void openInvitePreview(uri);
+    });
+    const pending = await takePendingDeepLinks();
+    if (pending.length > 0) {
+      await openInvitePreview(pending[0]);
+    }
   });
 
   onDestroy(() => {
     window.removeEventListener('keydown', handleGlobalKey);
+    unlistenDeepLinks?.();
   });
 </script>
 
@@ -672,36 +826,92 @@
       {/if}
     {:else if activeTab === 'curators'}
       <section class="panel">
-        <h2>Subscribe to a Curator</h2>
+        <h2>Add Curator by Invite Link or Pack</h2>
         <p class="panel-sub">
-          Pin any independent curator's Ed25519 PKARR key (<code>pk:...</code>) or M-of-N threshold quorum JSON. Search results merge locally and deduplicate by <code>file_sha256</code>.
+          Paste any clickable <code>raivo://subscribe?...</code> invite link, a community Curator Pack URL (<code>https://.../pack.json</code>), or load a local <code>.json</code> Curator Pack—no raw keys required.
         </p>
-        <form onsubmit={handleAddCurator}>
-          <div class="form-grid">
-            <div class="field">
-              <label for="cur-alias">Curator Alias</label>
-              <input id="cur-alias" required placeholder="e.g. Open Science Collective" bind:value={newCuratorAlias} />
-            </div>
-            <div class="field">
-              <label for="cur-key">Ed25519 Key (pk:/ed25519:) or M-of-N Policy JSON</label>
-              <input id="cur-key" required placeholder="pk:... or ed25519:..." bind:value={newCuratorKey} />
-            </div>
-            <div class="field">
-              <label for="cur-prio">Trust Priority (higher wins metadata errata)</label>
-              <input id="cur-prio" type="number" min="1" max="1000" bind:value={newCuratorPriority} />
-            </div>
-            <div class="field">
-              <label for="cur-shard">Local Phase 3 Shard Directory (optional)</label>
-              <input id="cur-shard" placeholder="/data/search_base_shard" bind:value={newCuratorShardDir} />
-            </div>
-            <div class="field">
-              <label for="cur-relay">Nostr Mirror Relay (optional)</label>
-              <input id="cur-relay" placeholder="wss://relay.example.invalid" bind:value={newCuratorRelay} />
-            </div>
+        <form
+          class="form-grid"
+          onsubmit={(e) => {
+            e.preventDefault();
+            void openInvitePreview(inviteOrPackInput);
+          }}
+        >
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="invite-or-pack-input">Invite Link or Curator Pack URL / JSON</label>
+            <input
+              id="invite-or-pack-input"
+              type="text"
+              placeholder="raivo://subscribe?alias=...&pk=... or https://example.org/starter-pack.json"
+              bind:value={inviteOrPackInput}
+            />
           </div>
-          <button type="submit" class="btn btn-primary">Verify &amp; Subscribe</button>
+          <div class="action-row" style="grid-column: 1 / -1; justify-content: space-between;">
+            <div class="action-row">
+              <button
+                id="preview-invite-btn"
+                type="submit"
+                class="btn btn-primary"
+                disabled={previewLoading || !inviteOrPackInput.trim()}
+              >
+                {previewLoading ? 'Checking…' : 'Preview & Subscribe'}
+              </button>
+              <label class="btn btn-secondary" style="cursor: pointer; display: inline-flex; align-items: center;">
+                Import Pack (.json)
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  style="display: none;"
+                  onchange={handlePackFileSelected}
+                />
+              </label>
+            </div>
+            {#if curators.length > 0}
+              <button type="button" class="btn btn-secondary" onclick={() => void handleExportPack()}>
+                Export My Pack (.json)
+              </button>
+            {/if}
+          </div>
         </form>
       </section>
+
+      {#if recommendedCurators.length > 0}
+        <section class="panel">
+          <h2>Recommended by Your Curators</h2>
+          <p class="panel-sub">
+            Peer curators cryptographically vouched for inside your subscribed curators' signed manifests (Web of Trust).
+          </p>
+          <div class="book-list">
+            {#each recommendedCurators as rec (rec.canonical_id)}
+              <article class="book-row">
+                <div class="book-info">
+                  <h3 class="book-title" style="font-size: 1rem;">{rec.alias}</h3>
+                  {#if rec.description}
+                    <p class="book-author" style="margin-top: 2px;">{rec.description}</p>
+                  {/if}
+                  <div class="meta-line" style="margin-top: 6px;">
+                    <span class="tag tag-sage">✓ Vouched by {rec.recommended_by.join(', ')}</span>
+                    <span class="tag">{governanceLabel(rec.governance)}</span>
+                    <span class="tag">Priority {rec.suggested_priority}</span>
+                  </div>
+                </div>
+                <div class="book-actions">
+                  {#if rec.already_subscribed}
+                    <span class="tag tag-sage">Subscribed</span>
+                  {:else}
+                    <button
+                      class="btn btn-primary"
+                      onclick={() => void handleSubscribeRecommended(rec)}
+                    >
+                      1-Click Subscribe
+                    </button>
+                  {/if}
+                </div>
+              </article>
+            {/each}
+          </div>
+        </section>
+      {/if}
 
       <div class="book-list">
         {#each curators as cur (cur.alias)}
@@ -718,11 +928,57 @@
               </div>
             </div>
             <div class="book-actions">
-              <button class="btn btn-danger" onclick={() => void handleRemoveCurator(cur.alias)}>Unsubscribe</button>
+              <div class="action-row">
+                <button
+                  class="btn btn-secondary"
+                  onclick={() => void handleCopyInviteLink(cur.alias)}
+                >
+                  {copiedInviteAlias === cur.alias ? 'Copied Link' : 'Copy Invite Link'}
+                </button>
+                <button class="btn btn-danger" onclick={() => void handleRemoveCurator(cur.alias)}>
+                  Unsubscribe
+                </button>
+              </div>
             </div>
           </article>
         {/each}
       </div>
+
+      <section class="panel" style="margin-top: 16px;">
+        <details>
+          <summary style="cursor: pointer; font-weight: 600;">
+            Advanced: Add Manually by Raw Ed25519 Key or M-of-N Quorum JSON
+          </summary>
+          <p class="panel-sub" style="margin-top: 10px;">
+            Pin an independent curator's Ed25519 PKARR key (<code>pk:...</code>) or M-of-N threshold quorum JSON directly. Search results merge locally and deduplicate by <code>file_sha256</code>.
+          </p>
+          <form onsubmit={handleAddCurator}>
+            <div class="form-grid">
+              <div class="field">
+                <label for="cur-alias">Curator Alias</label>
+                <input id="cur-alias" required placeholder="e.g. Community Classics" bind:value={newCuratorAlias} />
+              </div>
+              <div class="field">
+                <label for="cur-key">Ed25519 Key (pk:/ed25519:) or M-of-N Policy JSON</label>
+                <input id="cur-key" required placeholder="pk:... or ed25519:..." bind:value={newCuratorKey} />
+              </div>
+              <div class="field">
+                <label for="cur-prio">Trust Priority (higher wins metadata errata)</label>
+                <input id="cur-prio" type="number" min="1" max="1000" bind:value={newCuratorPriority} />
+              </div>
+              <div class="field">
+                <label for="cur-shard">Local Search Shard Directory (optional)</label>
+                <input id="cur-shard" placeholder="/data/search_base_shard" bind:value={newCuratorShardDir} />
+              </div>
+              <div class="field">
+                <label for="cur-relay">Nostr Mirror Relay (optional)</label>
+                <input id="cur-relay" placeholder="wss://relay.example.invalid" bind:value={newCuratorRelay} />
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary">Verify &amp; Subscribe</button>
+          </form>
+        </details>
+      </section>
     {:else if activeTab === 'settings'}
       <section class="panel">
         <h2>Gentle Background Seeding &amp; Privacy</h2>
@@ -828,5 +1084,19 @@
       if (status) status = { ...status, wifi_sync: next };
     }}
     onclose={() => (showWifiModal = false)}
+  />
+{/if}
+
+{#if importPreview}
+  <CuratorImportModal
+    preview={importPreview}
+    busy={importModalBusy}
+    error={importModalError}
+    onconfirminvite={(invite) => void handleConfirmInvite(invite)}
+    onconfirmpack={(pack) => void handleConfirmPack(pack)}
+    onclose={() => {
+      importPreview = null;
+      importModalError = null;
+    }}
   />
 {/if}
