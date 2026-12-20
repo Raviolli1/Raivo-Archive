@@ -8,18 +8,156 @@ It is engineered from the ground up with **zero central servers, zero DNS depend
 
 ---
 
-## Quick Install
+**Pick your path:**
+- [For Everyday Readers (No Technical Experience Needed)](#for-everyday-readers-no-technical-experience-needed) — install in 30 seconds, search, read offline, send to your eReader, and help keep books alive automatically.
+- [For Volunteer Hosters & Seeders (`Library@Home`)](#for-volunteer-hosters--seeders-libraryhome) — donate spare disk space safely over I2P, WireGuard VPN, or SOCKS5 with automatic rarity balancing.
+- [Core Features](#core-features) & [System Architecture](#system-architecture) — how zero-chokepoint search, storage, and governance work under the hood.
+- [Building from Source](#building-from-source) & [Operator & Curator CLI Workflows](#operator--curator-cli-workflows) — compile locally or publish your own signed community catalog.
 
-### Windows (`.msi` Installer)
-1. Download the latest **`Raivo Archive_<version>_x64_en-US.msi`** installer from [GitHub Releases](https://github.com/Raviolli1/Raivo-Archive/releases) (verify integrity against `SHA256SUMS.txt`).
-2. Double-click the `.msi` to install **Raivo Archive** (includes automatic WebView2 bootstrapping and clean in-place upgrades).
-3. Launch **Raivo Archive** from the Start Menu—no terminal, Docker, or WSL setup required.
+---
 
-### Volunteer Auto-Pinning Node (`Library@Home` via Docker + I2P)
-Run a headless privacy-preserving seeder paired with an isolated `i2pd` SAM v3.1 sidecar:
+## For Everyday Readers (No Technical Experience Needed)
+
+You do **not** need a terminal, Docker, or any technical knowledge to use Raivo Archive or help strengthen the library.
+
+### 1. Install the App (Windows)
+1. Open [GitHub Releases](https://github.com/Raviolli1/Raivo-Archive/releases) and download the latest **`Raivo.Archive_<version>_x64_en-US.msi`** installer.
+   - *(Optional)* Verify the download against `SHA256SUMS.txt` on the same release page.
+2. Double-click the `.msi` file to install **Raivo Archive**.
+   - If Windows SmartScreen displays a warning for an unsigned open-source installer, click **More info → Run anyway**.
+   - Required WebView2 components are installed automatically if missing, and future `.msi` releases upgrade cleanly in place.
+3. Launch **Raivo Archive** from your Start Menu.
+
+### 2. Try It Right Away
+When you open Raivo Archive for the first time, click **Load Public-Domain Sample Catalog** in the **Discover** tab. This loads sample public-domain EPUB and PDF books across two sample curators so you can test searching, reading, and eReader syncing immediately.
+
+### 3. Subscribe to Community Catalogs ("Curators")
+Because Raivo Archive has **no central website to take down**, book catalogs are published by independent volunteer groups called **Curators**. Each curator is identified by a cryptographic key (usually starting with `pk:` or `ed25519:`) instead of a domain name.
+
+1. Click the **Curators** tab at the top of the app.
+2. Enter a friendly name under **Curator Alias** (for example, `Open Science Collective`).
+3. Paste the curator's public key into **Ed25519 Key (`pk:`/`ed25519:`) or M-of-N Policy JSON**.
+   - *(Optional)* If the curator shares a backup Nostr relay (`wss://...`) or local shard folder, paste it into the optional field.
+4. Click **Verify & Subscribe**.
+
+> **Tip:** You can subscribe to as many curators as you want—for example, one for general literature, one for academic papers, and one for community metadata fixes. Raivo Archive merges results locally, removes duplicate files automatically, and lets curators with a higher **Trust Priority** win when fixing titles or authors.
+
+### 4. Search, Download & Read Offline
+1. Open the **Discover** tab and type in the search bar (or press `/` anywhere in the app). You can search by title, author, ISBN, or DOI and narrow results by **Format** (`EPUB` / `PDF`), **Language**, **Years**, or **STEM / Vector PDF**.
+2. Click **1-Click Download** on any book. Raivo Archive automatically finds the fastest available copy from the peer-to-peer network or open-access web mirrors and verifies the file's SHA-256 fingerprint before saving it.
+3. Once downloaded, click **Read EPUB** or **Read PDF** to read right inside the app—complete with a table-of-contents drawer, **Light Paper / Warm Sepia / Night Ink** themes, adjustable font size, and saved reading bookmarks.
+4. Open the **Library** tab to browse your downloaded books:
+   - Click **Pin** on favorites so they are never evicted when your cache fills up.
+   - Use **Import Local EPUB / PDF** to add your own DRM-free books to your shelf and make them available to your eReader.
+
+### 5. Send Books to Your eReader (KOReader, Kindle, Kobo, or Phone)
+No USB cables or cloud accounts needed—Raivo Archive includes a local Wi-Fi shelf that stays strictly inside your home network.
+
+1. Make sure your computer and your eReader/phone are on the **same Wi-Fi network**.
+2. Click **Send to eReader** in the top-right corner and start local Wi-Fi Sync.
+3. Connect from your device:
+   - **KOReader / Moon+ Reader / PocketBook**: Open **Search → OPDS catalog → Add catalog** on your eReader and enter the **OPDS Catalog URL** displayed in the window (along with the 6-digit PIN if enabled).
+   - **Kindle / Kobo / Phone**: Scan the on-screen **QR code** or open the **Browser Shelf** URL in your eReader's web browser, then tap any book to download it straight onto your device.
+
+### 6. How You Automatically Contribute Back
+Simply keeping Raivo Archive open helps keep popular books fast and available for everyone else:
+- By default, every book you read is gently shared back to the peer-to-peer swarm within a polite **10 GiB rolling cache** and a **256 KiB/s upload cap** so it never clogs your home internet or fills your drive.
+- Open the **Seeding** tab at any time to customize your contribution:
+  - **Give more (or less) space**: Drag **Rolling Cache Budget** anywhere from `1 GiB` to `200 GiB`.
+  - **Control bandwidth**: Set **Upload Rate Limit** (`0` = unlimited) or uncheck **Auto-seed cached Hot v2 books in background** when on a metered/mobile connection.
+  - **Use a VPN, Tor, or I2P**: Under **Swarm Privacy Transport**, switch from Direct Clearnet to **I2P SAM v3 Bridge**, **SOCKS5 Proxy**, or **WireGuard / VPN Interface Bind**, then click **Apply Seeding & Privacy Policy**.
+- **Other non-technical ways to help**: Share trusted curator keys with friends, seed your favorite public-domain or open-access books by importing and pinning them, or report bugs and usability issues on [GitHub Issues](https://github.com/Raviolli1/Raivo-Archive/issues).
+
+---
+
+## For Volunteer Hosters & Seeders (`Library@Home`)
+
+Everyday readers keep popular books alive; **volunteer hosters protect the rare, long-tail, and endangered books** so no part of the archive ever goes extinct.
+
+The headless **`library-pin`** daemon is designed to be **set-and-forget** and **privacy-first**:
+- **Hard disk cap**: Give it `100GB`, `500GB`, or `4TB`—it never exceeds your budget.
+- **Automatic rarity balancing**: Periodically inspects swarm health via BitTorrent Mainline DHT scrapes (`BEP 33`), automatically downloads and seeds under-replicated shards (`< 10` seeders by default) using randomized weighting (preventing volunteers from all dogpiling the same file), and can evict well-replicated surplus shards (`> 25` seeders) to rescue endangered ones.
+- **Fail-closed kill-switch**: In `i2p`, `socks5`, and `wireguard` modes, `library-pin` refuses to start if the anonymous transport is down and immediately pauses `libtorrent` if the tunnel drops while running—never falling back to your home IP.
+
+### Option A (Recommended): 1-Command Docker + I2P Node
+Best for a home server, NAS (Unraid / TrueNAS / Synology), Raspberry Pi, or spare Linux PC. Runs `library-pin` paired with an isolated `i2pd` SAM v3.1 sidecar container—clearnet DHT, LSD, UPnP, and mixed peers are hard-disabled.
+
+**Prerequisites:** Docker and Docker Compose, spare storage, and a curator catalog file (a curator's `root_manifest.json`, a `PinCatalogFile` JSON, or a directory of `.torrent` files).
+
 ```bash
+# 1. Clone the repository
+git clone https://github.com/Raviolli1/Raivo-Archive.git
+cd Raivo-Archive
+
+# 2. Provide your curator's catalog file (mounted read-only at /config/catalog.json)
+mkdir -p deploy/config
+cp /path/to/root_manifest.json deploy/config/catalog.json
+
+# 3. Start the isolated I2P router + Library@Home auto-pinner (adjust disk budget to taste)
 LIBRARY_PIN_DISK_BUDGET=500GB docker compose -f deploy/docker-compose.library-pin.yml up -d
+
+# 4. Watch live logs to confirm I2P SAM handshake & shard pinning
+docker compose -f deploy/docker-compose.library-pin.yml logs -f library-pin
 ```
+
+To change your disk budget later, update `LIBRARY_PIN_DISK_BUDGET` (e.g. `2TB`) and re-run `docker compose -f deploy/docker-compose.library-pin.yml up -d`. Pinned shards and state persist safely in the `library_pin_data` Docker volume.
+
+### Option B: Bare-Metal Linux / Seedbox with WireGuard VPN or SOCKS5
+If you already run a WireGuard VPN interface (`wg0`) or a SOCKS5 proxy on a Linux host or VPS, build `library-pin` (see [Linux build prerequisites](#linux-ubuntu-2404--debian)) and run it directly:
+
+```bash
+# 1. Build the release binary
+cargo build --release -p library-pin
+
+# 2. Verify your VPN / proxy kill-switch BEFORE seeding anything (--probe-only)
+./target/release/library-pin --transport wireguard --wg-interface wg0 --probe-only
+
+# 3. Run a single test rebalance cycle and inspect the JSON report (--once)
+./target/release/library-pin \
+  --disk-budget 500GB \
+  --transport wireguard --wg-interface wg0 \
+  --catalog /path/to/root_manifest.json \
+  --storage-dir /var/lib/library-pin \
+  --once
+
+# 4. Run continuously with optional bandwidth caps (e.g. 2 MiB/s upload, 5 MiB/s download)
+./target/release/library-pin \
+  --disk-budget 500GB \
+  --transport wireguard --wg-interface wg0 \
+  --catalog /path/to/root_manifest.json \
+  --storage-dir /var/lib/library-pin \
+  --upload-limit-kbps 2048 \
+  --download-limit-kbps 5120
+```
+
+For a **SOCKS5 proxy** (e.g., Tor or a private VPN SOCKS5 endpoint), swap the transport flags:
+```bash
+./target/release/library-pin \
+  --disk-budget 250GB \
+  --transport socks5 --socks5-proxy 127.0.0.1:9050 \
+  --catalog /path/to/root_manifest.json \
+  --storage-dir /var/lib/library-pin
+```
+
+### Option C: Institutional Mirrors, WebSeeds & Curators
+Universities, libraries, and high-bandwidth public-domain mirrors can contribute even further:
+- **High-Bandwidth Clearnet Pinning**: Run `library-pin --transport clearnet` for public-domain and open-access collections.
+- **Static HTTP Mirrors (`BEP 19` WebSeeds & Search Shards)**: Host static `128 KiB` Tantivy search chunks or open-access book files on any cheap object storage, CDN, or Tor `.onion` static server—zero backend code or database required.
+- **Publish a Community Catalog**: Form an independent single-key or `M-of-N` quorum curator collective and publish signed root manifests over Mainline DHT (`BEP 44`), Nostr relays, and static mirrors using the [Operator & Curator CLI Workflows](#operator--curator-cli-workflows).
+
+### Key Hoster Tuning Options (`library-pin`)
+
+| Flag / Environment Variable | Default | What It Controls |
+| :--- | :--- | :--- |
+| `--disk-budget` / `LIBRARY_PIN_DISK_BUDGET` | `500GB` | Hard disk cap for auto-pinned shards (supports `GB`, `GiB`, `TB`, `TiB`, `MB`). |
+| `--transport` / `LIBRARY_PIN_TRANSPORT` | `i2p` | Privacy transport: `i2p` (default, fail-closed), `socks5`, `wireguard`, or `clearnet`. |
+| `--catalog` / `LIBRARY_PIN_CATALOG` | *(required)* | Path to a curator `SignedRootManifest` JSON, `PinCatalogFile` JSON, or `.torrent` folder. |
+| `--storage-dir` / `LIBRARY_PIN_STORAGE_DIR` | `./library_pin_data` | Directory for downloaded shards and atomic `pin_state.json`. |
+| `--target-redundancy` | `10` | Minimum desired seeders per shard; shards below this count are prioritized. |
+| `--eviction-surplus` | `25` | Seeder count above which a shard may be evicted to rescue an endangered shard. |
+| `--upload-limit-kbps` / `--download-limit-kbps` | `0` *(unlimited)* | Optional bandwidth caps in KiB/s to keep host connections responsive. |
+| `--interval-secs` | `300` | Seconds between health scrapes, rebalancing, and kill-switch checks. |
+| `--probe-only` / `--once` | `false` | Test the privacy kill-switch only (`--probe-only`) or run one rebalance cycle (`--once`). |
 
 ---
 
