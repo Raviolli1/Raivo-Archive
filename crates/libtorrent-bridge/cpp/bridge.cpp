@@ -24,6 +24,7 @@
 #include <libtorrent/file_storage.hpp>
 #include <libtorrent/hex.hpp>
 #include <libtorrent/kademlia/announce_flags.hpp>
+#include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_params.hpp>
@@ -421,9 +422,9 @@ BridgeSession::BridgeSession(const SessionConfig& cfg) : impl_(std::make_unique<
 
     sp.set_int(
         lt::settings_pack::alert_mask,
-        static_cast<int>(lt::alert_category::error | lt::alert_category::storage |
-                         lt::alert_category::status | lt::alert_category::piece_progress |
-                         lt::alert_category::dht));
+        lt::alert_category::error | lt::alert_category::storage |
+            lt::alert_category::status | lt::alert_category::piece_progress |
+            lt::alert_category::dht);
 
     lt::session_params params(std::move(sp));
     impl_->session = std::make_unique<lt::session>(std::move(params));
@@ -460,16 +461,18 @@ rust::Vec<rust::String> BridgeSession::pop_i2p_errors() const {
 
 int64_t BridgeSession::add_torrent_bytes(rust::Slice<const uint8_t> torrent_bytes,
                                          const AddTorrentOptions& opts) const {
-    lt::error_code ec;
     lt::span<const char> raw(reinterpret_cast<const char*>(torrent_bytes.data()),
                              static_cast<std::ptrdiff_t>(torrent_bytes.size()));
-    auto ti = std::make_shared<lt::torrent_info>(raw, ec, lt::from_span);
-    if (ec) {
-        throw std::runtime_error("failed to parse torrent bytes: " + ec.message());
+    lt::add_torrent_params atp;
+    try {
+        atp = lt::load_torrent_buffer(raw);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string("failed to parse torrent bytes: ") + e.what());
+    }
+    if (!atp.ti) {
+        throw std::runtime_error("failed to parse torrent bytes: missing torrent_info");
     }
 
-    lt::add_torrent_params atp;
-    atp.ti = ti;
     atp.save_path = std::string(opts.save_path);
     atp.flags &= ~lt::torrent_flags::auto_managed;
 
@@ -482,9 +485,10 @@ int64_t BridgeSession::add_torrent_bytes(rust::Slice<const uint8_t> torrent_byte
         atp.flags &= ~lt::torrent_flags::paused;
     }
     if (opts.default_dont_download) {
-        atp.piece_priorities.assign(static_cast<size_t>(ti->num_pieces()), lt::dont_download);
+        atp.piece_priorities.assign(static_cast<size_t>(atp.ti->num_pieces()), lt::dont_download);
     }
 
+    lt::error_code ec;
     lt::torrent_handle h = impl_->session->add_torrent(std::move(atp), ec);
     if (ec) {
         throw std::runtime_error("failed to add torrent: " + ec.message());
@@ -1089,14 +1093,21 @@ CreatedTorrent create_torrent_from_path(const CreateTorrentOptions& opts) {
         throw std::runtime_error("source path does not exist: " + src.string());
     }
 
+    lt::create_flags_t flags = opts.v2_only ? lt::create_torrent::v2_only : lt::create_flags_t{};
+#if LIBTORRENT_VERSION_NUM >= 20100
+    auto files = lt::list_files(src.string(), flags);
+    if (files.empty()) {
+        throw std::runtime_error("no files found at source path: " + src.string());
+    }
+    lt::create_torrent ct(std::move(files), opts.piece_size, flags);
+#else
     lt::file_storage fs;
     lt::add_files(fs, src.string());
     if (fs.num_files() == 0) {
         throw std::runtime_error("no files found at source path: " + src.string());
     }
-
-    lt::create_flags_t flags = opts.v2_only ? lt::create_torrent::v2_only : lt::create_flags_t{};
     lt::create_torrent ct(fs, opts.piece_size, flags);
+#endif
 
     if (!opts.comment.empty()) {
         ct.set_comment(std::string(opts.comment).c_str());
@@ -1118,12 +1129,17 @@ CreatedTorrent create_torrent_from_path(const CreateTorrentOptions& opts) {
     std::vector<char> encoded;
     lt::bencode(std::back_inserter(encoded), ct.generate());
 
-    lt::torrent_info ti(lt::span<const char>(encoded.data(), static_cast<std::ptrdiff_t>(encoded.size())),
-                        ec,
-                        lt::from_span);
-    if (ec) {
-        throw std::runtime_error("generated torrent verification failed: " + ec.message());
+    lt::add_torrent_params parsed;
+    try {
+        parsed = lt::load_torrent_buffer(
+            lt::span<const char>(encoded.data(), static_cast<std::ptrdiff_t>(encoded.size())));
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string("generated torrent verification failed: ") + e.what());
     }
+    if (!parsed.ti) {
+        throw std::runtime_error("generated torrent verification failed: missing torrent_info");
+    }
+    const auto& ti = *parsed.ti;
 
     CreatedTorrent out{};
     out.torrent_bytes.reserve(encoded.size());

@@ -51,28 +51,29 @@ jobs:
         run: |
           $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
           "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "VCPKG_DEFAULT_TRIPLET=x64-windows-static-md" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Using VCPKG_ROOT=$vcpkgRoot"
+          "VCPKG_DEFAULT_TRIPLET=x64-windows-static-md-rel" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using VCPKG_ROOT=$vcpkgRoot (triplet=x64-windows-static-md-rel)"
 
-      - name: Cache vcpkg libtorrent-rasterbar (x64-windows-static-md)
+      - name: Restore cached vcpkg libtorrent-rasterbar (release-only static-md)
         id: vcpkg-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
-            ${{ env.VCPKG_ROOT }}\installed\x64-windows-static-md
-            ~\AppData\Local\vcpkg\archives
-          key: vcpkg-libtorrent-static-md-v1-${{ runner.os }}
+            ${{ env.VCPKG_ROOT }}\installed\x64-windows-static-md-rel
+          key: vcpkg-libtorrent-core-static-md-rel-v1-${{ runner.os }}
 
-      - name: Install libtorrent-rasterbar 2.0 via vcpkg (static-md)
+      - name: Install libtorrent[core] via vcpkg (release-only static-md)
         if: steps.vcpkg-cache.outputs.cache-hit != 'true'
         run: |
-          & "$env:VCPKG_ROOT\vcpkg.exe" install libtorrent:x64-windows-static-md --clean-after-build
+          & "$env:VCPKG_ROOT\vcpkg.exe" install "libtorrent[core]:x64-windows-static-md-rel" `
+            --overlay-triplets=".github/vcpkg-triplets" `
+            --clean-after-build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify vcpkg libtorrent installation
         run: |
-          $libDir = "$env:VCPKG_ROOT\installed\x64-windows-static-md\lib"
-          $incDir = "$env:VCPKG_ROOT\installed\x64-windows-static-md\include"
+          $libDir = "$env:VCPKG_ROOT\installed\x64-windows-static-md-rel\lib"
+          $incDir = "$env:VCPKG_ROOT\installed\x64-windows-static-md-rel\include"
           if (-not (Test-Path "$incDir\libtorrent\session.hpp")) {
             throw "Missing libtorrent/session.hpp under $incDir"
           }
@@ -83,6 +84,14 @@ jobs:
             Write-Host "pkg-config file:"
             Get-Content $pcFile
           }
+
+      - name: Save vcpkg libtorrent-rasterbar cache immediately
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.VCPKG_ROOT }}\installed\x64-windows-static-md-rel
+          key: vcpkg-libtorrent-core-static-md-rel-v1-${{ runner.os }}
 
       - name: Install, check, test, and build Svelte frontend
         working-directory: apps/reader-tauri

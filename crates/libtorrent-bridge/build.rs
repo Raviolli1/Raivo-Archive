@@ -72,11 +72,20 @@ fn build_windows() {
         .define("_WIN32_WINNT", "0x0A00")
         .define("BOOST_ALL_NO_LIB", None);
 
-    // Parse exact ABI defines emitted by vcpkg's libtorrent-rasterbar.pc when present so
-    // struct layouts (e.g. TORRENT_USE_OPENSSL, TORRENT_USE_I2P, TORRENT_LINKING_SHARED)
-    // match the prebuilt static/shared library 100% identically.
+    // Parse exact ABI defines emitted by vcpkg's libtorrent-rasterbar.pc when present.
+    // Note: modern vcpkg ports (libtorrent 2.1+) patch `include/libtorrent/config.hpp` directly
+    // with TORRENT_USE_OPENSSL / TORRENT_ABI_VERSION / TORRENT_USE_RTC; avoid clobbering those.
     let pc_defines = parse_pc_defines(&lib_dir.join("pkgconfig").join("libtorrent-rasterbar.pc"));
-    if pc_defines.is_empty() {
+    let config_hpp = fs::read_to_string(include_dir.join("libtorrent").join("config.hpp"))
+        .unwrap_or_default();
+    if !pc_defines.is_empty() {
+        for (key, val) in &pc_defines {
+            match val {
+                Some(v) => build.define(key, v.as_str()),
+                None => build.define(key, None),
+            };
+        }
+    } else if !config_hpp.contains("TORRENT_USE_LIBCRYPTO") {
         build
             .define("TORRENT_USE_OPENSSL", None)
             .define("TORRENT_USE_LIBCRYPTO", None)
@@ -84,13 +93,6 @@ fn build_windows() {
             .define("TORRENT_USE_I2P", "1");
         if env::var("LIBTORRENT_SHARED").as_deref() == Ok("1") {
             build.define("TORRENT_LINKING_SHARED", None);
-        }
-    } else {
-        for (key, val) in &pc_defines {
-            match val {
-                Some(v) => build.define(key, v.as_str()),
-                None => build.define(key, None),
-            };
         }
     }
 
@@ -110,6 +112,13 @@ fn build_windows() {
     };
     println!("cargo:rustc-link-lib={lt_lib_name}");
 
+    // Link optional WebTorrent/WebRTC dependencies if built into libtorrent (default vcpkg feature)
+    for opt_lib in ["datachannel", "juice", "usrsctp", "srtp2"] {
+        if lib_dir.join(format!("{opt_lib}.lib")).is_file() {
+            println!("cargo:rustc-link-lib={opt_lib}");
+        }
+    }
+
     if lib_dir.join("libssl.lib").is_file() {
         println!("cargo:rustc-link-lib=libssl");
     } else if lib_dir.join("ssl.lib").is_file() {
@@ -121,8 +130,8 @@ fn build_windows() {
         println!("cargo:rustc-link-lib=crypto");
     }
 
-    // Link any compiled Boost static/import libraries present in vcpkg's lib dir
-    // (handles both `boost_*` and static `libboost_*` naming conventions).
+    // Link all compiled Boost static/import libraries present in vcpkg's lib dir
+    // (handles both `boost_*` and static `libboost_*` naming conventions across Boost versions).
     if let Ok(entries) = fs::read_dir(&lib_dir) {
         let mut boost_libs = Vec::new();
         for entry in entries.flatten() {
@@ -131,12 +140,7 @@ fn build_windows() {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     let low = stem.to_ascii_lowercase();
                     let trimmed = low.strip_prefix("lib").unwrap_or(&low);
-                    if trimmed.starts_with("boost_system")
-                        || trimmed.starts_with("boost_random")
-                        || trimmed.starts_with("boost_chrono")
-                        || trimmed.starts_with("boost_thread")
-                        || trimmed.starts_with("boost_date_time")
-                    {
+                    if trimmed.starts_with("boost_") {
                         boost_libs.push(stem.to_owned());
                     }
                 }
@@ -206,6 +210,7 @@ fn resolve_windows_libtorrent_dirs() -> (PathBuf, PathBuf) {
     if let Ok(t) = env::var("VCPKG_DEFAULT_TRIPLET") {
         candidate_triplets.push(t);
     }
+    candidate_triplets.push("x64-windows-static-md-rel".to_owned());
     candidate_triplets.push("x64-windows-static-md".to_owned());
     candidate_triplets.push("x64-windows".to_owned());
 
@@ -220,7 +225,7 @@ fn resolve_windows_libtorrent_dirs() -> (PathBuf, PathBuf) {
 
     panic!(
         "libtorrent-rasterbar >= 2.0 headers/libs not found for Windows. \
-         Install via `vcpkg install libtorrent:x64-windows-static-md` and set \
+         Install via `vcpkg install libtorrent[core]:x64-windows-static-md` and set \
          VCPKG_ROOT or LIBTORRENT_INCLUDE_DIR + LIBTORRENT_LIB_DIR."
     );
 }

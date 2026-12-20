@@ -149,10 +149,10 @@ Raivo-Archive/
 Prerequisites: Visual Studio 2022 Build Tools (C++ desktop workload), Rust (`x86_64-pc-windows-msvc`), Node.js 22+, and `vcpkg`.
 
 ```powershell
-# 1. Install static-MD libtorrent-rasterbar 2.0 (matches Rust's MSVC /MD CRT with zero extra DLLs)
-vcpkg install libtorrent:x64-windows-static-md
+# 1. Install release-only static-MD libtorrent-rasterbar (matches Rust's MSVC /MD CRT with zero extra DLLs)
+vcpkg install "libtorrent[core]:x64-windows-static-md-rel" --overlay-triplets=".github/vcpkg-triplets"
 $env:VCPKG_ROOT = "C:\vcpkg"
-$env:VCPKG_DEFAULT_TRIPLET = "x64-windows-static-md"
+$env:VCPKG_DEFAULT_TRIPLET = "x64-windows-static-md-rel"
 
 # 2. Build the frontend & package the WiX Windows `.msi` installer
 cd apps\reader-tauri
