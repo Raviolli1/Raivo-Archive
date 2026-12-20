@@ -175,6 +175,9 @@ fn core_distiller_distill_v2_from_live_cold_seeder_and_fetch_cli() {
         .connect_peer(lh, "127.0.0.1", v2_seeder.listen_port())
         .unwrap();
     v2_leecher.wait_for_seeding(lh, Duration::from_secs(15)).unwrap();
+    // Explicitly drop sessions so libtorrent's async disk I/O threads flush and close files cleanly
+    drop(v2_leecher);
+    drop(v2_seeder);
 
     let downloaded_file = leech_out
         .join("core-stem-en-0001")
