@@ -1,0 +1,382 @@
+//! High-level torrent + container indexing orchestrator.
+//!
+//! Bridges `.torrent` piece tables (`TorrentMeta`) with streaming `.tar` and
+//! `.zip`/ZIP64 container scanners (or direct loose-file torrents) to produce
+//! canonical [`ContainerOffsetRecord`] rows.
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use archive_schema::{
+    compute_piece_span, extract_md5_from_path, CompressionFlag, ContainerOffsetRecord,
+    ContainerType, FileDigests, MultiHasher,
+};
+use thiserror::Error;
+use tracing::{debug, warn};
+
+use crate::tar::{scan_tar, TarScanError};
+use crate::torrent::{TorrentError, TorrentFileEntry, TorrentMeta};
+use crate::zip::{scan_zip, ZipScanError};
+
+#[derive(Debug, Error)]
+pub enum IndexError {
+    #[error("torrent metadata error: {0}")]
+    Torrent(#[from] TorrentError),
+    #[error("TAR scan error in '{path}': {source}")]
+    Tar {
+        path: PathBuf,
+        #[source]
+        source: TarScanError,
+    },
+    #[error("ZIP scan error in '{path}': {source}")]
+    Zip {
+        path: PathBuf,
+        #[source]
+        source: ZipScanError,
+    },
+    #[error("I/O error accessing '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("file length mismatch for '{path}': torrent declares {expected} bytes, disk has {actual} bytes")]
+    LengthMismatch {
+        path: PathBuf,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("required container payload missing on disk: '{expected}'")]
+    MissingContainer { expected: String },
+}
+
+/// Configuration flags for indexing a torrent and its containers.
+#[derive(Debug, Clone)]
+pub struct IndexOptions {
+    /// If true, inspect `.tar` and `.zip` files on disk under `data_root` to
+    /// emit per-member byte offsets rather than indexing the container as one loose file.
+    pub inspect_containers: bool,
+    /// If true, compute SHA-256, MD5, and BEP 52 Merkle root for every indexed
+    /// logical file (requires reading payload bytes from `data_root`).
+    pub hash_payloads: bool,
+    /// If true, fail with [`IndexError::MissingContainer`] when a `.tar` or `.zip`
+    /// file in the torrent cannot be found under `data_root`. If false, emit the
+    /// container itself as a `LooseFile` with a warning.
+    pub require_containers: bool,
+    /// If true, infer `file_md5` from 32-hex-char filenames when payload hashing is off.
+    pub infer_md5_from_filename: bool,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        Self {
+            inspect_containers: true,
+            hash_payloads: false,
+            require_containers: false,
+            infer_md5_from_filename: true,
+        }
+    }
+}
+
+/// Summary statistics from indexing one torrent.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IndexSummary {
+    pub torrent_files_seen: usize,
+    pub loose_records: usize,
+    pub tar_records: usize,
+    pub zip_records: usize,
+}
+
+/// Indexes all non-pad files in `meta`, optionally inspecting `.tar`/`.zip`
+/// containers located under `data_root`.
+pub fn index_torrent(
+    meta: &TorrentMeta,
+    data_root: Option<&Path>,
+    options: &IndexOptions,
+) -> Result<(Vec<ContainerOffsetRecord>, IndexSummary), IndexError> {
+    let mut records = Vec::new();
+    let mut summary = IndexSummary::default();
+
+    let v1_hex = meta.v1_infohash_hex();
+    let v2_hex = meta.v2_infohash_hex();
+
+    for entry in meta.real_files() {
+        summary.torrent_files_seen += 1;
+        let file_index = entry.file_index.unwrap_or(0);
+        let lower_path = entry.path.to_ascii_lowercase();
+        let is_tar = lower_path.ends_with(".tar");
+        let is_zip = lower_path.ends_with(".zip");
+
+        let disk_path = data_root.and_then(|root| resolve_on_disk(root, meta, entry));
+
+        if options.inspect_containers && (is_tar || is_zip) {
+            match disk_path.as_ref() {
+                Some(path) => {
+                    verify_disk_length(path, entry.length)?;
+                    if is_tar {
+                        let mut f = File::open(path).map_err(|e| IndexError::Io {
+                            path: path.clone(),
+                            source: e,
+                        })?;
+                        let tar_entries =
+                            scan_tar(&mut f, options.hash_payloads).map_err(|source| {
+                                IndexError::Tar {
+                                    path: path.clone(),
+                                    source,
+                                }
+                            })?;
+                        debug!(
+                            torrent = %meta.name,
+                            container = %entry.path,
+                            members = tar_entries.len(),
+                            "indexed TAR container"
+                        );
+                        for member in tar_entries {
+                            let global_offset = entry.v1_offset + member.data_offset;
+                            let (start_piece, end_piece, intra_piece_offset) =
+                                compute_piece_span(global_offset, member.size, meta.piece_length);
+                            let piece_sha1_list =
+                                meta.piece_hashes_range(start_piece, end_piece)?;
+                            let (file_sha256, file_md5, bt2_merkle_root) = extract_digests(
+                                member.digests.as_ref(),
+                                &member.path,
+                                None,
+                                options.infer_md5_from_filename,
+                            );
+
+                            records.push(ContainerOffsetRecord {
+                                file_sha256,
+                                file_md5,
+                                bt2_merkle_root,
+                                v1_infohash: v1_hex.clone(),
+                                v2_infohash: v2_hex.clone(),
+                                torrent_name: meta.name.clone(),
+                                torrent_file_index: file_index,
+                                torrent_file_path: entry.path.clone(),
+                                inner_path: Some(member.path),
+                                container_type: ContainerType::Tar,
+                                piece_length: meta.piece_length,
+                                torrent_total_length: meta.total_v1_stream_length,
+                                start_piece,
+                                end_piece,
+                                piece_sha1_list,
+                                global_byte_offset: global_offset,
+                                intra_piece_offset,
+                                container_byte_offset: member.data_offset,
+                                byte_length: member.size,
+                                uncompressed_length: member.size,
+                                compression_flag: CompressionFlag::None,
+                                raw_compression_method: 0,
+                                crc32: None,
+                                local_header_offset: None,
+                            });
+                            summary.tar_records += 1;
+                        }
+                        continue;
+                    } else if is_zip {
+                        let mut f = File::open(path).map_err(|e| IndexError::Io {
+                            path: path.clone(),
+                            source: e,
+                        })?;
+                        let zip_entries =
+                            scan_zip(&mut f, options.hash_payloads).map_err(|source| {
+                                IndexError::Zip {
+                                    path: path.clone(),
+                                    source,
+                                }
+                            })?;
+                        debug!(
+                            torrent = %meta.name,
+                            container = %entry.path,
+                            members = zip_entries.len(),
+                            "indexed ZIP container"
+                        );
+                        for member in zip_entries {
+                            let global_offset = entry.v1_offset + member.payload_offset;
+                            let (start_piece, end_piece, intra_piece_offset) = compute_piece_span(
+                                global_offset,
+                                member.compressed_size,
+                                meta.piece_length,
+                            );
+                            let piece_sha1_list =
+                                meta.piece_hashes_range(start_piece, end_piece)?;
+                            let (file_sha256, file_md5, bt2_merkle_root) = extract_digests(
+                                member.digests.as_ref(),
+                                &member.path,
+                                None,
+                                options.infer_md5_from_filename,
+                            );
+
+                            records.push(ContainerOffsetRecord {
+                                file_sha256,
+                                file_md5,
+                                bt2_merkle_root,
+                                v1_infohash: v1_hex.clone(),
+                                v2_infohash: v2_hex.clone(),
+                                torrent_name: meta.name.clone(),
+                                torrent_file_index: file_index,
+                                torrent_file_path: entry.path.clone(),
+                                inner_path: Some(member.path),
+                                container_type: ContainerType::Zip,
+                                piece_length: meta.piece_length,
+                                torrent_total_length: meta.total_v1_stream_length,
+                                start_piece,
+                                end_piece,
+                                piece_sha1_list,
+                                global_byte_offset: global_offset,
+                                intra_piece_offset,
+                                container_byte_offset: member.payload_offset,
+                                byte_length: member.compressed_size,
+                                uncompressed_length: member.uncompressed_size,
+                                compression_flag: member.compression_flag,
+                                raw_compression_method: member.raw_compression_method,
+                                crc32: Some(member.crc32),
+                                local_header_offset: Some(member.local_header_offset),
+                            });
+                            summary.zip_records += 1;
+                        }
+                        continue;
+                    }
+                }
+                None => {
+                    if options.require_containers {
+                        return Err(IndexError::MissingContainer {
+                            expected: entry.path.clone(),
+                        });
+                    }
+                    warn!(
+                        torrent = %meta.name,
+                        container = %entry.path,
+                        "container file not found under data_root; indexing as loose file"
+                    );
+                }
+            }
+        }
+
+        // Direct loose file inside the torrent (e.g. LibGen 1,000-file folders).
+        let digests = if options.hash_payloads {
+            if let Some(path) = disk_path {
+                verify_disk_length(&path, entry.length)?;
+                Some(hash_file(&path)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (start_piece, end_piece, intra_piece_offset) =
+            compute_piece_span(entry.v1_offset, entry.length, meta.piece_length);
+        let piece_sha1_list = meta.piece_hashes_range(start_piece, end_piece)?;
+        let (file_sha256, file_md5, bt2_merkle_root) = extract_digests(
+            digests.as_ref(),
+            &entry.path,
+            entry.v2_pieces_root,
+            options.infer_md5_from_filename,
+        );
+
+        records.push(ContainerOffsetRecord {
+            file_sha256,
+            file_md5,
+            bt2_merkle_root,
+            v1_infohash: v1_hex.clone(),
+            v2_infohash: v2_hex.clone(),
+            torrent_name: meta.name.clone(),
+            torrent_file_index: file_index,
+            torrent_file_path: entry.path.clone(),
+            inner_path: None,
+            container_type: ContainerType::LooseFile,
+            piece_length: meta.piece_length,
+            torrent_total_length: meta.total_v1_stream_length,
+            start_piece,
+            end_piece,
+            piece_sha1_list,
+            global_byte_offset: entry.v1_offset,
+            intra_piece_offset,
+            container_byte_offset: 0,
+            byte_length: entry.length,
+            uncompressed_length: entry.length,
+            compression_flag: CompressionFlag::None,
+            raw_compression_method: 0,
+            crc32: None,
+            local_header_offset: None,
+        });
+        summary.loose_records += 1;
+    }
+
+    Ok((records, summary))
+}
+
+/// Resolves a torrent file's local path on disk under `data_root`.
+pub fn resolve_on_disk(
+    data_root: &Path,
+    meta: &TorrentMeta,
+    entry: &TorrentFileEntry,
+) -> Option<PathBuf> {
+    if meta.is_multi_file {
+        let nested = data_root.join(&meta.name).join(&entry.path);
+        if nested.is_file() {
+            return Some(nested);
+        }
+    }
+    let direct = data_root.join(&entry.path);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    None
+}
+
+fn verify_disk_length(path: &Path, expected: u64) -> Result<(), IndexError> {
+    let actual = path
+        .metadata()
+        .map_err(|e| IndexError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        })?
+        .len();
+    if actual != expected {
+        return Err(IndexError::LengthMismatch {
+            path: path.to_path_buf(),
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn hash_file(path: &Path) -> Result<FileDigests, IndexError> {
+    let mut f = File::open(path).map_err(|e| IndexError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    let mut hasher = MultiHasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| IndexError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+fn extract_digests(
+    digests: Option<&FileDigests>,
+    path: &str,
+    torrent_v2_root: Option<[u8; 32]>,
+    infer_md5: bool,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let sha256 = digests.map(FileDigests::sha256_hex);
+    let md5 = digests
+        .map(FileDigests::md5_hex)
+        .or_else(|| if infer_md5 { extract_md5_from_path(path) } else { None });
+    let bt2 = digests
+        .and_then(FileDigests::bt2_merkle_root_hex)
+        .or_else(|| torrent_v2_root.map(hex::encode));
+    (sha256, md5, bt2)
+}

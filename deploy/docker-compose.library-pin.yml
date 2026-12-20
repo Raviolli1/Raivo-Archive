@@ -1,0 +1,45 @@
+services:
+  i2pd:
+    image: purplei2p/i2pd:latest
+    container_name: library-home-i2pd
+    restart: unless-stopped
+    command:
+      - "--sam.enabled=true"
+      - "--sam.address=0.0.0.0"
+      - "--sam.port=7656"
+      - "--http.enabled=false"
+      - "--httpproxy.enabled=false"
+      - "--socksproxy.enabled=false"
+    volumes:
+      - i2pd_data:/home/i2pd/data
+    networks:
+      - library_i2p_net
+
+  library-pin:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.library-pin
+    container_name: library-home-pin
+    restart: unless-stopped
+    depends_on:
+      - i2pd
+    environment:
+      LIBRARY_PIN_DISK_BUDGET: "${LIBRARY_PIN_DISK_BUDGET:-500GB}"
+      LIBRARY_PIN_TRANSPORT: "i2p"
+      LIBRARY_PIN_I2P_SAM: "i2pd:7656"
+      LIBRARY_PIN_STORAGE_DIR: "/data"
+      LIBRARY_PIN_CATALOG: "/config/catalog.json"
+      RUST_LOG: "info"
+    volumes:
+      - library_pin_data:/data
+      - ./config:/config:ro
+    networks:
+      - library_i2p_net
+
+volumes:
+  i2pd_data:
+  library_pin_data:
+
+networks:
+  library_i2p_net:
+    driver: bridge

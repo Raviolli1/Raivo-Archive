@@ -1,0 +1,214 @@
+export interface CatalogDocument {
+  work_cluster_id: string;
+  title: string;
+  author: string | null;
+  isbn13: string | null;
+  doi: string | null;
+  language: string | null;
+  format: string;
+  year: number | null;
+  is_stem: boolean;
+  filesize: number;
+  demand_score: number;
+  file_sha256: string | null;
+  file_md5: string | null;
+  bt2_merkle_root: string | null;
+  v1_infohash: string | null;
+  v2_infohash: string | null;
+  collection_name: string | null;
+  oa_pdf_url: string | null;
+  retrieval_json: string | null;
+}
+
+export interface FederatedSearchHit {
+  score: number;
+  primary_curator: string;
+  primary_shard_id: string;
+  primary_trust_priority: number;
+  curators_vouching: string[];
+  doc: CatalogDocument;
+}
+
+export interface TelemetrySnapshot {
+  chunks_requested: number;
+  mem_cache_hits: number;
+  disk_cache_hits: number;
+  remote_fetches: number;
+  remote_bytes_fetched: number;
+  total_index_bytes: number;
+}
+
+export interface FederatedSearchResponse {
+  hits: FederatedSearchHit[];
+  curators_queried: number;
+  total_candidates_matched: number;
+  telemetry: TelemetrySnapshot;
+}
+
+export interface ReaderSearchRequest {
+  text: string;
+  format: string | null;
+  language: string | null;
+  isbn13: string | null;
+  doi: string | null;
+  is_stem: boolean | null;
+  year_min: number | null;
+  year_max: number | null;
+  curator_alias: string | null;
+  limit: number;
+  offset: number;
+}
+
+export interface CachedBookEntry {
+  file_sha256: string;
+  work_cluster_id: string | null;
+  title: string;
+  author: string | null;
+  format: string;
+  language: string | null;
+  year: number | null;
+  size_bytes: number;
+  bt2_merkle_root: string | null;
+  v2_infohash: string | null;
+  v2_torrent_path: string | null;
+  file_path: string;
+  acquired_at: number;
+  last_accessed_at: number;
+  pinned_by_user: boolean;
+  seeding_active: boolean;
+  bytes_uploaded: number;
+  source_tier: string;
+}
+
+export interface CacheSummary {
+  total_books: number;
+  pinned_books: number;
+  active_seeds: number;
+  used_bytes: number;
+  budget_bytes: number;
+  total_uploaded_bytes: number;
+}
+
+export type PrivacyTransport =
+  | {
+      mode: 'i2p_sam';
+      sam_host: string;
+      sam_port: number;
+      inbound_quantity: number;
+      outbound_quantity: number;
+      inbound_length: number;
+      outbound_length: number;
+    }
+  | {
+      mode: 'socks5';
+      host: string;
+      port: number;
+      username?: string | null;
+      password?: string | null;
+      enable_dht: boolean;
+    }
+  | {
+      mode: 'wire_guard_interface';
+      interface: string;
+      listen_port: number;
+      enable_dht: boolean;
+    }
+  | {
+      mode: 'clearnet';
+      listen_interfaces: string;
+      enable_dht: boolean;
+      dht_loopback_mode: boolean;
+    };
+
+export interface ReaderSettings {
+  schema_version: number;
+  rolling_cache_budget_bytes: number;
+  upload_rate_limit_kbps: number;
+  download_rate_limit_kbps: number;
+  background_seeding_enabled: boolean;
+  privacy_transport: PrivacyTransport;
+  offline_sqlite_path: string | null;
+  wifi_sync_port: number;
+  wifi_sync_require_pin: boolean;
+}
+
+export interface WifiSyncStatus {
+  running: boolean;
+  bind_addr: string;
+  lan_ip: string;
+  port: number;
+  portal_url: string;
+  opds_url: string;
+  pin: string | null;
+  books_available: number;
+}
+
+export interface AppStatusSnapshot {
+  data_dir: string;
+  libtorrent_version: string;
+  listen_port: number;
+  settings: ReaderSettings;
+  cache: CacheSummary;
+  subscribed_curators: number;
+  active_downloads: number;
+  wifi_sync: WifiSyncStatus | null;
+}
+
+export interface CuratorSubscription {
+  alias: string;
+  governance:
+    | { mode: 'single_key'; public_key: string }
+    | { mode: 'threshold_quorum'; threshold: number; signers: string[]; dht_slot_pubkey?: string | null };
+  trust_priority: number;
+  enabled: boolean;
+  dht_salt: string;
+  nostr_relays: string[];
+  mirror_urls: string[];
+  last_seen_sequence: number;
+  local_shard_dir: string | null;
+}
+
+export interface DownloadJob {
+  job_id: string;
+  title: string;
+  author: string | null;
+  format: string;
+  target_sha256: string | null;
+  state: 'queued' | 'fetching_hot' | 'slicing_cold' | 'verifying' | 'completed' | 'failed';
+  progress_percent: number;
+  source_tier: string | null;
+  error: string | null;
+  completed_book: CachedBookEntry | null;
+  updated_at: number;
+}
+
+export interface EpubChapter {
+  index: number;
+  id: string;
+  href: string;
+  title: string;
+  body_html: string;
+  word_count: number;
+}
+
+export interface ParsedEpubBook {
+  title: string;
+  author: string | null;
+  language: string | null;
+  chapters: EpubChapter[];
+  total_words: number;
+}
+
+export interface ReadingProgress {
+  file_sha256: string;
+  chapter_index: number;
+  pdf_page: number;
+  scroll_ratio: number;
+  updated_at: number;
+}
+
+export interface SampleBootstrapResult {
+  curators_added: number;
+  books_imported: number;
+  shard_dir: string;
+}

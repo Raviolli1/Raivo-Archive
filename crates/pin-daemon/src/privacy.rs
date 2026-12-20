@@ -1,0 +1,887 @@
+//! Privacy-preserving seeding transports and strict fail-closed kill-switch supervision:
+//! - Native **I2P SAM v3.1** TCP protocol client (`HELLO`, `DEST GENERATE`, `NAMING LOOKUP`)
+//!   with `allow_i2p_mixed = false` and clearnet DHT/LSD/UPnP/NAT-PMP hard-disabled.
+//! - **SOCKS5** proxy transport (RFC 1928 / RFC 1929) with remote hostname resolution
+//!   (`proxy_hostnames = true`) and peer/tracker proxying enforced.
+//! - **WireGuard / VPN network interface binding** (`listen_interfaces` + `outgoing_interfaces`)
+//!   paired with OS-level interface liveness verification (`/sys/class/net/<iface>` on Linux).
+//! - Fail-closed [`KillSwitchSupervisor`]: refuses to start if the anonymous transport is down,
+//!   and immediately invokes `LibtorrentSession::pause()` if the tunnel/bridge drops at runtime.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use libtorrent_bridge::{
+    default_session_config, loopback_dht_session_config, proxy_type, LibtorrentSession,
+    SessionConfig,
+};
+use serde::{Deserialize, Serialize};
+use tracing::{error, info, warn};
+
+use crate::error::PinDaemonError;
+
+/// Anonymity and routing transport mode for `library-pin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PrivacyTransport {
+    /// Native I2P SAM v3.1 bridge (`i2pd` or Java I2P, default `127.0.0.1:7656`).
+    /// Hard-disables clearnet Mainline DHT, LSD, UPnP, NAT-PMP, and mixed clearnet peers.
+    I2pSam {
+        sam_host: String,
+        sam_port: u16,
+        #[serde(default = "default_i2p_tunnels")]
+        inbound_quantity: i32,
+        #[serde(default = "default_i2p_tunnels")]
+        outbound_quantity: i32,
+        #[serde(default = "default_i2p_hops")]
+        inbound_length: i32,
+        #[serde(default = "default_i2p_hops")]
+        outbound_length: i32,
+    },
+    /// Strict SOCKS5 proxy (e.g. Tor or private VPN SOCKS5 endpoint) with remote DNS
+    /// (`proxy_hostnames = true`) and clearnet local discovery disabled.
+    Socks5 {
+        host: String,
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        /// Keep Mainline UDP DHT disabled by default because many SOCKS5 proxies omit UDP ASSOCIATE.
+        #[serde(default)]
+        enable_dht: bool,
+    },
+    /// Bind both incoming and outgoing sockets exclusively to a WireGuard / VPN interface (e.g. `wg0`).
+    WireGuardInterface {
+        interface: String,
+        #[serde(default)]
+        listen_port: u16,
+        #[serde(default = "default_true")]
+        enable_dht: bool,
+    },
+    /// Explicit clearnet / loopback mode (for institutional mirrors or local test meshes only;
+    /// NEVER silently used as a fallback from anonymous transports).
+    Clearnet {
+        listen_interfaces: String,
+        #[serde(default = "default_true")]
+        enable_dht: bool,
+        #[serde(default)]
+        dht_loopback_mode: bool,
+    },
+}
+
+fn default_i2p_tunnels() -> i32 {
+    3
+}
+
+fn default_i2p_hops() -> i32 {
+    3
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl PrivacyTransport {
+    pub fn i2p_default() -> Self {
+        Self::I2pSam {
+            sam_host: "127.0.0.1".to_owned(),
+            sam_port: 7656,
+            inbound_quantity: 3,
+            outbound_quantity: 3,
+            inbound_length: 3,
+            outbound_length: 3,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::I2pSam { .. } => "i2p-sam-v3",
+            Self::Socks5 { .. } => "socks5",
+            Self::WireGuardInterface { .. } => "wireguard-interface",
+            Self::Clearnet { .. } => "clearnet",
+        }
+    }
+
+    /// Builds a hardened [`SessionConfig`] enforcing zero clearnet leaks for anonymous modes.
+    pub fn to_session_config(
+        &self,
+        download_rate_limit: i32,
+        upload_rate_limit: i32,
+        dht_bootstrap_nodes: &str,
+    ) -> SessionConfig {
+        let mut cfg = match self {
+            Self::Clearnet {
+                dht_loopback_mode: true,
+                ..
+            } => loopback_dht_session_config(),
+            _ => default_session_config(),
+        };
+        cfg.download_rate_limit = download_rate_limit;
+        cfg.upload_rate_limit = upload_rate_limit;
+        cfg.enable_lsd = false;
+        cfg.enable_upnp = false;
+        cfg.enable_natpmp = false;
+
+        match self {
+            Self::I2pSam {
+                sam_host,
+                sam_port,
+                inbound_quantity,
+                outbound_quantity,
+                inbound_length,
+                outbound_length,
+            } => {
+                // Hardened I2P-only isolation: zero clearnet UDP DHT, zero mixed peers, anonymous mode on.
+                cfg.listen_interfaces = "127.0.0.1:0".to_owned();
+                cfg.enable_dht = false;
+                cfg.anonymous_mode = true;
+                cfg.i2p_hostname = sam_host.clone();
+                cfg.i2p_port = i32::from(*sam_port);
+                cfg.i2p_inbound_quantity = *inbound_quantity;
+                cfg.i2p_outbound_quantity = *outbound_quantity;
+                cfg.i2p_inbound_length = *inbound_length;
+                cfg.i2p_outbound_length = *outbound_length;
+                cfg.user_agent = String::new();
+            }
+            Self::Socks5 {
+                host,
+                port,
+                username,
+                password,
+                enable_dht,
+            } => {
+                cfg.listen_interfaces = "127.0.0.1:0".to_owned();
+                cfg.enable_dht = *enable_dht;
+                cfg.anonymous_mode = true;
+                cfg.proxy_hostname = host.clone();
+                cfg.proxy_port = *port;
+                cfg.proxy_hostnames = true;
+                cfg.proxy_peer_connections = true;
+                cfg.proxy_tracker_connections = true;
+                if let Some(ref user) = username {
+                    cfg.proxy_type = proxy_type::SOCKS5_PW;
+                    cfg.proxy_username = user.clone();
+                    cfg.proxy_password = password.clone().unwrap_or_default();
+                } else {
+                    cfg.proxy_type = proxy_type::SOCKS5;
+                }
+                cfg.user_agent = String::new();
+            }
+            Self::WireGuardInterface {
+                interface,
+                listen_port,
+                enable_dht,
+            } => {
+                cfg.listen_interfaces = format!("{interface}:{listen_port}");
+                cfg.outgoing_interfaces = interface.clone();
+                cfg.enable_dht = *enable_dht;
+                cfg.anonymous_mode = true;
+                if !dht_bootstrap_nodes.is_empty() {
+                    cfg.dht_bootstrap_nodes = dht_bootstrap_nodes.to_owned();
+                }
+                cfg.user_agent = String::new();
+            }
+            Self::Clearnet {
+                listen_interfaces,
+                enable_dht,
+                dht_loopback_mode,
+            } => {
+                cfg.listen_interfaces = listen_interfaces.clone();
+                cfg.enable_dht = *enable_dht;
+                cfg.dht_loopback_mode = *dht_loopback_mode;
+                if !dht_bootstrap_nodes.is_empty() {
+                    cfg.dht_bootstrap_nodes = dht_bootstrap_nodes.to_owned();
+                }
+            }
+        }
+        cfg
+    }
+}
+
+/// Reply returned by an I2P SAM v3.1 `HELLO VERSION` handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SamHelloReply {
+    pub negotiated_version: String,
+    pub raw_line: String,
+}
+
+/// Newly generated I2P Ed25519 (`SIGNATURE_TYPE=7`) destination keypair from SAM `DEST GENERATE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SamDestination {
+    pub pub_b64: String,
+    pub priv_b64: String,
+}
+
+/// Native **I2P SAM v3.1** TCP protocol client for pre-flight health checks, destination generation,
+/// and `.i2p` / `.b32.i2p` naming lookups.
+pub struct I2pSamClient;
+
+impl I2pSamClient {
+    /// Connects to a SAM v3 bridge and performs `HELLO VERSION MIN=3.1 MAX=3.1`.
+    pub fn hello(
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<SamHelloReply, PinDaemonError> {
+        let reader = Self::connect_and_hello(host, port, timeout)?;
+        let version = reader.negotiated_version.clone();
+        let raw_line = reader.hello_raw.clone();
+        Ok(SamHelloReply {
+            negotiated_version: version,
+            raw_line,
+        })
+    }
+
+    /// Generates an I2P `EdDSA_SHA512_Ed25519` (`SIGNATURE_TYPE=7`) destination via SAM v3.1.
+    pub fn generate_destination(
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<SamDestination, PinDaemonError> {
+        let mut conn = Self::connect_and_hello(host, port, timeout)?;
+        conn.send_line("DEST GENERATE SIGNATURE_TYPE=7")?;
+        let line = conn.read_line()?;
+        let (cmd, kv) = parse_sam_reply(&line)?;
+        if cmd != "DEST REPLY" {
+            return Err(PinDaemonError::I2pSam(format!(
+                "unexpected SAM reply to DEST GENERATE: {line}"
+            )));
+        }
+        let pub_b64 = kv
+            .get("PUB")
+            .cloned()
+            .ok_or_else(|| PinDaemonError::I2pSam("DEST REPLY missing PUB field".into()))?;
+        let priv_b64 = kv
+            .get("PRIV")
+            .cloned()
+            .ok_or_else(|| PinDaemonError::I2pSam("DEST REPLY missing PRIV field".into()))?;
+        Ok(SamDestination { pub_b64, priv_b64 })
+    }
+
+    /// Resolves an I2P hostname (e.g. `ME` or `*.b32.i2p`) via SAM `NAMING LOOKUP`.
+    pub fn naming_lookup(
+        host: &str,
+        port: u16,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<String, PinDaemonError> {
+        let mut conn = Self::connect_and_hello(host, port, timeout)?;
+        conn.send_line(&format!("NAMING LOOKUP NAME={name}"))?;
+        let line = conn.read_line()?;
+        let (cmd, kv) = parse_sam_reply(&line)?;
+        if cmd != "NAMING REPLY" {
+            return Err(PinDaemonError::I2pSam(format!(
+                "unexpected SAM reply to NAMING LOOKUP: {line}"
+            )));
+        }
+        let result = kv.get("RESULT").map(String::as_str).unwrap_or("");
+        if result != "OK" {
+            return Err(PinDaemonError::I2pSam(format!(
+                "NAMING LOOKUP failed for '{name}': RESULT={result} ({line})"
+            )));
+        }
+        kv.get("VALUE")
+            .cloned()
+            .ok_or_else(|| PinDaemonError::I2pSam("NAMING REPLY missing VALUE field".into()))
+    }
+
+    fn connect_and_hello(
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<SamConn, PinDaemonError> {
+        let stream = connect_tcp_with_timeout(host, port, timeout).map_err(|e| {
+            PinDaemonError::I2pSam(format!("failed to connect to SAM bridge {host}:{port}: {e}"))
+        })?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let mut conn = SamConn {
+            reader: BufReader::new(stream),
+            negotiated_version: String::new(),
+            hello_raw: String::new(),
+        };
+        conn.send_line("HELLO VERSION MIN=3.1 MAX=3.1")?;
+        let line = conn.read_line()?;
+        let (cmd, kv) = parse_sam_reply(&line)?;
+        if cmd != "HELLO REPLY" {
+            return Err(PinDaemonError::I2pSam(format!(
+                "unexpected SAM HELLO reply: {line}"
+            )));
+        }
+        let result = kv.get("RESULT").map(String::as_str).unwrap_or("");
+        if result != "OK" {
+            return Err(PinDaemonError::I2pSam(format!(
+                "SAM bridge rejected HELLO (RESULT={result}): {line}"
+            )));
+        }
+        conn.negotiated_version = kv
+            .get("VERSION")
+            .cloned()
+            .unwrap_or_else(|| "3.1".to_owned());
+        conn.hello_raw = line;
+        Ok(conn)
+    }
+}
+
+struct SamConn {
+    reader: BufReader<TcpStream>,
+    negotiated_version: String,
+    hello_raw: String,
+}
+
+impl SamConn {
+    fn send_line(&mut self, line: &str) -> Result<(), PinDaemonError> {
+        let s = self.reader.get_mut();
+        s.write_all(line.as_bytes())?;
+        s.write_all(b"\n")?;
+        s.flush()?;
+        Ok(())
+    }
+
+    fn read_line(&mut self) -> Result<String, PinDaemonError> {
+        let mut line = String::new();
+        let n = self.reader.read_line(&mut line)?;
+        if n == 0 {
+            return Err(PinDaemonError::I2pSam(
+                "SAM bridge closed connection unexpectedly".into(),
+            ));
+        }
+        Ok(line.trim_end_matches(&['\r', '\n'][..]).to_owned())
+    }
+}
+
+fn parse_sam_reply(line: &str) -> Result<(String, HashMap<String, String>), PinDaemonError> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return Err(PinDaemonError::I2pSam(format!(
+            "malformed SAM reply line: '{line}'"
+        )));
+    }
+    let cmd = format!("{} {}", tokens[0], tokens[1]);
+    let mut kv = HashMap::new();
+    for tok in &tokens[2..] {
+        if let Some((k, v)) = tok.split_once('=') {
+            kv.insert(k.to_owned(), v.trim_matches('"').to_owned());
+        }
+    }
+    Ok((cmd, kv))
+}
+
+/// Probes a SOCKS5 proxy (RFC 1928 / RFC 1929) to confirm it is live and accepts authentication
+/// before starting torrent traffic.
+pub fn probe_socks5(
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    timeout: Duration,
+) -> Result<String, PinDaemonError> {
+    let mut stream = connect_tcp_with_timeout(host, port, timeout).map_err(|e| {
+        PinDaemonError::PrivacyPreflightFailed(format!(
+            "SOCKS5 proxy {host}:{port} unreachable: {e}"
+        ))
+    })?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let use_auth = username.is_some();
+    if use_auth {
+        stream.write_all(&[0x05, 0x02, 0x00, 0x02])?;
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00])?;
+    }
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp)?;
+    if resp[0] != 0x05 {
+        return Err(PinDaemonError::PrivacyPreflightFailed(format!(
+            "SOCKS5 proxy {host}:{port} returned invalid version 0x{:02x}",
+            resp[0]
+        )));
+    }
+    match resp[1] {
+        0x00 => Ok(format!("SOCKS5 {host}:{port} ready (no-auth)")),
+        0x02 if use_auth => {
+            let u = username.unwrap_or_default().as_bytes();
+            let p = password.unwrap_or_default().as_bytes();
+            if u.len() > 255 || p.len() > 255 {
+                return Err(PinDaemonError::InvalidConfig(
+                    "SOCKS5 username/password exceeds 255 bytes".into(),
+                ));
+            }
+            let mut auth = Vec::with_capacity(3 + u.len() + p.len());
+            auth.push(0x01); // RFC 1929 subnegotiation version
+            auth.push(u.len() as u8);
+            auth.extend_from_slice(u);
+            auth.push(p.len() as u8);
+            auth.extend_from_slice(p);
+            stream.write_all(&auth)?;
+            let mut auth_resp = [0u8; 2];
+            stream.read_exact(&mut auth_resp)?;
+            if auth_resp[1] != 0x00 {
+                return Err(PinDaemonError::PrivacyPreflightFailed(format!(
+                    "SOCKS5 proxy {host}:{port} rejected credentials (status 0x{:02x})",
+                    auth_resp[1]
+                )));
+            }
+            Ok(format!("SOCKS5 {host}:{port} ready (authenticated)"))
+        }
+        method => Err(PinDaemonError::PrivacyPreflightFailed(format!(
+            "SOCKS5 proxy {host}:{port} returned unacceptable auth method 0x{method:02x}"
+        ))),
+    }
+}
+
+/// Checks OS-level network interface liveness (WireGuard `wg0`, `tun0`, `lo`, etc.) via Linux sysfs.
+///
+/// Crucially, WireGuard (`wg0`) and loopback (`lo`) report `operstate = "unknown"` when UP,
+/// so this probe validates BOTH `operstate == "up"` AND `operstate == "unknown"` with `IFF_UP` (`0x1`)
+/// set in `/sys/class/net/<iface>/flags` — while rejecting `"down"`, `"notpresent"`, or missing interfaces.
+pub fn probe_network_interface(interface: &str) -> Result<String, PinDaemonError> {
+    probe_network_interface_in_sysfs(Path::new("/sys/class/net"), interface)
+}
+
+pub(crate) fn probe_network_interface_in_sysfs(
+    sysfs_net_root: &Path,
+    interface: &str,
+) -> Result<String, PinDaemonError> {
+    if interface.trim().is_empty()
+        || interface.contains('/')
+        || interface.contains("..")
+    {
+        return Err(PinDaemonError::InvalidConfig(format!(
+            "invalid network interface name '{interface}'"
+        )));
+    }
+    let iface_dir = sysfs_net_root.join(interface);
+    if !iface_dir.exists() {
+        return Err(PinDaemonError::PrivacyPreflightFailed(format!(
+            "network interface '{interface}' does not exist in {}",
+            sysfs_net_root.display()
+        )));
+    }
+    let operstate = fs::read_to_string(iface_dir.join("operstate"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|_| "unknown".to_owned());
+
+    let flags_raw = fs::read_to_string(iface_dir.join("flags"))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| "0x0".to_owned());
+    let flags_val = u32::from_str_radix(flags_raw.trim_start_matches("0x"), 16).unwrap_or(0);
+    let iff_up = (flags_val & 0x1) != 0;
+
+    if operstate == "up" || (operstate == "unknown" && iff_up) {
+        Ok(format!(
+            "interface '{interface}' active (operstate={operstate}, flags={flags_raw})"
+        ))
+    } else {
+        Err(PinDaemonError::PrivacyPreflightFailed(format!(
+            "network interface '{interface}' is NOT up (operstate={operstate}, flags={flags_raw})"
+        )))
+    }
+}
+
+fn connect_tcp_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, std::io::Error> {
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("no socket addresses resolved for {host}:{port}"),
+        ));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("TCP connect failed")))
+}
+
+/// Result of a transport pre-flight or live health probe.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivacyHealthStatus {
+    pub transport: String,
+    pub healthy: bool,
+    pub detail: String,
+}
+
+/// Runtime action taken by [`KillSwitchSupervisor::enforce_live_health`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum KillSwitchDecision {
+    Healthy { detail: String },
+    Tripped { reason: String },
+    Recovered { detail: String },
+}
+
+/// Fail-closed privacy & kill-switch supervisor guarding a [`LibtorrentSession`].
+///
+/// Guarantees:
+/// 1. Refuses to initialize a session if the selected anonymous transport (I2P SAM v3 / SOCKS5 /
+///    WireGuard interface) fails pre-flight verification — NEVER silently degrades to clearnet.
+/// 2. Continuously checks transport liveness and `lt::i2p_alert` errors; if the tunnel drops,
+///    immediately invokes `session.pause()` to halt all peer/DHT sockets.
+pub struct KillSwitchSupervisor {
+    transport: PrivacyTransport,
+    probe_timeout: Duration,
+    auto_resume: bool,
+    tripped: AtomicBool,
+    sysfs_net_root: std::path::PathBuf,
+}
+
+impl KillSwitchSupervisor {
+    pub fn new(transport: PrivacyTransport, probe_timeout: Duration, auto_resume: bool) -> Self {
+        Self {
+            transport,
+            probe_timeout,
+            auto_resume,
+            tripped: AtomicBool::new(false),
+            sysfs_net_root: std::path::PathBuf::from("/sys/class/net"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sysfs_root(mut self, root: std::path::PathBuf) -> Self {
+        self.sysfs_net_root = root;
+        self
+    }
+
+    pub fn transport(&self) -> &PrivacyTransport {
+        &self.transport
+    }
+
+    pub fn is_tripped(&self) -> bool {
+        self.tripped.load(Ordering::SeqCst)
+    }
+
+    /// Runs a strict fail-closed pre-flight check for the configured transport.
+    pub fn preflight_check(&self) -> Result<PrivacyHealthStatus, PinDaemonError> {
+        let detail = match &self.transport {
+            PrivacyTransport::I2pSam {
+                sam_host, sam_port, ..
+            } => {
+                let rep = I2pSamClient::hello(sam_host, *sam_port, self.probe_timeout)
+                    .map_err(|e| PinDaemonError::PrivacyPreflightFailed(e.to_string()))?;
+                format!(
+                    "I2P SAM v{} bridge ready at {}:{}",
+                    rep.negotiated_version, sam_host, sam_port
+                )
+            }
+            PrivacyTransport::Socks5 {
+                host,
+                port,
+                username,
+                password,
+                ..
+            } => probe_socks5(
+                host,
+                *port,
+                username.as_deref(),
+                password.as_deref(),
+                self.probe_timeout,
+            )?,
+            PrivacyTransport::WireGuardInterface { interface, .. } => {
+                probe_network_interface_in_sysfs(&self.sysfs_net_root, interface)?
+            }
+            PrivacyTransport::Clearnet {
+                listen_interfaces, ..
+            } => format!("explicit clearnet/loopback mode on {listen_interfaces}"),
+        };
+
+        Ok(PrivacyHealthStatus {
+            transport: self.transport.name().to_owned(),
+            healthy: true,
+            detail,
+        })
+    }
+
+    /// Validates privacy pre-flight first (fail-closed!), then constructs a hardened [`SessionConfig`].
+    pub fn build_verified_session_config(
+        &self,
+        download_rate_limit: i32,
+        upload_rate_limit: i32,
+        dht_bootstrap_nodes: &str,
+    ) -> Result<(PrivacyHealthStatus, SessionConfig), PinDaemonError> {
+        let status = self.preflight_check()?;
+        let cfg = self.transport.to_session_config(
+            download_rate_limit,
+            upload_rate_limit,
+            dht_bootstrap_nodes,
+        );
+        Ok((status, cfg))
+    }
+
+    /// Evaluates live transport health + `lt::i2p_alert` errors and pauses/resumes `session`
+    /// atomically when the privacy tunnel drops or recovers.
+    pub fn enforce_live_health(&self, session: &LibtorrentSession) -> KillSwitchDecision {
+        let i2p_errs = session.pop_i2p_errors();
+        if !i2p_errs.is_empty() && matches!(self.transport, PrivacyTransport::I2pSam { .. }) {
+            let reason = format!("libtorrent I2P SAM alert(s): {}", i2p_errs.join("; "));
+            error!(%reason, "tripping privacy kill-switch and pausing session");
+            session.pause();
+            self.tripped.store(true, Ordering::SeqCst);
+            return KillSwitchDecision::Tripped { reason };
+        }
+
+        match self.preflight_check() {
+            Ok(status) => {
+                let was_tripped = self.tripped.swap(false, Ordering::SeqCst);
+                if was_tripped && self.auto_resume {
+                    info!(detail = %status.detail, "privacy transport recovered; resuming session");
+                    session.resume();
+                    KillSwitchDecision::Recovered {
+                        detail: status.detail,
+                    }
+                } else if was_tripped {
+                    // Auto-resume disabled: keep tripped & paused!
+                    self.tripped.store(true, Ordering::SeqCst);
+                    session.pause();
+                    KillSwitchDecision::Tripped {
+                        reason: "transport recovered but auto_resume is disabled".into(),
+                    }
+                } else {
+                    KillSwitchDecision::Healthy {
+                        detail: status.detail,
+                    }
+                }
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                warn!(%reason, "privacy transport probe failed; tripping kill-switch");
+                session.pause();
+                self.tripped.store(true, Ordering::SeqCst);
+                KillSwitchDecision::Tripped { reason }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libtorrent_bridge::loopback_session_config;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+    use tempfile::tempdir;
+
+    /// Spawns a real loopback I2P SAM v3.1 TCP bridge responder handling HELLO, DEST GENERATE,
+    /// and NAMING LOOKUP, and returns `(port, shutdown_flag)`.
+    fn spawn_local_sam_v3_server() -> (u16, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+
+        thread::spawn(move || {
+            while !stop_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        thread::spawn(move || {
+                            let mut reader = BufReader::new(stream);
+                            loop {
+                                let mut line = String::new();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        let trimmed = line.trim();
+                                        let reply = if trimmed.starts_with("HELLO VERSION") {
+                                            "HELLO REPLY RESULT=OK VERSION=3.1\n"
+                                        } else if trimmed.starts_with("DEST GENERATE") {
+                                            "DEST REPLY PUB=TESTPUBKEYB64== PRIV=TESTPRIVKEYB64==\n"
+                                        } else if trimmed.starts_with("NAMING LOOKUP") {
+                                            "NAMING REPLY RESULT=OK NAME=library.b32.i2p VALUE=TESTDESTB64==\n"
+                                        } else {
+                                            "HELLO REPLY RESULT=I2P_ERROR MESSAGE=unknown\n"
+                                        };
+                                        if reader.get_mut().write_all(reply.as_bytes()).is_err() {
+                                            break;
+                                        }
+                                        let _ = reader.get_mut().flush();
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (port, stop)
+    }
+
+    #[test]
+    fn i2p_sam_v3_client_handshake_dest_generate_and_fail_closed_kill_switch() {
+        let (port, stop) = spawn_local_sam_v3_server();
+
+        // 1. Live SAM v3.1 HELLO, DEST GENERATE, and NAMING LOOKUP
+        let hello = I2pSamClient::hello("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        assert_eq!(hello.negotiated_version, "3.1");
+
+        let dest =
+            I2pSamClient::generate_destination("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        assert_eq!(dest.pub_b64, "TESTPUBKEYB64==");
+        assert_eq!(dest.priv_b64, "TESTPRIVKEYB64==");
+
+        let val = I2pSamClient::naming_lookup(
+            "127.0.0.1",
+            port,
+            "library.b32.i2p",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(val, "TESTDESTB64==");
+
+        // 2. KillSwitchSupervisor builds hardened I2P-only SessionConfig (clearnet DHT disabled!)
+        let transport = PrivacyTransport::I2pSam {
+            sam_host: "127.0.0.1".into(),
+            sam_port: port,
+            inbound_quantity: 3,
+            outbound_quantity: 3,
+            inbound_length: 3,
+            outbound_length: 3,
+        };
+        let sup = KillSwitchSupervisor::new(transport, Duration::from_secs(1), true);
+        let (status, cfg) = sup.build_verified_session_config(0, 0, "").unwrap();
+        assert!(status.healthy);
+        assert!(!cfg.enable_dht, "I2P mode MUST disable clearnet DHT");
+        assert!(cfg.anonymous_mode);
+        assert_eq!(cfg.i2p_hostname, "127.0.0.1");
+        assert_eq!(cfg.i2p_port, i32::from(port));
+
+        // 3. Runtime drop of SAM bridge trips kill-switch and immediately pauses LibtorrentSession!
+        let session = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        assert!(matches!(
+            sup.enforce_live_health(&session),
+            KillSwitchDecision::Healthy { .. }
+        ));
+        assert!(!session.is_paused());
+
+        // Shut down the SAM bridge -> kill-switch MUST pause the live libtorrent session!
+        stop.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(60));
+        let decision = sup.enforce_live_health(&session);
+        assert!(matches!(decision, KillSwitchDecision::Tripped { .. }));
+        assert!(session.is_paused());
+        assert!(sup.is_tripped());
+
+        // 4. Fail-closed preflight refuses to start when SAM is unreachable!
+        let dead_sup = KillSwitchSupervisor::new(
+            PrivacyTransport::I2pSam {
+                sam_host: "127.0.0.1".into(),
+                sam_port: port,
+                inbound_quantity: 3,
+                outbound_quantity: 3,
+                inbound_length: 3,
+                outbound_length: 3,
+            },
+            Duration::from_millis(400),
+            true,
+        );
+        assert!(matches!(
+            dead_sup.preflight_check(),
+            Err(PinDaemonError::PrivacyPreflightFailed(_))
+        ));
+    }
+
+    #[test]
+    fn wireguard_sysfs_probe_handles_wg_unknown_up_and_trips_on_interface_drop() {
+        let tmp = tempdir().unwrap();
+        let wg0 = tmp.path().join("wg0");
+        fs::create_dir_all(&wg0).unwrap();
+        // Real Linux WireGuard interfaces report operstate="unknown" with IFF_UP (0x1) set in flags!
+        fs::write(wg0.join("operstate"), "unknown\n").unwrap();
+        fs::write(wg0.join("flags"), "0x100d1\n").unwrap();
+
+        let transport = PrivacyTransport::WireGuardInterface {
+            interface: "wg0".into(),
+            listen_port: 51820,
+            enable_dht: true,
+        };
+        let sup = KillSwitchSupervisor::new(transport, Duration::from_secs(1), true)
+            .with_sysfs_root(tmp.path().to_path_buf());
+
+        let (health, cfg) = sup.build_verified_session_config(0, 0, "").unwrap();
+        assert!(health.healthy);
+        assert_eq!(cfg.outgoing_interfaces, "wg0");
+        assert_eq!(cfg.listen_interfaces, "wg0:51820");
+        assert!(cfg.anonymous_mode);
+
+        let session = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        assert!(matches!(
+            sup.enforce_live_health(&session),
+            KillSwitchDecision::Healthy { .. }
+        ));
+
+        // Simulate WireGuard tunnel teardown (`wg-quick down wg0` -> operstate=down, IFF_UP cleared)
+        fs::write(wg0.join("operstate"), "down\n").unwrap();
+        fs::write(wg0.join("flags"), "0x100d0\n").unwrap();
+
+        assert!(matches!(
+            sup.enforce_live_health(&session),
+            KillSwitchDecision::Tripped { .. }
+        ));
+        assert!(session.is_paused());
+
+        // Bring wg0 back up -> supervisor automatically resumes session!
+        fs::write(wg0.join("operstate"), "unknown\n").unwrap();
+        fs::write(wg0.join("flags"), "0x100d1\n").unwrap();
+        assert!(matches!(
+            sup.enforce_live_health(&session),
+            KillSwitchDecision::Recovered { .. }
+        ));
+        assert!(!session.is_paused());
+    }
+
+    #[test]
+    fn socks5_authenticated_probe_and_hardened_config() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut greet = [0u8; 4];
+                s.read_exact(&mut greet).unwrap();
+                assert_eq!(greet, [0x05, 0x02, 0x00, 0x02]);
+                // Require username/password auth (0x02)
+                s.write_all(&[0x05, 0x02]).unwrap();
+                let mut auth_buf = [0u8; 64];
+                let n = s.read(&mut auth_buf).unwrap();
+                assert!(n >= 5 && auth_buf[0] == 0x01);
+                s.write_all(&[0x01, 0x00]).unwrap(); // Auth OK
+            }
+        });
+
+        let transport = PrivacyTransport::Socks5 {
+            host: "127.0.0.1".into(),
+            port,
+            username: Some("volunteer".into()),
+            password: Some("secret".into()),
+            enable_dht: false,
+        };
+        let sup = KillSwitchSupervisor::new(transport, Duration::from_secs(2), true);
+        let (health, cfg) = sup.build_verified_session_config(0, 0, "").unwrap();
+        assert!(health.healthy);
+        assert_eq!(cfg.proxy_type, proxy_type::SOCKS5_PW);
+        assert!(cfg.proxy_hostnames);
+        assert!(cfg.proxy_peer_connections);
+        assert!(cfg.proxy_tracker_connections);
+        assert!(!cfg.enable_dht);
+    }
+}

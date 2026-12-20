@@ -1,0 +1,180 @@
+//! Offline SQLite FTS5 catalog searcher providing 100% air-gapped instant search
+//! through the exact same [`SearchQuery`] / [`SearchResponse`] interface as the
+//! chunked P2P Tantivy VFS.
+
+use std::path::Path;
+
+use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
+use thiserror::Error;
+
+use crate::schema::{CatalogDocument, SearchHit, SearchQuery, SearchResponse, TelemetrySnapshot};
+
+#[derive(Debug, Error)]
+pub enum SqliteSearchError {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// Read-only searcher over an offline SQLite FTS5 catalog (`core_catalog.sqlite`).
+pub struct OfflineSqliteSearcher {
+    conn: Connection,
+}
+
+impl OfflineSqliteSearcher {
+    pub fn open(path: &Path) -> Result<Self, SqliteSearchError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn search(&self, q: &SearchQuery) -> Result<SearchResponse, SqliteSearchError> {
+        let limit = q.effective_limit();
+        let mut where_clauses: Vec<String> = Vec::new();
+        let mut params: Vec<SqlValue> = Vec::new();
+
+        let trimmed = q.text.trim();
+        let use_fts = !trimmed.is_empty();
+
+        let base_from = if use_fts {
+            // Quote individual tokens safely for FTS5 MATCH so punctuation never causes syntax errors.
+            let fts_expr = build_fts5_match_expr(trimmed);
+            params.push(SqlValue::Text(fts_expr));
+            "FROM catalog_fts f JOIN catalog_docs d ON d.rowid = f.rowid"
+        } else {
+            "FROM catalog_docs d"
+        };
+
+        if use_fts {
+            where_clauses.push("catalog_fts MATCH ?".to_string());
+        }
+        if let Some(ref isbn) = q.isbn13 {
+            where_clauses.push("d.isbn13 = ?".to_string());
+            params.push(SqlValue::Text(isbn.clone()));
+        }
+        if let Some(ref doi) = q.doi {
+            where_clauses.push("d.doi = ?".to_string());
+            params.push(SqlValue::Text(doi.to_ascii_lowercase()));
+        }
+        if let Some(ref fmt) = q.format {
+            where_clauses.push("d.format = ?".to_string());
+            params.push(SqlValue::Text(fmt.to_ascii_lowercase()));
+        }
+        if let Some(ref lang) = q.language {
+            where_clauses.push("d.language = ?".to_string());
+            params.push(SqlValue::Text(lang.to_ascii_lowercase()));
+        }
+        if let Some(stem) = q.is_stem {
+            where_clauses.push("d.is_stem = ?".to_string());
+            params.push(SqlValue::Integer(if stem { 1 } else { 0 }));
+        }
+        if let Some(ymin) = q.year_min {
+            where_clauses.push("d.year >= ?".to_string());
+            params.push(SqlValue::Integer(ymin));
+        }
+        if let Some(ymax) = q.year_max {
+            where_clauses.push("d.year <= ?".to_string());
+            params.push(SqlValue::Integer(ymax));
+        }
+
+        let where_sql = if where_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_clauses.join(" AND "))
+        };
+
+        // FTS5 `bm25(catalog_fts, 3.0, 2.0, 1.0, 1.0)` returns more-negative scores for better matches.
+        // Fetch raw BM25 (or demand_score) from SQLite and apply the exact log-demand boost in Rust
+        // for 100% parity with MultiShardSearcher without depending on SQLITE_ENABLE_MATH_FUNCTIONS.
+        let score_expr = if use_fts {
+            "-bm25(catalog_fts, 3.0, 2.0, 1.0, 1.0)"
+        } else {
+            "d.demand_score"
+        };
+        let fetch_limit = (limit + q.offset).saturating_mul(2).max(50);
+
+        let sql = format!(
+            "SELECT
+                {score_expr} AS raw_score,
+                d.work_cluster_id, d.title, d.author, d.isbn13, d.doi,
+                d.language, d.format, d.year, d.is_stem, d.filesize, d.demand_score,
+                d.file_sha256, d.file_md5, d.bt2_merkle_root, d.v1_infohash, d.v2_infohash,
+                d.collection_name, d.oa_pdf_url, d.retrieval_json
+             {base_from}
+             {where_sql}
+             ORDER BY raw_score DESC, d.work_cluster_id ASC
+             LIMIT ?"
+        );
+        params.push(SqlValue::Integer(fetch_limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            let raw_score: f64 = row.get(0)?;
+            let demand_score: f64 = row.get(11)?;
+            let final_score = if use_fts {
+                raw_score * (1.0 + 0.08 * (1.0 + demand_score.max(0.0)).ln())
+            } else {
+                demand_score
+            };
+            Ok(SearchHit {
+                score: final_score,
+                shard_id: "offline-sqlite-fts5".to_string(),
+                doc: CatalogDocument {
+                    work_cluster_id: row.get(1)?,
+                    title: row.get(2)?,
+                    author: row.get(3)?,
+                    isbn13: row.get(4)?,
+                    doi: row.get(5)?,
+                    language: row.get(6)?,
+                    format: row.get(7)?,
+                    year: row.get(8)?,
+                    is_stem: row.get::<_, i64>(9)? != 0,
+                    filesize: row.get::<_, i64>(10)?.max(0) as u64,
+                    demand_score,
+                    file_sha256: row.get(12)?,
+                    file_md5: row.get(13)?,
+                    bt2_merkle_root: row.get(14)?,
+                    v1_infohash: row.get(15)?,
+                    v2_infohash: row.get(16)?,
+                    collection_name: row.get(17)?,
+                    oa_pdf_url: row.get(18)?,
+                    retrieval_json: row.get(19)?,
+                },
+            })
+        })?;
+
+        let mut hits = Vec::new();
+        for r in rows {
+            hits.push(r?);
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id))
+        });
+
+        let total_candidates_matched = hits.len();
+        let paged_hits = hits.into_iter().skip(q.offset).take(limit).collect();
+        Ok(SearchResponse {
+            hits: paged_hits,
+            total_candidates_matched,
+            telemetry: TelemetrySnapshot::default(),
+        })
+    }
+}
+
+fn build_fts5_match_expr(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(|tok| tok.replace('"', ""))
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\""))
+        .collect();
+    if tokens.is_empty() {
+        "\"\"".to_string()
+    } else {
+        tokens.join(" AND ")
+    }
+}

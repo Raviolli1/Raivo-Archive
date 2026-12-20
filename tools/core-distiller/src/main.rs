@@ -1,0 +1,733 @@
+//! `core-distiller` — Phase 2 rolling Core Library extractor, thematic BitTorrent v2
+//! packager, and Cold-to-Hot fetch/seed CLI backed by `libtorrent-rasterbar` 2.0.
+//!
+//! Subcommands:
+//! - `distill-v2`: Reads Phase 1's `core_manifest.parquet`, extracts each winning
+//!   file (from local legacy containers or live P2P swarms via zero-metadata BEP 3
+//!   wire slicing), verifies cryptographic digests, arranges files into thematic
+//!   bounded-size collections (`core-stem-<lang>-0001`, `core-prose-<lang>-0001`),
+//!   generates BitTorrent v2 / hybrid `.torrent` files via `libtorrent-rasterbar`,
+//!   and emits `v2_collections_manifest.parquet`.
+//! - `fetch`: Resolves a single book/paper via Local CAS -> Hot Tier BitTorrent v2 ->
+//!   Cold Tier BEP 3 wire slicing, and automatically promotes it to the Hot Tier.
+//! - `seed`: Seeds a directory of BitTorrent v2/hybrid `.torrent` collections or a
+//!   `CasStore` using `libtorrent-rasterbar` 2.0 (with optional I2P SAM routing).
+
+mod manifest;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use archive_schema::MultiHasher;
+use bt_slicer::{FetchRequest, HybridArchiveClient};
+use clap::{Parser, Subcommand};
+use container_index::{
+    extract_and_verify_from_stream, TorrentMeta, VirtualTorrentStream,
+};
+use libtorrent_bridge::{
+    create_torrent, default_session_config, loopback_session_config, LibtorrentSession,
+};
+use tracing::{info, warn};
+
+use crate::manifest::{
+    read_core_manifest_parquet, write_v2_manifest_parquet, CoreManifestRow, V2CollectionEntry,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "core-distiller",
+    version,
+    about = "Phase 2 rolling Core Library BitTorrent v2 packager and Cold-to-Hot P2P client"
+)]
+struct Cli {
+    /// Increase logging verbosity (-v = debug, -vv = trace).
+    #[arg(short, long, action = clap::ArgAction::Count, global = true)]
+    verbose: u8,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Extract Core Library winners from `core_manifest.parquet` and package into thematic BitTorrent v2/hybrid collections.
+    DistillV2 {
+        /// Path to Phase 1's `core_manifest.parquet`.
+        #[arg(long)]
+        manifest: PathBuf,
+
+        /// Output directory for thematic collection folders, `.torrent` files, and `v2_collections_manifest.parquet`.
+        #[arg(long)]
+        output_dir: PathBuf,
+
+        /// Optional directory of local legacy `.torrent` files (for local container extraction).
+        #[arg(long)]
+        torrents_dir: Option<PathBuf>,
+
+        /// Optional directory of local legacy payload files (for local container extraction).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+
+        /// Optional live Cold Tier peer endpoints (`ip:port`, repeatable) for zero-metadata BEP 3 slicing.
+        #[arg(long = "cold-peer")]
+        cold_peers: Vec<SocketAddr>,
+
+        /// Enable Mainline DHT peer discovery when no `--cold-peer` or local `--data-dir` matches.
+        #[arg(long, default_value_t = false)]
+        enable_dht: bool,
+
+        /// Maximum bytes per thematic collection before rolling over to shard `-0002`, `-0003`, etc. (default: 50 GB).
+        #[arg(long, default_value_t = 50_000_000_000)]
+        collection_max_bytes: u64,
+
+        /// Explicit torrent piece length in bytes (0 = libtorrent auto-select).
+        #[arg(long, default_value_t = 0)]
+        piece_size: i32,
+
+        /// Build pure BitTorrent v2 (`BEP 52`) collections instead of hybrid v1+v2.
+        #[arg(long, default_value_t = false)]
+        v2_only: bool,
+
+        /// Also emit standalone per-file BitTorrent v2 `.torrent` files (with `BEP 19` OA WebSeeds).
+        #[arg(long, default_value_t = false)]
+        also_standalone_v2: bool,
+
+        /// Continue processing remaining entries if a single source file is unreachable.
+        #[arg(long, default_value_t = false)]
+        skip_missing: bool,
+    },
+
+    /// Fetch a single item from `core_manifest.parquet` via CAS -> Hot v2 -> Cold BEP 3 slice and promote to Hot Tier.
+    Fetch {
+        /// Path to Phase 1's `core_manifest.parquet`.
+        #[arg(long)]
+        manifest: PathBuf,
+
+        /// Directory for the local Content-Addressed Store (CAS).
+        #[arg(long)]
+        cas_dir: PathBuf,
+
+        /// Match entry by exact `file_sha256` or substring of `title`.
+        #[arg(long)]
+        query: String,
+
+        /// Optional standalone Hot Tier BitTorrent v2 `.torrent` file path.
+        #[arg(long)]
+        hot_torrent: Option<PathBuf>,
+
+        /// Optional Hot Tier peer endpoints (`ip:port`).
+        #[arg(long = "hot-peer")]
+        hot_peers: Vec<SocketAddr>,
+
+        /// Optional Cold Tier peer endpoints (`ip:port`).
+        #[arg(long = "cold-peer")]
+        cold_peers: Vec<SocketAddr>,
+
+        /// Optional path to copy the verified extracted book/paper.
+        #[arg(long)]
+        output_file: Option<PathBuf>,
+
+        /// Use isolated loopback session config (no DHT/LSD/UPnP).
+        #[arg(long, default_value_t = false)]
+        loopback: bool,
+    },
+
+    /// Seed a directory of `.torrent` collections using `libtorrent-rasterbar` 2.0.
+    Seed {
+        /// Directory containing `.torrent` files to seed.
+        #[arg(long)]
+        torrents_dir: PathBuf,
+
+        /// Root directory containing the collection payload folders.
+        #[arg(long)]
+        data_dir: PathBuf,
+
+        /// Listen interface (e.g. `0.0.0.0:6881` or `127.0.0.1:0`).
+        #[arg(long, default_value = "0.0.0.0:6881")]
+        listen: String,
+
+        /// Optional I2P SAM bridge host (e.g. `127.0.0.1`) for anonymous seeding.
+        #[arg(long)]
+        i2p_host: Option<String>,
+
+        /// I2P SAM bridge port.
+        #[arg(long, default_value_t = 7656)]
+        i2p_port: i32,
+
+        /// Upload rate limit in bytes/sec (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        upload_limit: i32,
+
+        /// Optional bounded run duration in seconds (0 = seed indefinitely until Ctrl-C).
+        #[arg(long, default_value_t = 0)]
+        duration_secs: u64,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    init_tracing(cli.verbose);
+
+    match cli.command {
+        Commands::DistillV2 {
+            manifest,
+            output_dir,
+            torrents_dir,
+            data_dir,
+            cold_peers,
+            enable_dht,
+            collection_max_bytes,
+            piece_size,
+            v2_only,
+            also_standalone_v2,
+            skip_missing,
+        } => run_distill_v2(
+            &manifest,
+            &output_dir,
+            torrents_dir.as_deref(),
+            data_dir.as_deref(),
+            &cold_peers,
+            enable_dht,
+            collection_max_bytes,
+            piece_size,
+            v2_only,
+            also_standalone_v2,
+            skip_missing,
+        ),
+
+        Commands::Fetch {
+            manifest,
+            cas_dir,
+            query,
+            hot_torrent,
+            hot_peers,
+            cold_peers,
+            output_file,
+            loopback,
+        } => run_fetch(
+            &manifest,
+            &cas_dir,
+            &query,
+            hot_torrent.as_deref(),
+            &hot_peers,
+            &cold_peers,
+            output_file.as_deref(),
+            loopback,
+        ),
+
+        Commands::Seed {
+            torrents_dir,
+            data_dir,
+            listen,
+            i2p_host,
+            i2p_port,
+            upload_limit,
+            duration_secs,
+        } => run_seed(
+            &torrents_dir,
+            &data_dir,
+            &listen,
+            i2p_host.as_deref(),
+            i2p_port,
+            upload_limit,
+            duration_secs,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_distill_v2(
+    manifest_path: &Path,
+    output_dir: &Path,
+    torrents_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+    cold_peers: &[SocketAddr],
+    enable_dht: bool,
+    collection_max_bytes: u64,
+    piece_size: i32,
+    v2_only: bool,
+    also_standalone_v2: bool,
+    skip_missing: bool,
+) -> Result<()> {
+    let rows = read_core_manifest_parquet(manifest_path)?;
+    if rows.is_empty() {
+        bail!("core_manifest.parquet contains 0 rows");
+    }
+
+    let collections_root = output_dir.join("collections");
+    let torrents_out_dir = output_dir.join("torrents");
+    let standalone_out_dir = output_dir.join("standalone_v2");
+    fs::create_dir_all(&collections_root)?;
+    fs::create_dir_all(&torrents_out_dir)?;
+    if also_standalone_v2 {
+        fs::create_dir_all(&standalone_out_dir)?;
+    }
+
+    // Pre-index available local `.torrent` files by v1_infohash for fast O(1) lookup.
+    let local_torrents = if let Some(tdir) = torrents_dir {
+        load_torrents_by_v1_hash(tdir)?
+    } else {
+        HashMap::new()
+    };
+
+    // Lazily initialize a HybridArchiveClient only if network slicing is requested.
+    let net_client = if !cold_peers.is_empty() || enable_dht {
+        let mut cfg = if enable_dht {
+            default_session_config()
+        } else {
+            loopback_session_config()
+        };
+        cfg.enable_dht = enable_dht;
+        Some(HybridArchiveClient::new(output_dir.join("cas_scratch"), &cfg)?)
+    } else {
+        None
+    };
+
+    // Group rows by source v1_infohash so each legacy container torrent is opened
+    // once in rolling order rather than thrashing across hundreds of containers.
+    let mut grouped: BTreeMap<String, Vec<CoreManifestRow>> = BTreeMap::new();
+    for row in rows {
+        let key = row
+            .container
+            .as_ref()
+            .and_then(|c| c.v1_infohash.clone())
+            .unwrap_or_else(|| "_unindexed".to_string());
+        grouped.entry(key).or_default().push(row);
+    }
+
+    struct PendingItem {
+        row: CoreManifestRow,
+        file_sha256: String,
+        file_md5: String,
+        bt2_merkle_root: String,
+        byte_len: u64,
+        collection_name: String,
+        collection_rel_path: String,
+    }
+
+    struct BucketState {
+        shard_num: u32,
+        current_bytes: u64,
+    }
+
+    let mut bucket_states: HashMap<String, BucketState> = HashMap::new();
+    let mut collection_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut pending_items: Vec<PendingItem> = Vec::new();
+    let mut skipped_count = 0usize;
+
+    for (v1_key, batch_rows) in grouped {
+        // If local torrent + data_dir exist, open VirtualTorrentStream once for this swarm.
+        let mut local_vstream = if let (Some(meta), Some(ddir)) =
+            (local_torrents.get(&v1_key), data_dir)
+        {
+            match VirtualTorrentStream::open(meta, ddir) {
+                Ok(vs) => Some((meta.total_v1_stream_length, vs)),
+                Err(err) => {
+                    warn!(v1_infohash = %v1_key, error = %err, "could not open local torrent stream");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        for row in batch_rows {
+            let Some(ref container_rec) = row.container else {
+                if skip_missing {
+                    skipped_count += 1;
+                    continue;
+                }
+                bail!(
+                    "work '{}' ({}) has no container offset entry",
+                    row.title,
+                    row.work_cluster_id
+                );
+            };
+
+            // Extract verified raw payload either locally or via live BEP 3 wire slicing.
+            let extracted_bytes = if let Some((total_len, ref mut vstream)) = local_vstream {
+                extract_and_verify_from_stream(vstream, total_len, container_rec)
+                    .with_context(|| format!("local extraction failed for '{}'", row.title))?
+                    .bytes
+            } else if let Some(ref client) = net_client {
+                let mut req = FetchRequest::from_record(container_rec.clone());
+                req.cold_peers = cold_peers.to_vec();
+                req.auto_promote = false;
+                if let Some(ref oa) = row.oa_pdf_url {
+                    req.web_seeds.push(oa.clone());
+                }
+                match client.fetch_or_promote(&req) {
+                    Ok(out) => fs::read(&out.saved_path)?,
+                    Err(err) => {
+                        if skip_missing {
+                            warn!(title = %row.title, error = %err, "skipping unreachable item");
+                            skipped_count += 1;
+                            continue;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            } else if skip_missing {
+                skipped_count += 1;
+                continue;
+            } else {
+                bail!(
+                    "no local payload or network cold peer configured to extract '{}' ({})",
+                    row.title,
+                    v1_key
+                );
+            };
+
+            let mut hasher = MultiHasher::new();
+            hasher.update(&extracted_bytes);
+            let digests = hasher.finalize();
+            let sha256_hex = digests.sha256_hex();
+            let md5_hex = digests.md5_hex();
+            let Some(bt2_root) = digests.bt2_merkle_root_hex() else {
+                warn!(title = %row.title, "skipping empty 0-byte file");
+                skipped_count += 1;
+                continue;
+            };
+
+            // Assign to thematic bounded-size collection shard (`core-stem-en-0001`, etc.).
+            let theme = if row.is_stem { "stem" } else { "prose" };
+            let lang = sanitize_tag(row.language.as_deref().unwrap_or("und"));
+            let bucket_prefix = format!("core-{theme}-{lang}");
+            let state = bucket_states.entry(bucket_prefix.clone()).or_insert(BucketState {
+                shard_num: 1,
+                current_bytes: 0,
+            });
+            if state.current_bytes > 0 && state.current_bytes + digests.byte_len > collection_max_bytes
+            {
+                state.shard_num += 1;
+                state.current_bytes = 0;
+            }
+            state.current_bytes += digests.byte_len;
+
+            let collection_name = format!("{bucket_prefix}-{:04}", state.shard_num);
+            let col_dir = collection_dirs
+                .entry(collection_name.clone())
+                .or_insert_with(|| collections_root.join(&collection_name))
+                .clone();
+
+            let ext = sanitize_tag(&row.format);
+            let rel_path = format!("{}/{}.{}", &sha256_hex[0..2], sha256_hex, ext);
+            let disk_target = col_dir.join(&rel_path);
+            if let Some(parent) = disk_target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&disk_target, &extracted_bytes)?;
+
+            if also_standalone_v2 {
+                let web_seeds = row.oa_pdf_url.iter().cloned().collect();
+                let single_t = create_torrent(
+                    &disk_target,
+                    piece_size,
+                    true,
+                    web_seeds,
+                    format!("work:{} sha256:{}", row.work_cluster_id, sha256_hex),
+                )?;
+                fs::write(
+                    standalone_out_dir.join(format!("{bt2_root}.torrent")),
+                    &single_t.torrent_bytes,
+                )?;
+            }
+
+            pending_items.push(PendingItem {
+                row,
+                file_sha256: sha256_hex,
+                file_md5: md5_hex,
+                bt2_merkle_root: bt2_root,
+                byte_len: digests.byte_len,
+                collection_name,
+                collection_rel_path: rel_path,
+            });
+        }
+    }
+
+    // Package every populated thematic collection directory with `libtorrent-rasterbar` 2.0!
+    struct BuiltCollection {
+        v1_infohash: Option<String>,
+        v2_infohash: String,
+        torrent_path: PathBuf,
+        piece_length: u32,
+        num_pieces: u32,
+        total_size: u64,
+    }
+
+    let mut built_collections: BTreeMap<String, BuiltCollection> = BTreeMap::new();
+    for (col_name, col_dir) in &collection_dirs {
+        let created = create_torrent(
+            col_dir,
+            piece_size,
+            v2_only,
+            vec![],
+            format!("Decentralized Library Core Collection: {col_name}"),
+        )
+        .with_context(|| format!("libtorrent failed packaging collection '{col_name}'"))?;
+
+        let torrent_path = torrents_out_dir.join(format!("{col_name}.torrent"));
+        fs::write(&torrent_path, &created.torrent_bytes)?;
+
+        info!(
+            collection = %col_name,
+            v2_infohash = %created.v2_infohash,
+            v1_infohash = %created.v1_infohash,
+            pieces = created.num_pieces,
+            bytes = created.total_size,
+            "packaged thematic BitTorrent v2 collection"
+        );
+
+        built_collections.insert(
+            col_name.clone(),
+            BuiltCollection {
+                v1_infohash: if created.v1_infohash.is_empty() {
+                    None
+                } else {
+                    Some(created.v1_infohash)
+                },
+                v2_infohash: created.v2_infohash,
+                torrent_path,
+                piece_length: created.piece_length,
+                num_pieces: created.num_pieces,
+                total_size: created.total_size,
+            },
+        );
+    }
+
+    let manifest_entries: Vec<V2CollectionEntry> = pending_items
+        .into_iter()
+        .map(|item| {
+            let built = &built_collections[&item.collection_name];
+            V2CollectionEntry {
+                work_cluster_id: item.row.work_cluster_id,
+                title: item.row.title,
+                author: item.row.author,
+                language: item.row.language,
+                format: item.row.format,
+                is_stem: item.row.is_stem,
+                file_sha256: item.file_sha256,
+                file_md5: item.file_md5,
+                bt2_merkle_root: item.bt2_merkle_root,
+                byte_len: item.byte_len,
+                collection_name: item.collection_name,
+                collection_v1_infohash: built.v1_infohash.clone(),
+                collection_v2_infohash: built.v2_infohash.clone(),
+                collection_rel_path: item.collection_rel_path,
+                collection_torrent_path: built.torrent_path.to_string_lossy().into_owned(),
+                oa_pdf_url: item.row.oa_pdf_url,
+            }
+        })
+        .collect();
+
+    let v2_manifest_path = output_dir.join("v2_collections_manifest.parquet");
+    let rows_written = write_v2_manifest_parquet(&v2_manifest_path, &manifest_entries)?;
+
+    let summary = serde_json::json!({
+        "libtorrent_version": libtorrent_bridge::version(),
+        "files_distilled": rows_written,
+        "files_skipped": skipped_count,
+        "collections_built": built_collections.len(),
+        "v2_manifest_path": v2_manifest_path.to_string_lossy(),
+        "collections": built_collections.iter().map(|(name, c)| {
+            serde_json::json!({
+                "name": name,
+                "v1_infohash": c.v1_infohash,
+                "v2_infohash": c.v2_infohash,
+                "piece_length": c.piece_length,
+                "num_pieces": c.num_pieces,
+                "total_size": c.total_size,
+                "torrent_path": c.torrent_path.to_string_lossy(),
+            })
+        }).collect::<Vec<_>>(),
+    });
+    let summary_path = output_dir.join("v2_collections_summary.json");
+    fs::write(&summary_path, serde_json::to_string_pretty(&summary)? + "\n")?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fetch(
+    manifest_path: &Path,
+    cas_dir: &Path,
+    query: &str,
+    hot_torrent: Option<&Path>,
+    hot_peers: &[SocketAddr],
+    cold_peers: &[SocketAddr],
+    output_file: Option<&Path>,
+    loopback: bool,
+) -> Result<()> {
+    let rows = read_core_manifest_parquet(manifest_path)?;
+    let needle = query.to_ascii_lowercase();
+    let matched = rows
+        .into_iter()
+        .find(|r| {
+            r.container
+                .as_ref()
+                .and_then(|c| c.file_sha256.as_deref())
+                .map(|s| s.eq_ignore_ascii_case(query))
+                .unwrap_or(false)
+                || r.title.to_ascii_lowercase().contains(&needle)
+        })
+        .with_context(|| format!("no Core Library entry matched '{query}'"))?;
+
+    let container = matched
+        .container
+        .with_context(|| format!("matched entry '{}' has no container offset metadata", matched.title))?;
+
+    let cfg = if loopback {
+        loopback_session_config()
+    } else {
+        default_session_config()
+    };
+    let client = HybridArchiveClient::new(cas_dir, &cfg)?;
+
+    let mut req = FetchRequest::from_record(container);
+    req.hot_peers = hot_peers.to_vec();
+    req.cold_peers = cold_peers.to_vec();
+    if let Some(ht) = hot_torrent {
+        req.hot_v2_torrent = Some(fs::read(ht)?);
+    }
+    if let Some(oa) = matched.oa_pdf_url {
+        req.web_seeds.push(oa);
+    }
+
+    let outcome = client.fetch_or_promote(&req)?;
+    if let Some(dest) = output_file {
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::copy(&outcome.saved_path, dest)?;
+    }
+
+    let report = serde_json::json!({
+        "title": matched.title,
+        "tier": format!("{:?}", outcome.tier),
+        "saved_path": outcome.saved_path.to_string_lossy(),
+        "file_sha256": outcome.file_sha256,
+        "file_md5": outcome.file_md5,
+        "bt2_merkle_root": outcome.bt2_merkle_root,
+        "byte_len": outcome.byte_len,
+        "raw_network_bytes_fetched": outcome.raw_network_bytes_fetched,
+        "promoted_v2_infohash": outcome.promoted_v2_infohash,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn run_seed(
+    torrents_dir: &Path,
+    data_dir: &Path,
+    listen: &str,
+    i2p_host: Option<&str>,
+    i2p_port: i32,
+    upload_limit: i32,
+    duration_secs: u64,
+) -> Result<()> {
+    let mut cfg = default_session_config();
+    cfg.listen_interfaces = listen.to_string();
+    cfg.upload_rate_limit = upload_limit;
+    if let Some(host) = i2p_host {
+        cfg.i2p_hostname = host.to_string();
+        cfg.i2p_port = i2p_port;
+        cfg.anonymous_mode = true;
+    }
+
+    let session = LibtorrentSession::new(&cfg)?;
+    let mut handles = Vec::new();
+
+    for entry in fs::read_dir(torrents_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("torrent") {
+            let bytes = fs::read(&path)?;
+            let hid = session.add_torrent_bytes(&bytes, data_dir, true, false, false)?;
+            handles.push((path, hid));
+        }
+    }
+    if handles.is_empty() {
+        bail!("no .torrent files found in '{}'", torrents_dir.display());
+    }
+
+    info!(
+        port = session.listen_port(),
+        torrents = handles.len(),
+        "seeding collections via libtorrent-rasterbar {}",
+        libtorrent_bridge::version()
+    );
+
+    if duration_secs > 0 {
+        std::thread::sleep(Duration::from_secs(duration_secs));
+    } else {
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            for (path, hid) in &handles {
+                if let Ok(st) = session.status(*hid) {
+                    info!(
+                        torrent = %path.file_name().unwrap_or_default().to_string_lossy(),
+                        peers = st.num_peers,
+                        uploaded_bytes = st.total_payload_upload,
+                        "seeding heartbeat"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_torrents_by_v1_hash(dir: &Path) -> Result<HashMap<String, TorrentMeta>> {
+    let mut map = HashMap::new();
+    if !dir.is_dir() {
+        return Ok(map);
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("torrent"))
+            .unwrap_or(false)
+        {
+            let meta = TorrentMeta::from_file(&path)?;
+            if let Some(v1) = meta.v1_infohash_hex() {
+                map.insert(v1, meta);
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn sanitize_tag(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if clean.is_empty() {
+        "misc".to_string()
+    } else {
+        clean
+    }
+}
+
+fn init_tracing(verbosity: u8) {
+    let default_level = match verbosity {
+        0 => "info",
+        1 => "debug",
+        _ => "trace",
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
+}

@@ -1,0 +1,22 @@
+[package]
+name = "bt-slicer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-metadata BEP 3 surgical v1 piece-range slicer, Content-Addressed Store, and Cold-to-Hot BitTorrent v2 promotion client backed by libtorrent-rasterbar."
+
+[dependencies]
+archive-schema.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+hex.workspace = true
+libtorrent-bridge.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+container-index.workspace = true
+tempfile.workspace = true

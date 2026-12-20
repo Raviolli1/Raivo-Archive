@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/archive-schema",
+    "crates/container-index",
+    "crates/libtorrent-bridge",
+    "crates/bt-slicer",
+    "crates/tantivy-p2p-vfs",
+    "crates/index-compiler",
+    "crates/manifest",
+    "crates/pin-daemon",
+    "crates/reader-core",
+    "tools/container-indexer",
+    "tools/core-distiller",
+    "tools/search-index",
+    "tools/curator-cli",
+    "tools/library-pin",
+    "apps/reader-tauri/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+archive-schema = { path = "crates/archive-schema" }
+container-index = { path = "crates/container-index" }
+libtorrent-bridge = { path = "crates/libtorrent-bridge" }
+bt-slicer = { path = "crates/bt-slicer" }
+tantivy-p2p-vfs = { path = "crates/tantivy-p2p-vfs" }
+index-compiler = { path = "crates/index-compiler" }
+manifest = { path = "crates/manifest" }
+pin-daemon = { path = "crates/pin-daemon" }
+reader-core = { path = "crates/reader-core" }
+
+anyhow = "1.0"
+arrow-array = "54"
+arrow-schema = "54"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+crc32fast = "1.4"
+cxx = "1.0"
+cxx-build = "1.0"
+ed25519-dalek = "2"
+flate2 = "1.0"
+getrandom = "0.3"
+hex = "0.4"
+lru = "0.19"
+md-5 = "0.10"
+parquet = { version = "54", default-features = false, features = ["arrow", "zstd"] }
+pkg-config = "0.3"
+rayon = "1.10"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+tantivy = "0.27"
+tempfile = "3.14"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+walkdir = "2.5"
+zstd = "0.13"

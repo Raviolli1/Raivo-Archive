@@ -1,0 +1,22 @@
+[package]
+name = "container-indexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for streaming BitTorrent v1/v2/hybrid + TAR/ZIP byte-offset indexing into Parquet for Phase 1 metadata distillation."
+
+[dependencies]
+anyhow.workspace = true
+archive-schema.workspace = true
+clap.workspace = true
+container-index.workspace = true
+hex.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+sha1.workspace = true
+tempfile.workspace = true

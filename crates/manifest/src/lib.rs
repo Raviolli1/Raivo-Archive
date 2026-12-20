@@ -1,0 +1,45 @@
+//! Phase 4: Serverless Naming, Multi-Curator Governance, and Federated Search.
+//!
+//! Replaces DNS domains and centralized servers with unseizable cryptographic pointers:
+//! - [`CuratorKeypair`] & [`zbase32`]: OS-CSPRNG Ed25519 curator identities with PKARR `pk:<z-base-32>` URIs.
+//! - [`SignedRootManifest`] & [`GovernancePolicy`]: Canonical domain-separated JSON manifests supporting
+//!   both 1-of-1 (`SingleKey`) and M-of-N (`ThresholdQuorum`) multi-curator governance with strict
+//!   Ed25519 verification (`verify_strict`) and monotonic anti-rollback protection.
+//! - [`CompactDhtPointer`] & [`SignedBep44Record`]: `<1000`-byte canonical bencode Mainline DHT
+//!   mutable items verified identically by `libtorrent-rasterbar` 2.0 and Rust.
+//! - [`transport`]: Native `libtorrent-rasterbar` `BEP 44` DHT, NIP-01/NIP-33 Nostr relays (RFC 6455 WS),
+//!   Tor `.onion` HTTP over RFC 1928 `SOCKS5h` (`ATYP=0x03`), and [`MultiTransportResolver`] with
+//!   persisted anti-rollback watermarks.
+//! - [`federation`]: Multi-curator [`CuratorSubscriptionStore`] (with signed key-rotation handoff)
+//!   and [`FederatedCatalogSearcher`] merging Phase 3 shards deduplicated by `file_sha256`.
+
+pub mod bep44;
+pub mod error;
+pub mod federation;
+pub mod keygen;
+pub mod model;
+pub mod transport;
+pub mod zbase32;
+
+pub use bep44::{
+    bep44_signing_buffer, CompactDhtPointer, SignedBep44Record, BEP44_DEFAULT_SALT,
+    BEP44_MAX_SALT_BYTES, BEP44_MAX_VALUE_BYTES,
+};
+pub use error::ManifestError;
+pub use federation::{
+    CuratorSubscription, CuratorSubscriptionStore, FederatedCatalogSearcher, FederatedSearchHit,
+    FederatedSearchResponse,
+};
+pub use keygen::{verify_ed25519_strict, CuratorKeyFile, CuratorKeypair};
+pub use model::{
+    format_bt2_uri, normalize_bt2_hash, CuratorSignature, DeltaPointer, GovernancePolicy,
+    KeyRotationNotice, RootManifestPayload, SignedRootManifest, VerifiedManifestReport,
+    MANIFEST_SCHEMA_VERSION,
+};
+pub use transport::{
+    AntiRollbackWatermarkStore, Bep44PublishReport, LibtorrentBep44Transport,
+    LocalFileMirrorTransport, MultiTransportResolution, MultiTransportResolver,
+    NostrEnvelopeTransport, NostrManifestEvent, TorOnionHttpTransport, TransportOutcome,
+    NOSTR_MANIFEST_KIND,
+};
+pub use zbase32::{decode_zbase32, encode_zbase32, format_pkarr_uri, parse_ed25519_pubkey};

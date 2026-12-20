@@ -1,0 +1,667 @@
+//! Tauri v2 native Desktop & Mobile shell (`reader-tauri-lib`) exposing [`ReaderEngine`]
+//! over strongly-typed IPC commands.
+//!
+//! Supports:
+//! - Linux, macOS, and Windows Desktop via `src/main.rs`
+//! - Android (SDK >= 24) and iOS (>= 15.0) via `#[cfg_attr(mobile, tauri::mobile_entry_point)]`
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use index_compiler::{compile_tantivy_shard, ShardCompileOptions};
+use manifest::{
+    parse_ed25519_pubkey, CuratorKeypair, CuratorSubscription, FederatedSearchResponse,
+    GovernancePolicy,
+};
+use reader_core::{
+    build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, DownloadJob, DownloadRequest,
+    ParsedEpubBook, ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress,
+    WifiSyncStatus,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tantivy_p2p_vfs::CatalogDocument;
+use tauri::{Manager, State};
+
+/// Shared application state managed by Tauri v2 across all IPC commands.
+pub struct AppState {
+    pub engine: Arc<ReaderEngine>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddCuratorRequest {
+    pub alias: String,
+    /// Either a single Ed25519 key (`pk:...`, `ed25519:...`, 64-hex) OR a serialized `GovernancePolicy` JSON string.
+    pub key_or_policy: String,
+    pub trust_priority: u32,
+    pub local_shard_dir: Option<String>,
+    #[serde(default)]
+    pub nostr_relays: Vec<String>,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImportBookRequest {
+    pub path: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub language: Option<String>,
+    pub year: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SampleBootstrapResult {
+    pub curators_added: usize,
+    pub books_imported: usize,
+    pub shard_dir: PathBuf,
+}
+
+#[tauri::command]
+fn get_app_status(state: State<'_, AppState>) -> Result<AppStatusSnapshot, String> {
+    Ok(state.engine.status_snapshot())
+}
+
+#[tauri::command]
+async fn search_catalog(
+    state: State<'_, AppState>,
+    request: ReaderSearchRequest,
+) -> Result<FederatedSearchResponse, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.search(request).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_curators(state: State<'_, AppState>) -> Result<Vec<CuratorSubscription>, String> {
+    Ok(state.engine.list_curators())
+}
+
+#[tauri::command]
+fn add_curator_subscription(
+    state: State<'_, AppState>,
+    req: AddCuratorRequest,
+) -> Result<Vec<CuratorSubscription>, String> {
+    let trimmed = req.key_or_policy.trim();
+    let governance = if trimmed.starts_with('{') {
+        let pol: GovernancePolicy = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
+        pol.validate().map_err(|e| e.to_string())?;
+        pol
+    } else {
+        let pk = parse_ed25519_pubkey(trimmed).map_err(|e| e.to_string())?;
+        GovernancePolicy::single_key(&pk)
+    };
+    let shard_dir = req
+        .local_shard_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    state
+        .engine
+        .upsert_curator(
+            req.alias,
+            governance,
+            req.trust_priority,
+            shard_dir,
+            req.nostr_relays,
+            req.mirror_urls,
+            None,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_curator_subscription(
+    state: State<'_, AppState>,
+    alias_or_id: String,
+) -> Result<Vec<CuratorSubscription>, String> {
+    state
+        .engine
+        .remove_curator(&alias_or_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn start_download(
+    state: State<'_, AppState>,
+    request: DownloadRequest,
+) -> Result<DownloadJob, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .download_book_blocking(request)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadJob>, String> {
+    Ok(state.engine.list_downloads())
+}
+
+#[tauri::command]
+fn list_local_library(state: State<'_, AppState>) -> Result<Vec<CachedBookEntry>, String> {
+    Ok(state.engine.list_local_library())
+}
+
+#[tauri::command]
+fn toggle_pin_book(
+    state: State<'_, AppState>,
+    file_sha256: String,
+    pinned: bool,
+) -> Result<CachedBookEntry, String> {
+    state
+        .engine
+        .toggle_pin_book(&file_sha256, pinned)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_local_book(state: State<'_, AppState>, file_sha256: String) -> Result<bool, String> {
+    state
+        .engine
+        .delete_local_book(&file_sha256)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_local_book(
+    state: State<'_, AppState>,
+    req: ImportBookRequest,
+) -> Result<CachedBookEntry, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .import_local_book(
+                Path::new(&req.path),
+                req.title,
+                req.author,
+                req.language,
+                req.year,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_epub_book(
+    state: State<'_, AppState>,
+    file_sha256: String,
+) -> Result<ParsedEpubBook, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .open_epub_book(&file_sha256)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_pdf_base64(
+    state: State<'_, AppState>,
+    file_sha256: String,
+) -> Result<String, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .read_pdf_base64(&file_sha256)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn save_reading_progress(
+    state: State<'_, AppState>,
+    progress: ReadingProgress,
+) -> Result<ReadingProgress, String> {
+    state
+        .engine
+        .save_reading_progress(progress)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_reading_progress(
+    state: State<'_, AppState>,
+    file_sha256: String,
+) -> Result<Option<ReadingProgress>, String> {
+    Ok(state.engine.get_reading_progress(&file_sha256))
+}
+
+#[tauri::command]
+fn start_wifi_sync(
+    state: State<'_, AppState>,
+    port: Option<u16>,
+    require_pin: Option<bool>,
+) -> Result<WifiSyncStatus, String> {
+    state
+        .engine
+        .start_wifi_sync(port, require_pin)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn stop_wifi_sync(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.engine.stop_wifi_sync())
+}
+
+#[tauri::command]
+fn get_wifi_sync_status(state: State<'_, AppState>) -> Result<Option<WifiSyncStatus>, String> {
+    Ok(state.engine.wifi_sync_status())
+}
+
+#[tauri::command]
+async fn update_settings(
+    state: State<'_, AppState>,
+    settings: ReaderSettings,
+) -> Result<AppStatusSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .update_settings(settings)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// First-run convenience command compiling a small local public-domain Phase 3 Tantivy shard
+/// + genuine `.epub` and `.pdf` fixtures so new users can test search, reading, and KOReader
+/// Wi-Fi Sync immediately without any CLI setup.
+#[tauri::command]
+async fn seed_sample_catalog(
+    state: State<'_, AppState>,
+) -> Result<SampleBootstrapResult, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || bootstrap_sample_public_domain_library(&engine))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Compiles a verified public-domain sample catalog (EPUB + PDF) and subscribes two independent
+/// curators so federated search, 1-click reader opening, and KOReader OPDS sync work immediately.
+pub fn bootstrap_sample_public_domain_library(
+    engine: &ReaderEngine,
+) -> Result<SampleBootstrapResult, String> {
+    let sample_root = engine.data_dir().join("sample_public_domain");
+    let files_dir = sample_root.join("files");
+    let shard_a = sample_root.join("shard_open_science");
+    let shard_b = sample_root.join("shard_public_domain_errata");
+    fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
+
+    let epub1 = build_minimal_epub_bytes(
+        "The Elements of Euclid",
+        "Euclid of Alexandria",
+        &[
+            (
+                "Book I: Definitions",
+                "<p>A point is that which has no part. A line is breadthless length. The extremities of a line are points.</p><p>A straight line is a line which lies evenly with the points on itself.</p>",
+            ),
+            (
+                "Book I: Postulates",
+                "<p>Let the following be postulated: to draw a straight line from any point to any point; to produce a finite straight line continuously in a straight line; and to describe a circle with any centre and distance.</p>",
+            ),
+        ],
+    );
+    let epub2 = build_minimal_epub_bytes(
+        "On the Origin of Species",
+        "Charles Darwin",
+        &[
+            (
+                "Introduction",
+                "<p>When on board H.M.S. Beagle, as naturalist, I was much struck with certain facts in the distribution of the inhabitants of South America, and in the geological relations of the present to the past inhabitants of that continent.</p>",
+            ),
+            (
+                "Chapter I: Variation Under Domestication",
+                "<p>When we look to the individuals of the same variety or sub-variety of our older cultivated plants and animals, one of the first points which strikes us is that they generally differ much more from each other than do the individuals of any one species or variety in a state of nature.</p>",
+            ),
+        ],
+    );
+    let pdf1 = build_minimal_pdf_bytes(
+        "A Mathematical Theory of Communication (Excerpts)",
+        "Claude E. Shannon (1948)",
+        "The fundamental problem of communication is that of reproducing at one point either exactly or approximately a message selected at another point.",
+    );
+
+    let epub1_path = files_dir.join("elements_of_euclid.epub");
+    let epub2_path = files_dir.join("origin_of_species.epub");
+    let pdf1_path = files_dir.join("shannon_1948_excerpt.pdf");
+    fs::write(&epub1_path, &epub1).map_err(|e| e.to_string())?;
+    fs::write(&epub2_path, &epub2).map_err(|e| e.to_string())?;
+    fs::write(&pdf1_path, &pdf1).map_err(|e| e.to_string())?;
+
+    let sha1 = hex::encode(Sha256::digest(&epub1));
+    let sha2 = hex::encode(Sha256::digest(&epub2));
+    let sha3 = hex::encode(Sha256::digest(&pdf1));
+
+    // Import into local rolling cache + Hot v2 background seeder
+    engine
+        .import_local_book(
+            &epub1_path,
+            Some("The Elements of Euclid".into()),
+            Some("Euclid of Alexandria".into()),
+            Some("en".into()),
+            Some(1847),
+        )
+        .map_err(|e| e.to_string())?;
+    engine
+        .import_local_book(
+            &epub2_path,
+            Some("On the Origin of Species".into()),
+            Some("Charles Darwin".into()),
+            Some("en".into()),
+            Some(1859),
+        )
+        .map_err(|e| e.to_string())?;
+    engine
+        .import_local_book(
+            &pdf1_path,
+            Some("A Mathematical Theory of Communication".into()),
+            Some("Claude E. Shannon".into()),
+            Some("en".into()),
+            Some(1948),
+        )
+        .map_err(|e| e.to_string())?;
+
+    // Compile two independent Phase 3 shards with overlapping file_sha256 to demonstrate federated deduplication
+    let docs_a = vec![
+        CatalogDocument {
+            work_cluster_id: "W-EUCLID".into(),
+            title: "The Elements of Euclid".into(),
+            author: Some("Euclid of Alexandria".into()),
+            isbn13: None,
+            doi: None,
+            language: Some("en".into()),
+            format: "epub".into(),
+            year: Some(1847),
+            is_stem: true,
+            filesize: epub1.len() as u64,
+            demand_score: 96.0,
+            file_sha256: Some(sha1.clone()),
+            file_md5: None,
+            bt2_merkle_root: Some(sha1.clone()),
+            v1_infohash: None,
+            v2_infohash: None,
+            collection_name: Some("core-mathematics-v2".into()),
+            oa_pdf_url: None,
+            retrieval_json: None,
+        },
+        CatalogDocument {
+            work_cluster_id: "W-SHANNON-1948".into(),
+            title: "A Mathematical Theory of Communication".into(),
+            author: Some("Claude E. Shannon".into()),
+            isbn13: None,
+            doi: Some("10.1002/j.1538-7305.1948.tb01338.x".into()),
+            language: Some("en".into()),
+            format: "pdf".into(),
+            year: Some(1948),
+            is_stem: true,
+            filesize: pdf1.len() as u64,
+            demand_score: 140.0,
+            file_sha256: Some(sha3.clone()),
+            file_md5: None,
+            bt2_merkle_root: Some(sha3.clone()),
+            v1_infohash: None,
+            v2_infohash: None,
+            collection_name: Some("core-stem-information-v2".into()),
+            oa_pdf_url: None,
+            retrieval_json: None,
+        },
+    ];
+    let docs_b = vec![
+        CatalogDocument {
+            work_cluster_id: "W-DARWIN-1859".into(),
+            title: "On the Origin of Species".into(),
+            author: Some("Charles Darwin".into()),
+            isbn13: None,
+            doi: None,
+            language: Some("en".into()),
+            format: "epub".into(),
+            year: Some(1859),
+            is_stem: false,
+            filesize: epub2.len() as u64,
+            demand_score: 112.0,
+            file_sha256: Some(sha2.clone()),
+            file_md5: None,
+            bt2_merkle_root: Some(sha2.clone()),
+            v1_infohash: None,
+            v2_infohash: None,
+            collection_name: Some("core-natural-history-v2".into()),
+            oa_pdf_url: None,
+            retrieval_json: None,
+        },
+        CatalogDocument {
+            work_cluster_id: "W-EUCLID-ERRATA".into(),
+            title: "The Elements of Euclid (Verified Critical Edition)".into(),
+            author: Some("Euclid of Alexandria".into()),
+            isbn13: None,
+            doi: None,
+            language: Some("en".into()),
+            format: "epub".into(),
+            year: Some(1847),
+            is_stem: true,
+            filesize: epub1.len() as u64,
+            demand_score: 96.0,
+            file_sha256: Some(sha1),
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: None,
+            v2_infohash: None,
+            collection_name: Some("core-mathematics-v2".into()),
+            oa_pdf_url: None,
+            retrieval_json: None,
+        },
+    ];
+
+    compile_tantivy_shard(
+        &docs_a,
+        &shard_a,
+        &ShardCompileOptions {
+            shard_id: "open-science-sample".into(),
+            build_torrent: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    compile_tantivy_shard(
+        &docs_b,
+        &shard_b,
+        &ShardCompileOptions {
+            shard_id: "public-domain-errata".into(),
+            build_torrent: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let k1 = CuratorKeypair::generate().map_err(|e| e.to_string())?;
+    let k2 = CuratorKeypair::generate().map_err(|e| e.to_string())?;
+    engine
+        .upsert_curator(
+            "Open Science Collective".into(),
+            GovernancePolicy::single_key(&k1.public_key_bytes()),
+            80,
+            Some(shard_a.clone()),
+            vec![],
+            vec![],
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    engine
+        .upsert_curator(
+            "Public Domain Classics".into(),
+            GovernancePolicy::single_key(&k2.public_key_bytes()),
+            100,
+            Some(shard_b),
+            vec![],
+            vec![],
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(SampleBootstrapResult {
+        curators_added: 2,
+        books_imported: 3,
+        shard_dir: shard_a,
+    })
+}
+
+/// Builds a compact, valid single-page PDF 1.4 document with Helvetica text so PDF.js renders cleanly.
+pub fn build_minimal_pdf_bytes(title: &str, subtitle: &str, body: &str) -> Vec<u8> {
+    let esc = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)")
+    };
+    let stream = format!(
+        "BT\n/F1 18 Tf\n56 720 Td\n({}) Tj\n0 -24 Td\n/F1 12 Tf\n({}) Tj\n0 -36 Td\n/F1 11 Tf\n({}) Tj\nET\n",
+        esc(title),
+        esc(subtitle),
+        esc(body)
+    );
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = vec![0usize];
+
+    let push_obj = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, num: usize, content: &str| {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{num} 0 obj\n{content}\nendobj\n").as_bytes());
+    };
+
+    push_obj(&mut pdf, &mut offsets, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+    push_obj(&mut pdf, &mut offsets, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        4,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        5,
+        &format!("<< /Length {} >>\nstream\n{}endstream", stream.len(), stream),
+    );
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for &off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+/// Starts the Tauri v2 native desktop or mobile application.
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    tauri::Builder::default()
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| PathBuf::from("./alexandria_reader_data"));
+            let engine = ReaderEngine::open(&data_dir, false)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            app.manage(AppState {
+                engine: Arc::new(engine),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_status,
+            search_catalog,
+            list_curators,
+            add_curator_subscription,
+            remove_curator_subscription,
+            start_download,
+            list_downloads,
+            list_local_library,
+            toggle_pin_book,
+            delete_local_book,
+            import_local_book,
+            open_epub_book,
+            read_pdf_base64,
+            save_reading_progress,
+            get_reading_progress,
+            start_wifi_sync,
+            stop_wifi_sync,
+            get_wifi_sync_status,
+            update_settings,
+            seed_sample_catalog,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Alexandria Reader Tauri v2 application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_bootstrap_creates_valid_pdf_and_federated_epub_catalog() {
+        let dir = std::env::temp_dir().join(format!(
+            "alexandria_tauri_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let engine = ReaderEngine::open(&dir, true).unwrap();
+        let res = bootstrap_sample_public_domain_library(&engine).unwrap();
+        assert_eq!(res.curators_added, 2);
+        assert_eq!(res.books_imported, 3);
+
+        // Federated search deduplicates Euclid across both curators by file_sha256!
+        let hits = engine
+            .search(ReaderSearchRequest {
+                text: "Euclid".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].curators_vouching.len(), 2);
+        assert_eq!(hits.hits[0].primary_curator, "Public Domain Classics");
+
+        // Verify valid PDF bytes readable via base64 helper
+        let pdf_hits = engine
+            .search(ReaderSearchRequest {
+                text: "Communication".into(),
+                format: Some("pdf".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pdf_hits.hits.len(), 1);
+        let sha = pdf_hits.hits[0].doc.file_sha256.as_deref().unwrap();
+        let b64 = engine.read_pdf_base64(sha).unwrap();
+        assert!(b64.starts_with("JVBERi0xLjQ")); // "%PDF-1.4" in Base64!
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

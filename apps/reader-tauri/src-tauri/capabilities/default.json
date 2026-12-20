@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for the Alexandria Reader main window (desktop & mobile)",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

@@ -1,0 +1,24 @@
+[package]
+name = "container-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Streaming BitTorrent v1/v2/hybrid, TAR (ustar/GNU/PAX), and ZIP/ZIP64 byte-offset indexer with Parquet I/O and piece-slice verification."
+
+[dependencies]
+archive-schema.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+hex.workspace = true
+parquet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

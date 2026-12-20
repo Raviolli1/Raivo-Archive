@@ -1,0 +1,20 @@
+[package]
+name = "library-pin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless Library@Home volunteer auto-pinning CLI daemon (`library-pin --disk-budget 500GB --transport i2p`)"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+libtorrent-bridge.workspace = true
+manifest.workspace = true
+pin-daemon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

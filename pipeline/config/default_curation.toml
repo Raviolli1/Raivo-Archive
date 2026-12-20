@@ -1,0 +1,35 @@
+# Default configuration for Phase 1 Core Library Distillation
+
+[runtime]
+# Out-of-core execution controls for 300M+ row catalogs on a single workstation.
+memory_limit = "24GB"
+threads = 0  # 0 = DuckDB auto-detect logical CPUs
+preserve_insertion_order = false
+
+[filters]
+# Bulk collections excluded before work clustering and scoring.
+excluded_collections = [
+    "spotify_audio",
+    "comics",
+    "libgen_comics",
+    "magazines_raw_scans",
+    "ia_raw_camera_scans",
+]
+min_filesize_bytes = 4096          # Reject corrupt / empty stubs (< 4 KiB)
+max_filesize_bytes = 524288000     # Reject 500 MiB+ raw scan bloat
+min_paper_citations = 10           # OpenAlex citation threshold for non-OA pure DOI papers
+min_demand_score = 0.0             # Raise > 0.0 to drop unreferenced noise
+
+[budget]
+# Target Core Library size budget in decimal terabytes (20 TB = 20_000_000_000_000 bytes).
+target_budget_tb = 20.0
+max_files_per_work = 1
+
+[weights]
+# Composite work-level demand weights (applied to log-scaled external signals).
+w_syllabus = 5.0
+w_openalex = 3.0
+w_openlibrary = 2.5
+w_wikidata = 2.0
+w_oa_bonus = 0.5
+w_quality_tiebreak = 0.15

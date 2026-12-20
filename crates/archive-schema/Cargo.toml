@@ -1,0 +1,13 @@
+[package]
+name = "archive-schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Canonical schemas, hash utilities, and BEP 52 Merkle root primitives for the decentralized library architecture."
+
+[dependencies]
+hex.workspace = true
+md-5.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

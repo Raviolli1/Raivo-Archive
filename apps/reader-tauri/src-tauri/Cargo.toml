@@ -1,0 +1,32 @@
+[package]
+name = "reader-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure native Desktop & Mobile Tauri v2 reader client for the Decentralized Digital Library"
+
+[lib]
+name = "reader_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "reader-tauri"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+index-compiler.workspace = true
+libtorrent-bridge.workspace = true
+manifest.workspace = true
+pin-daemon.workspace = true
+reader-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tantivy-p2p-vfs.workspace = true
+tauri = { version = "2", features = [] }
+tracing.workspace = true
+tracing-subscriber.workspace = true

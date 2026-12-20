@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+# Multi-stage production container for `library-pin` (Library@Home Auto-Pinning Daemon)
+# Default transport is fail-closed I2P SAM v3 (`--transport i2p`).
+
+FROM ubuntu:24.04 AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    curl \
+    libssl-dev \
+    libtorrent-rasterbar-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY tools ./tools
+
+RUN cargo build --release --bin library-pin
+
+FROM ubuntu:24.04 AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libssl3t64 \
+    libtorrent-rasterbar2.0t64 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 library \
+    && mkdir -p /data /config \
+    && chown -R library:library /data /config
+
+COPY --from=builder /src/target/release/library-pin /usr/local/bin/library-pin
+
+USER library
+WORKDIR /data
+VOLUME ["/data", "/config"]
+
+ENTRYPOINT ["/usr/local/bin/library-pin"]
+CMD ["--disk-budget", "500GB", "--transport", "i2p", "--i2p-sam", "i2pd:7656", "--storage-dir", "/data", "--catalog", "/config/catalog.json"]

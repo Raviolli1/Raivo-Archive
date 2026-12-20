@@ -1,0 +1,38 @@
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const val = bytes / Math.pow(1024, exp);
+  return `${val >= 10 || exp === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[exp]}`;
+}
+
+export function shortHash(hash: string | null | undefined): string {
+  if (!hash) return '—';
+  return hash.length > 14 ? `${hash.slice(0, 8)}…${hash.slice(-4)}` : hash;
+}
+
+export function sourceTierLabel(tier: string | null | undefined): string {
+  switch (tier) {
+    case 'hot-v2':
+      return 'Hot BT v2';
+    case 'cold-v1-promoted':
+      return 'Cold v1 Sliced → Hot';
+    case 'local-cache':
+      return 'Local Cache';
+    case 'local-import':
+      return 'Local Import';
+    default:
+      return tier ?? 'Swarm';
+  }
+}
+
+export function governanceLabel(
+  gov:
+    | { mode: 'single_key'; public_key: string }
+    | { mode: 'threshold_quorum'; threshold: number; signers: string[] }
+): string {
+  if (gov.mode === 'single_key') {
+    return `Ed25519 (${shortHash(gov.public_key.replace(/^ed25519:/, ''))})`;
+  }
+  return `${gov.threshold}-of-${gov.signers.length} Quorum`;
+}

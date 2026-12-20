@@ -1,0 +1,31 @@
+//! Phase 6: Pure Native Desktop/Mobile Library Core (`reader-core`).
+//!
+//! Unifies Phases 1–5 into a single thread-safe application backend consumed directly
+//! by the Tauri v2 desktop & mobile app (`apps/reader-tauri`):
+//! - [`ReaderEngine`]: Federated faceted search, offline SQLite FTS5 fallback, 1-click
+//!   Hot v2 / Cold v1 piece-slice downloads, and reading progress persistence.
+//! - [`RollingCacheManager`]: Gentle default `10 GiB` rolling LRU cache + `256 KiB/s`
+//!   background Hot-tier BitTorrent v2 seeder protecting user-pinned favorites.
+//! - [`epub`]: Pure-Rust EPUB 2/3 chapter parser & XSS-safe XHTML sanitizer.
+//! - [`WifiSyncServer`]: Local Wi-Fi OPDS 1.2 feed (KOReader, Moon+, PocketBook) + zero-JS
+//!   E-Ink browser portal with optional 6-digit pairing PIN.
+
+pub mod config;
+pub mod engine;
+pub mod epub;
+pub mod error;
+pub mod seeder;
+pub mod wifi_sync;
+
+pub use config::{ReaderSettings, DEFAULT_ROLLING_CACHE_BYTES, DEFAULT_UPLOAD_LIMIT_KBPS};
+pub use engine::{
+    AppStatusSnapshot, DownloadJob, DownloadRequest, DownloadState, ReaderEngine,
+    ReaderSearchRequest,
+};
+pub use epub::{
+    build_minimal_epub_bytes, parse_epub_bytes, parse_epub_file, sanitize_reader_html, EpubChapter,
+    ParsedEpubBook,
+};
+pub use error::ReaderCoreError;
+pub use seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
+pub use wifi_sync::{WifiSyncServer, WifiSyncStatus};

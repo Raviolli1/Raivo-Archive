@@ -1,0 +1,21 @@
+[package]
+name = "libtorrent-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe Rust FFI bridge around system libtorrent-rasterbar 2.0 (BitTorrent v2/BEP 52, hybrid torrents, BEP 19 WebSeeds, surgical piece prioritization, and DHT peer discovery)."
+
+[dependencies]
+cxx.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+cxx-build.workspace = true
+pkg-config.workspace = true
+
+[dev-dependencies]
+archive-schema.workspace = true
+container-index.workspace = true
+hex.workspace = true
+sha1.workspace = true
+tempfile.workspace = true

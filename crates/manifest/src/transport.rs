@@ -1,0 +1,1677 @@
+//! Multi-transport serverless manifest publication & anti-rollback resolution:
+//! - Primary: [`LibtorrentBep44Transport`] over BitTorrent Mainline DHT (`BEP 44` / `PKARR`, `<1000` bytes)
+//! - Secondary: [`NostrEnvelopeTransport`] (`NIP-01` / `NIP-33` `kind: 30078` over RFC 6455 WebSocket)
+//! - Secondary: [`TorOnionHttpTransport`] (HTTP/1.1 over RFC 1928 `SOCKS5h` `ATYP=0x03` for `.onion` mirrors,
+//!   preventing any clearnet DNS leakage, plus direct HTTP mirror fallback for non-`.onion` hosts)
+//! - Mirror/Offline: [`LocalFileMirrorTransport`]
+//! - Coordinator: [`MultiTransportResolver`] with persisted [`AntiRollbackWatermarkStore`]
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use libtorrent_bridge::LibtorrentSession;
+use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+
+use crate::bep44::{CompactDhtPointer, SignedBep44Record, BEP44_DEFAULT_SALT};
+use crate::error::ManifestError;
+use crate::keygen::CuratorKeypair;
+use crate::model::{GovernancePolicy, SignedRootManifest, VerifiedManifestReport};
+
+/// NIP-78 / NIP-33 parameterized replaceable event kind used to mirror signed library manifests.
+pub const NOSTR_MANIFEST_KIND: u32 = 30078;
+/// Hard safety cap on downloaded manifest JSON size (`4 MiB`) to prevent OOM DoS from untrusted mirrors.
+pub const MAX_MANIFEST_DOWNLOAD_BYTES: usize = 4 * 1024 * 1024;
+const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Persisted monotonic sequence watermark store protecting clients against rollback attacks
+/// across restarts and untrusted mirrors/relays.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AntiRollbackWatermarkStore {
+    pub schema_version: u32,
+    pub watermarks: HashMap<String, u64>,
+}
+
+impl AntiRollbackWatermarkStore {
+    pub fn load_or_default(path: &Path) -> Result<Self, ManifestError> {
+        if !path.exists() {
+            return Ok(Self {
+                schema_version: 1,
+                watermarks: HashMap::new(),
+            });
+        }
+        let raw = fs::read(path)?;
+        let mut store: Self = serde_json::from_slice(&raw)?;
+        if store.schema_version == 0 {
+            store.schema_version = 1;
+        }
+        Ok(store)
+    }
+
+    pub fn min_sequence_for(&self, curator_id: &str) -> Option<u64> {
+        self.watermarks.get(curator_id).copied()
+    }
+
+    /// Advances the stored watermark monotonically; rejects any regression.
+    pub fn advance(&mut self, curator_id: &str, sequence: u64) -> Result<(), ManifestError> {
+        if let Some(&prev) = self.watermarks.get(curator_id) {
+            if sequence < prev {
+                return Err(ManifestError::RollbackDetected {
+                    received: sequence,
+                    min_expected: prev,
+                });
+            }
+        }
+        self.watermarks.insert(curator_id.to_owned(), sequence);
+        Ok(())
+    }
+
+    /// Atomically writes the watermark file (write temp + rename).
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ManifestError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = path.with_extension("tmp");
+        let bytes = serde_json::to_vec_pretty(self)?;
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+/// Summary returned after publishing a `<1000`-byte `BEP 44` mutable pointer to Mainline DHT.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bep44PublishReport {
+    pub pkarr_uri: String,
+    pub salt: String,
+    pub sequence: u64,
+    pub bencoded_bytes: usize,
+    pub dht_nodes_stored: u32,
+}
+
+/// Primary transport: publishes and resolves `<1000`-byte `BEP 44` mutable pointers
+/// directly over `libtorrent-rasterbar` 2.0's Mainline DHT.
+pub struct LibtorrentBep44Transport {
+    session: Arc<LibtorrentSession>,
+    salt: String,
+    timeout: Duration,
+}
+
+impl LibtorrentBep44Transport {
+    pub fn new(session: Arc<LibtorrentSession>, salt: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            session,
+            salt: salt.into(),
+            timeout,
+        }
+    }
+
+    pub fn with_default_salt(session: Arc<LibtorrentSession>, timeout: Duration) -> Self {
+        Self::new(session, BEP44_DEFAULT_SALT, timeout)
+    }
+
+    pub fn salt(&self) -> &str {
+        &self.salt
+    }
+
+    /// Compacts `manifest` into a `<1000`-byte [`CompactDhtPointer`], signs it per `BEP 44`,
+    /// and pushes it into the live `libtorrent-rasterbar` Mainline DHT.
+    pub fn publish(
+        &self,
+        keypair: &CuratorKeypair,
+        manifest: &SignedRootManifest,
+        mirror_hint: Option<String>,
+    ) -> Result<Bep44PublishReport, ManifestError> {
+        let pointer = CompactDhtPointer::from_manifest(manifest, mirror_hint)?;
+        let record = SignedBep44Record::sign(keypair, &self.salt, &pointer)?;
+        let nodes = self.session.dht_put_mutable_bep44(
+            &record.public_key,
+            &record.salt,
+            record.seq,
+            &record.bencoded_value,
+            &record.signature,
+            self.timeout,
+        )?;
+        Ok(Bep44PublishReport {
+            pkarr_uri: keypair.pkarr_uri(),
+            salt: record.salt,
+            sequence: pointer.sequence,
+            bencoded_bytes: record.bencoded_value.len(),
+            dht_nodes_stored: nodes,
+        })
+    }
+
+    /// Resolves and strictly Ed25519-verifies a `BEP 44` mutable pointer from the Mainline DHT.
+    pub fn resolve_verified(
+        &self,
+        policy: &GovernancePolicy,
+        min_sequence: Option<u64>,
+    ) -> Result<Option<(CompactDhtPointer, SignedBep44Record)>, ManifestError> {
+        let pk = policy.dht_slot_pubkey()?;
+        let raw = self
+            .session
+            .dht_get_mutable_bep44(&pk, &self.salt, self.timeout)?;
+        if !raw.found {
+            return Ok(None);
+        }
+        let pubkey_arr: [u8; 32] = raw.public_key.try_into().map_err(|v: Vec<u8>| {
+            ManifestError::Bep44Decode(format!("DHT returned {}-byte public key", v.len()))
+        })?;
+        let sig_arr: [u8; 64] = raw.signature.try_into().map_err(|v: Vec<u8>| {
+            ManifestError::Bep44Decode(format!("DHT returned {}-byte signature", v.len()))
+        })?;
+        let record = SignedBep44Record {
+            public_key: pubkey_arr,
+            salt: raw.salt,
+            seq: raw.seq,
+            bencoded_value: raw.bencoded_value,
+            signature: sig_arr,
+        };
+        let pointer = record.verify(Some(&pk), min_sequence)?;
+        Ok(Some((pointer, record)))
+    }
+}
+
+/// NIP-01 / NIP-33 (`kind: 30078`) Nostr relay envelope carrying a full [`SignedRootManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NostrManifestEvent {
+    pub id: String,
+    pub pubkey: String,
+    pub created_at: u64,
+    pub kind: u32,
+    pub tags: Vec<Vec<String>>,
+    pub content: String,
+    pub sig: String,
+}
+
+impl NostrManifestEvent {
+    /// Wraps a verified [`SignedRootManifest`] inside a canonical NIP-01 / NIP-33 `kind: 30078` event.
+    pub fn wrap_manifest(
+        curator_id: &str,
+        publisher_keypair: &CuratorKeypair,
+        manifest: &SignedRootManifest,
+    ) -> Result<Self, ManifestError> {
+        let pubkey = publisher_keypair.public_key_hex();
+        let created_at = if manifest.payload.timestamp > 0 {
+            manifest.payload.timestamp
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
+        let tags = vec![
+            vec!["d".into(), curator_id.to_owned()],
+            vec!["seq".into(), manifest.payload.sequence.to_string()],
+            vec!["t".into(), "decentralized-library-manifest".into()],
+        ];
+        let content = serde_json::to_string(manifest)?;
+        let id = compute_nip01_event_id(&pubkey, created_at, NOSTR_MANIFEST_KIND, &tags, &content)?;
+        let sig = hex::encode(publisher_keypair.sign_bytes(id.as_bytes()));
+
+        Ok(Self {
+            id,
+            pubkey,
+            created_at,
+            kind: NOSTR_MANIFEST_KIND,
+            tags,
+            content,
+            sig,
+        })
+    }
+
+    /// Recomputes and validates the NIP-01 SHA-256 event ID, then parses the inner manifest.
+    pub fn extract_manifest(&self) -> Result<SignedRootManifest, ManifestError> {
+        if self.kind != NOSTR_MANIFEST_KIND {
+            return Err(ManifestError::Transport {
+                transport: "nostr".into(),
+                message: format!("unexpected event kind {}", self.kind),
+            });
+        }
+        let expected_id = compute_nip01_event_id(
+            &self.pubkey,
+            self.created_at,
+            self.kind,
+            &self.tags,
+            &self.content,
+        )?;
+        if !expected_id.eq_ignore_ascii_case(&self.id) {
+            return Err(ManifestError::Transport {
+                transport: "nostr".into(),
+                message: "Nostr event id SHA-256 mismatch".into(),
+            });
+        }
+        let manifest: SignedRootManifest = serde_json::from_str(&self.content)?;
+        Ok(manifest)
+    }
+}
+
+fn compute_nip01_event_id(
+    pubkey: &str,
+    created_at: u64,
+    kind: u32,
+    tags: &[Vec<String>],
+    content: &str,
+) -> Result<String, ManifestError> {
+    let serialized = serde_json::to_string(&(0u8, pubkey, created_at, kind, tags, content))?;
+    let mut h = Sha256::new();
+    h.update(serialized.as_bytes());
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Secondary fallback transport over a Nostr relay (`ws://host:port/path`).
+///
+/// Trust invariant: the Nostr relay is completely untrusted. Every event returned by
+/// the relay has its inner [`SignedRootManifest`] strictly verified against the pinned
+/// [`GovernancePolicy`] and anti-rollback `min_sequence`.
+#[derive(Debug, Clone)]
+pub struct NostrEnvelopeTransport {
+    relay_url: String,
+    socks5_proxy: Option<String>,
+    timeout: Duration,
+}
+
+impl NostrEnvelopeTransport {
+    pub fn new(relay_url: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            relay_url: relay_url.into(),
+            socks5_proxy: None,
+            timeout,
+        }
+    }
+
+    pub fn with_socks5_proxy(
+        relay_url: impl Into<String>,
+        socks5_proxy: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            relay_url: relay_url.into(),
+            socks5_proxy: Some(socks5_proxy.into()),
+            timeout,
+        }
+    }
+
+    pub fn relay_url(&self) -> &str {
+        &self.relay_url
+    }
+
+    /// Publishes a [`NostrManifestEvent`] to the relay via `["EVENT", event]` and waits for `["OK", ...]`.
+    pub fn publish_event(&self, event: &NostrManifestEvent) -> Result<String, ManifestError> {
+        let mut ws = WsClient::connect(&self.relay_url, self.socks5_proxy.as_deref(), self.timeout)?;
+        let wire = serde_json::to_string(&serde_json::json!(["EVENT", event]))?;
+        ws.send_text(&wire)?;
+
+        while let Some(msg) = ws.read_text()? {
+            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&msg) {
+                if arr.first().and_then(|v| v.as_str()) == Some("OK")
+                    && arr.get(1).and_then(|v| v.as_str()) == Some(event.id.as_str())
+                {
+                    let accepted = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+                    let reason = arr
+                        .get(3)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let _ = ws.send_close();
+                    if accepted {
+                        return Ok(reason);
+                    }
+                    return Err(ManifestError::Transport {
+                        transport: format!("nostr:{}", self.relay_url),
+                        message: format!("relay rejected event: {reason}"),
+                    });
+                }
+            }
+        }
+        Err(ManifestError::Transport {
+            transport: format!("nostr:{}", self.relay_url),
+            message: "relay closed connection before sending OK".into(),
+        })
+    }
+
+    /// Queries the Nostr relay for `kind: 30078` events tagged `#d = curator_id`, strictly
+    /// verifies every candidate against `policy` and `min_sequence`, and returns the highest
+    /// verified sequence (ignoring forged, tampered, or rolled-back relay spam).
+    pub fn fetch_latest_verified(
+        &self,
+        policy: &GovernancePolicy,
+        min_sequence: Option<u64>,
+    ) -> Result<Option<(SignedRootManifest, VerifiedManifestReport)>, ManifestError> {
+        let curator_id = policy.canonical_id()?;
+        let mut ws = WsClient::connect(&self.relay_url, self.socks5_proxy.as_deref(), self.timeout)?;
+
+        let sub_id = "dlib-manifest-sub";
+        let req = serde_json::json!([
+            "REQ",
+            sub_id,
+            {
+                "kinds": [NOSTR_MANIFEST_KIND],
+                "#d": [curator_id],
+                "limit": 32
+            }
+        ]);
+        ws.send_text(&req.to_string())?;
+
+        let mut best: Option<(SignedRootManifest, VerifiedManifestReport)> = None;
+        while let Some(msg) = ws.read_text()? {
+            let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&msg) else {
+                continue;
+            };
+            match arr.first().and_then(|v| v.as_str()) {
+                Some("EVENT") if arr.get(1).and_then(|v| v.as_str()) == Some(sub_id) => {
+                    if let Some(ev_val) = arr.get(2) {
+                        if let Ok(ev) = serde_json::from_value::<NostrManifestEvent>(ev_val.clone()) {
+                            if let Ok(manifest) = ev.extract_manifest() {
+                                if let Ok(report) = manifest.verify(policy, min_sequence) {
+                                    let replace = match &best {
+                                        None => true,
+                                        Some((_, prev)) => report.sequence > prev.sequence,
+                                    };
+                                    if replace {
+                                        best = Some((manifest, report));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("EOSE") if arr.get(1).and_then(|v| v.as_str()) == Some(sub_id) => {
+                    let close_req = serde_json::json!(["CLOSE", sub_id]);
+                    let _ = ws.send_text(&close_req.to_string());
+                    let _ = ws.send_close();
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        Ok(best)
+    }
+}
+
+/// Secondary fallback transport for Tor `.onion` mirrors (via RFC 1928 `SOCKS5h` `ATYP=0x03`,
+/// e.g. local Tor daemon or embedded `arti` proxy on `127.0.0.1:9050`) and plain HTTP mirrors.
+///
+/// Safety invariant: `.onion` hosts are STRICTLY forbidden without a `SOCKS5h` proxy so
+/// Tor onion hostnames can NEVER leak to local clearnet DNS resolvers.
+#[derive(Debug, Clone)]
+pub struct TorOnionHttpTransport {
+    url: String,
+    socks5_proxy: Option<String>,
+    timeout: Duration,
+}
+
+impl TorOnionHttpTransport {
+    /// Connects to a Tor `.onion` (or clearnet) HTTP mirror strictly via a `SOCKS5h` proxy.
+    pub fn via_socks5h(
+        socks5_proxy: impl Into<String>,
+        url: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            socks5_proxy: Some(socks5_proxy.into()),
+            timeout,
+        }
+    }
+
+    /// Connects directly over clearnet/local HTTP (refuses `.onion` hosts).
+    pub fn direct_http(url: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            url: url.into(),
+            socks5_proxy: None,
+            timeout,
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn fetch_verified(
+        &self,
+        policy: &GovernancePolicy,
+        min_sequence: Option<u64>,
+    ) -> Result<(SignedRootManifest, VerifiedManifestReport), ManifestError> {
+        let parsed = ParsedUrl::parse(&self.url, "http")?;
+        if parsed.host.ends_with(".onion") && self.socks5_proxy.is_none() {
+            return Err(ManifestError::Transport {
+                transport: format!("tor-http:{}", self.url),
+                message: "refusing to resolve .onion host without a SOCKS5h proxy (DNS leak protection)".into(),
+            });
+        }
+
+        let mut stream = open_tcp_or_socks5h(
+            &parsed.host,
+            parsed.port,
+            self.socks5_proxy.as_deref(),
+            self.timeout,
+        )?;
+
+        let host_header = if parsed.port == 80 {
+            parsed.host.clone()
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: decentralized-library/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            parsed.path, host_header
+        );
+        stream.write_all(req.as_bytes()).map_err(|e| ManifestError::Transport {
+            transport: self.url.clone(),
+            message: format!("HTTP write failed: {e}"),
+        })?;
+        stream.flush().map_err(|e| ManifestError::Transport {
+            transport: self.url.clone(),
+            message: format!("HTTP flush failed: {e}"),
+        })?;
+
+        let body = read_http_response_body(&mut stream, &self.url)?;
+        let manifest: SignedRootManifest = serde_json::from_slice(&body)?;
+        let report = manifest.verify(policy, min_sequence)?;
+        Ok((manifest, report))
+    }
+}
+
+/// Local/synced filesystem mirror transport (e.g. offline USB, Syncthing, or static web root).
+#[derive(Debug, Clone)]
+pub struct LocalFileMirrorTransport {
+    path: PathBuf,
+}
+
+impl LocalFileMirrorTransport {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn publish(&self, manifest: &SignedRootManifest) -> Result<(), ManifestError> {
+        manifest.save_json(&self.path)
+    }
+
+    pub fn fetch_verified(
+        &self,
+        policy: &GovernancePolicy,
+        min_sequence: Option<u64>,
+    ) -> Result<(SignedRootManifest, VerifiedManifestReport), ManifestError> {
+        let manifest = SignedRootManifest::load_json(&self.path)?;
+        let report = manifest.verify(policy, min_sequence)?;
+        Ok((manifest, report))
+    }
+}
+
+/// Diagnostic trace entry for each transport queried during multi-transport resolution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransportOutcome {
+    pub transport: String,
+    pub verified: bool,
+    pub sequence: Option<u64>,
+    pub detail: String,
+}
+
+/// Final cryptographically verified outcome from [`MultiTransportResolver::resolve`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiTransportResolution {
+    pub curator_id: String,
+    pub winning_transport: String,
+    pub winning_sequence: u64,
+    /// Full verified manifest when available from Nostr / Tor `.onion` / HTTP / file mirror.
+    pub manifest: Option<SignedRootManifest>,
+    pub manifest_report: Option<VerifiedManifestReport>,
+    /// Verified compact `<1000`-byte `BEP 44` DHT pointer when resolved from Mainline DHT.
+    pub dht_base_index_bt2: Option<String>,
+    pub dht_sequence: Option<u64>,
+    pub dht_payload_sha256: Option<String>,
+    /// True if Mainline DHT carried a verified pointer with a strictly newer sequence than mirrors.
+    pub dht_ahead_of_mirrors: bool,
+    pub outcomes: Vec<TransportOutcome>,
+}
+
+/// Multi-transport anti-rollback manifest resolver fanning out across:
+/// Mainline DHT (`BEP 44`), Nostr relays (`kind: 30078`), Tor `.onion`/HTTP mirrors,
+/// and local mirrors — accepting ONLY strictly verified non-rollback results.
+#[derive(Default)]
+pub struct MultiTransportResolver {
+    dht: Option<LibtorrentBep44Transport>,
+    nostr_relays: Vec<NostrEnvelopeTransport>,
+    http_mirrors: Vec<TorOnionHttpTransport>,
+    file_mirrors: Vec<LocalFileMirrorTransport>,
+    watermark_path: Option<PathBuf>,
+}
+
+impl MultiTransportResolver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_dht(mut self, dht: LibtorrentBep44Transport) -> Self {
+        self.dht = Some(dht);
+        self
+    }
+
+    pub fn add_nostr_relay(mut self, relay: NostrEnvelopeTransport) -> Self {
+        self.nostr_relays.push(relay);
+        self
+    }
+
+    pub fn add_http_mirror(mut self, mirror: TorOnionHttpTransport) -> Self {
+        self.http_mirrors.push(mirror);
+        self
+    }
+
+    pub fn add_file_mirror(mut self, mirror: LocalFileMirrorTransport) -> Self {
+        self.file_mirrors.push(mirror);
+        self
+    }
+
+    pub fn with_watermark_store(mut self, path: impl Into<PathBuf>) -> Self {
+        self.watermark_path = Some(path.into());
+        self
+    }
+
+    /// Queries all configured transports, enforces `policy` + anti-rollback watermark,
+    /// selects the highest cryptographically verified sequence, and advances the watermark store.
+    pub fn resolve(
+        &self,
+        policy: &GovernancePolicy,
+        min_sequence: Option<u64>,
+    ) -> Result<MultiTransportResolution, ManifestError> {
+        let curator_id = policy.canonical_id()?;
+        let mut watermarks = match &self.watermark_path {
+            Some(p) => Some(AntiRollbackWatermarkStore::load_or_default(p)?),
+            None => None,
+        };
+        let stored_min = watermarks
+            .as_ref()
+            .and_then(|w| w.min_sequence_for(&curator_id));
+        let effective_min = match (min_sequence, stored_min) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let mut outcomes = Vec::new();
+        let mut best_manifest: Option<(String, SignedRootManifest, VerifiedManifestReport)> = None;
+        let mut verified_dht: Option<CompactDhtPointer> = None;
+
+        // 1. Primary: Mainline DHT BEP 44 / PKARR
+        if let Some(ref dht) = self.dht {
+            match dht.resolve_verified(policy, effective_min) {
+                Ok(Some((ptr, _))) => {
+                    outcomes.push(TransportOutcome {
+                        transport: "bep44-dht".into(),
+                        verified: true,
+                        sequence: Some(ptr.sequence),
+                        detail: format!(
+                            "verified BEP 44 pointer (base={})",
+                            ptr.base_index_bt2_uri()
+                        ),
+                    });
+                    verified_dht = Some(ptr);
+                }
+                Ok(None) => {
+                    outcomes.push(TransportOutcome {
+                        transport: "bep44-dht".into(),
+                        verified: false,
+                        sequence: None,
+                        detail: "not found on DHT".into(),
+                    });
+                }
+                Err(err) => {
+                    outcomes.push(TransportOutcome {
+                        transport: "bep44-dht".into(),
+                        verified: false,
+                        sequence: None,
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        // 2. Secondary: Nostr relays (kind: 30078)
+        for relay in &self.nostr_relays {
+            let label = format!("nostr:{}", relay.relay_url());
+            match relay.fetch_latest_verified(policy, effective_min) {
+                Ok(Some((m, rep))) => {
+                    outcomes.push(TransportOutcome {
+                        transport: label.clone(),
+                        verified: true,
+                        sequence: Some(rep.sequence),
+                        detail: format!(
+                            "verified {} signer(s), payload={}",
+                            rep.valid_signers.len(),
+                            &rep.payload_sha256_hex[..16]
+                        ),
+                    });
+                    consider_best(&mut best_manifest, label, m, rep);
+                }
+                Ok(None) => {
+                    outcomes.push(TransportOutcome {
+                        transport: label,
+                        verified: false,
+                        sequence: None,
+                        detail: "no verified non-rollback manifest found on relay".into(),
+                    });
+                }
+                Err(err) => {
+                    outcomes.push(TransportOutcome {
+                        transport: label,
+                        verified: false,
+                        sequence: None,
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        // 3. Secondary: Tor .onion (SOCKS5h) / HTTP mirrors
+        for mirror in &self.http_mirrors {
+            let label = format!("http:{}", mirror.url());
+            match mirror.fetch_verified(policy, effective_min) {
+                Ok((m, rep)) => {
+                    outcomes.push(TransportOutcome {
+                        transport: label.clone(),
+                        verified: true,
+                        sequence: Some(rep.sequence),
+                        detail: format!(
+                            "verified {} signer(s), payload={}",
+                            rep.valid_signers.len(),
+                            &rep.payload_sha256_hex[..16]
+                        ),
+                    });
+                    consider_best(&mut best_manifest, label, m, rep);
+                }
+                Err(err) => {
+                    outcomes.push(TransportOutcome {
+                        transport: label,
+                        verified: false,
+                        sequence: None,
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        // 4. Local/synced file mirrors
+        for mirror in &self.file_mirrors {
+            let label = format!("file:{}", mirror.path().display());
+            match mirror.fetch_verified(policy, effective_min) {
+                Ok((m, rep)) => {
+                    outcomes.push(TransportOutcome {
+                        transport: label.clone(),
+                        verified: true,
+                        sequence: Some(rep.sequence),
+                        detail: format!(
+                            "verified {} signer(s), payload={}",
+                            rep.valid_signers.len(),
+                            &rep.payload_sha256_hex[..16]
+                        ),
+                    });
+                    consider_best(&mut best_manifest, label, m, rep);
+                }
+                Err(err) => {
+                    outcomes.push(TransportOutcome {
+                        transport: label,
+                        verified: false,
+                        sequence: None,
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        let (winning_transport, winning_sequence, manifest, manifest_report, dht_ahead) =
+            match (best_manifest, &verified_dht) {
+                (Some((t, m, rep)), Some(ptr)) => {
+                    if ptr.sequence > rep.sequence {
+                        ("bep44-dht".to_owned(), ptr.sequence, Some(m), Some(rep), true)
+                    } else {
+                        (t, rep.sequence, Some(m), Some(rep), false)
+                    }
+                }
+                (Some((t, m, rep)), None) => (t, rep.sequence, Some(m), Some(rep), false),
+                (None, Some(ptr)) => ("bep44-dht".to_owned(), ptr.sequence, None, None, true),
+                (None, None) => return Err(ManifestError::Unresolvable),
+            };
+
+        if let (Some(ref mut wm), Some(ref path)) = (&mut watermarks, &self.watermark_path) {
+            wm.advance(&curator_id, winning_sequence)?;
+            wm.save_atomic(path)?;
+        }
+
+        Ok(MultiTransportResolution {
+            curator_id,
+            winning_transport,
+            winning_sequence,
+            manifest,
+            manifest_report,
+            dht_base_index_bt2: verified_dht.as_ref().map(CompactDhtPointer::base_index_bt2_uri),
+            dht_sequence: verified_dht.as_ref().map(|p| p.sequence),
+            dht_payload_sha256: verified_dht
+                .as_ref()
+                .map(CompactDhtPointer::manifest_payload_sha256_hex),
+            dht_ahead_of_mirrors: dht_ahead,
+            outcomes,
+        })
+    }
+}
+
+fn consider_best(
+    best: &mut Option<(String, SignedRootManifest, VerifiedManifestReport)>,
+    transport: String,
+    manifest: SignedRootManifest,
+    report: VerifiedManifestReport,
+) {
+    let replace = match best {
+        None => true,
+        Some((_, _, prev)) => report.sequence > prev.sequence,
+    };
+    if replace {
+        *best = Some((transport, manifest, report));
+    }
+}
+
+// ============================================================================
+// Internal URL, RFC 1928 SOCKS5h (ATYP=0x03), HTTP/1.1, & RFC 6455 WebSocket
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct ParsedUrl {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl ParsedUrl {
+    fn parse(raw: &str, expected_scheme: &str) -> Result<Self, ManifestError> {
+        let prefix = format!("{expected_scheme}://");
+        let rest = raw.strip_prefix(&prefix).ok_or_else(|| ManifestError::Transport {
+            transport: raw.to_owned(),
+            message: format!("expected '{prefix}' URL scheme"),
+        })?;
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
+            None => (rest, "/".to_owned()),
+        };
+        let default_port = match expected_scheme {
+            "http" | "ws" => 80u16,
+            "https" | "wss" => 443u16,
+            _ => 80u16,
+        };
+        let (host, port) = if let Some(bracket_end) = authority.rfind(']') {
+            // IPv6 literal like [::1]:8080
+            let h = authority[..=bracket_end].to_owned();
+            let p = if authority.len() > bracket_end + 1
+                && authority.as_bytes()[bracket_end + 1] == b':'
+            {
+                authority[bracket_end + 2..].parse::<u16>().map_err(|e| {
+                    ManifestError::Transport {
+                        transport: raw.to_owned(),
+                        message: format!("invalid port: {e}"),
+                    }
+                })?
+            } else {
+                default_port
+            };
+            (h, p)
+        } else if let Some(colon) = authority.rfind(':') {
+            let h = authority[..colon].to_owned();
+            let p = authority[colon + 1..].parse::<u16>().map_err(|e| {
+                ManifestError::Transport {
+                    transport: raw.to_owned(),
+                    message: format!("invalid port: {e}"),
+                }
+            })?;
+            (h, p)
+        } else {
+            (authority.to_owned(), default_port)
+        };
+        if host.is_empty() {
+            return Err(ManifestError::Transport {
+                transport: raw.to_owned(),
+                message: "empty host in URL".into(),
+            });
+        }
+        Ok(Self { host, port, path })
+    }
+}
+
+/// Opens a TCP connection either directly or via an RFC 1928 `SOCKS5h` proxy (`ATYP = 0x03`,
+/// remote hostname resolution so `.onion` addresses never touch local DNS).
+fn open_tcp_or_socks5h(
+    target_host: &str,
+    target_port: u16,
+    socks5_proxy: Option<&str>,
+    timeout: Duration,
+) -> Result<TcpStream, ManifestError> {
+    match socks5_proxy {
+        None => {
+            let stream = TcpStream::connect((target_host, target_port)).map_err(|e| {
+                ManifestError::Transport {
+                    transport: format!("{target_host}:{target_port}"),
+                    message: format!("TCP connect failed: {e}"),
+                }
+            })?;
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+            Ok(stream)
+        }
+        Some(proxy_addr) => {
+            let mut stream = TcpStream::connect(proxy_addr).map_err(|e| ManifestError::Transport {
+                transport: format!("socks5h://{proxy_addr}"),
+                message: format!("failed to connect to SOCKS5h proxy: {e}"),
+            })?;
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+
+            // 1. SOCKS5 greeting: VER=5, NMETHODS=1, NO_AUTH=0
+            stream.write_all(&[0x05, 0x01, 0x00])?;
+            let mut resp = [0u8; 2];
+            stream.read_exact(&mut resp)?;
+            if resp != [0x05, 0x00] {
+                return Err(ManifestError::Transport {
+                    transport: format!("socks5h://{proxy_addr}"),
+                    message: format!(
+                        "SOCKS5h proxy rejected no-auth handshake: {:02x?}",
+                        resp
+                    ),
+                });
+            }
+
+            // 2. CONNECT with ATYP=0x03 (DOMAINNAME) -> remote DNS inside Tor/arti!
+            let host_bytes = target_host.as_bytes();
+            if host_bytes.len() > 255 {
+                return Err(ManifestError::Transport {
+                    transport: target_host.to_owned(),
+                    message: "hostname exceeds SOCKS5 255-byte limit".into(),
+                });
+            }
+            let mut req = Vec::with_capacity(7 + host_bytes.len());
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+            req.extend_from_slice(host_bytes);
+            req.extend_from_slice(&target_port.to_be_bytes());
+            stream.write_all(&req)?;
+
+            let mut head = [0u8; 4];
+            stream.read_exact(&mut head)?;
+            if head[0] != 0x05 || head[1] != 0x00 {
+                return Err(ManifestError::Transport {
+                    transport: format!("socks5h://{proxy_addr}->{target_host}:{target_port}"),
+                    message: format!("SOCKS5h CONNECT failed with reply code 0x{:02x}", head[1]),
+                });
+            }
+            // Drain BND.ADDR + BND.PORT per RFC 1928 section 6
+            match head[3] {
+                0x01 => {
+                    let mut skip = [0u8; 6];
+                    stream.read_exact(&mut skip)?;
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    stream.read_exact(&mut len)?;
+                    let mut skip = vec![0u8; usize::from(len[0]) + 2];
+                    stream.read_exact(&mut skip)?;
+                }
+                0x04 => {
+                    let mut skip = [0u8; 18];
+                    stream.read_exact(&mut skip)?;
+                }
+                atyp => {
+                    return Err(ManifestError::Transport {
+                        transport: format!("socks5h://{proxy_addr}"),
+                        message: format!("unknown SOCKS5 ATYP 0x{atyp:02x} in reply"),
+                    });
+                }
+            }
+            Ok(stream)
+        }
+    }
+}
+
+fn read_http_response_body(stream: &mut TcpStream, label: &str) -> Result<Vec<u8>, ManifestError> {
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line)?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| ManifestError::Transport {
+            transport: label.to_owned(),
+            message: format!("malformed HTTP status line: '{}'", status_line.trim()),
+        })?;
+    if status_code != 200 {
+        return Err(ManifestError::Transport {
+            transport: label.to_owned(),
+            message: format!("HTTP mirror returned status {status_code}"),
+        });
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k_low = k.trim().to_ascii_lowercase();
+            let v_trim = v.trim();
+            if k_low == "content-length" {
+                content_length = v_trim.parse::<usize>().ok();
+            } else if k_low == "transfer-encoding"
+                && v_trim.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    if chunked {
+        let mut body = Vec::new();
+        loop {
+            let mut size_line = String::new();
+            reader.read_line(&mut size_line)?;
+            let hex_size = size_line.split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(hex_size, 16).map_err(|e| {
+                ManifestError::Transport {
+                    transport: label.to_owned(),
+                    message: format!("invalid HTTP chunk size '{hex_size}': {e}"),
+                }
+            })?;
+            if chunk_len == 0 {
+                break;
+            }
+            if body.len().saturating_add(chunk_len) > MAX_MANIFEST_DOWNLOAD_BYTES {
+                return Err(ManifestError::Transport {
+                    transport: label.to_owned(),
+                    message: "HTTP manifest exceeds maximum allowed size".into(),
+                });
+            }
+            let start = body.len();
+            body.resize(start + chunk_len, 0);
+            reader.read_exact(&mut body[start..])?;
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+        return Ok(body);
+    }
+
+    if let Some(cl) = content_length {
+        if cl > MAX_MANIFEST_DOWNLOAD_BYTES {
+            return Err(ManifestError::Transport {
+                transport: label.to_owned(),
+                message: format!("HTTP Content-Length {cl} exceeds limit"),
+            });
+        }
+        let mut body = vec![0u8; cl];
+        reader.read_exact(&mut body)?;
+        return Ok(body);
+    }
+
+    let mut body = Vec::new();
+    let mut limited = reader.take((MAX_MANIFEST_DOWNLOAD_BYTES + 1) as u64);
+    limited.read_to_end(&mut body)?;
+    if body.len() > MAX_MANIFEST_DOWNLOAD_BYTES {
+        return Err(ManifestError::Transport {
+            transport: label.to_owned(),
+            message: "HTTP manifest exceeds maximum allowed size".into(),
+        });
+    }
+    Ok(body)
+}
+
+/// Minimal, strict RFC 6455 WebSocket client (`ws://`) for Nostr relay communication.
+struct WsClient {
+    reader: BufReader<TcpStream>,
+    url: String,
+}
+
+impl WsClient {
+    fn connect(
+        url: &str,
+        socks5_proxy: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, ManifestError> {
+        let parsed = ParsedUrl::parse(url, "ws")?;
+        if parsed.host.ends_with(".onion") && socks5_proxy.is_none() {
+            return Err(ManifestError::Transport {
+                transport: url.to_owned(),
+                message: "refusing to connect to .onion WebSocket without SOCKS5h proxy".into(),
+            });
+        }
+        let mut stream = open_tcp_or_socks5h(&parsed.host, parsed.port, socks5_proxy, timeout)?;
+
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| ManifestError::Rng(e.to_string()))?;
+        let ws_key = base64::engine::general_purpose::STANDARD.encode(nonce);
+
+        let host_header = if parsed.port == 80 {
+            parsed.host.clone()
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            parsed.path, host_header, ws_key
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status = String::new();
+        reader.read_line(&mut status)?;
+        if !status.contains(" 101 ") {
+            return Err(ManifestError::Transport {
+                transport: url.to_owned(),
+                message: format!("WebSocket upgrade failed: {}", status.trim()),
+            });
+        }
+
+        let mut accept_header: Option<String> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("sec-websocket-accept") {
+                    accept_header = Some(v.trim().to_owned());
+                }
+            }
+        }
+
+        let expected_accept = compute_ws_accept(&ws_key);
+        if accept_header.as_deref() != Some(expected_accept.as_str()) {
+            return Err(ManifestError::Transport {
+                transport: url.to_owned(),
+                message: "invalid Sec-WebSocket-Accept digest from relay".into(),
+            });
+        }
+
+        Ok(Self {
+            reader,
+            url: url.to_owned(),
+        })
+    }
+
+    fn send_text(&mut self, payload: &str) -> Result<(), ManifestError> {
+        self.send_frame(0x1, payload.as_bytes())
+    }
+
+    fn send_close(&mut self) -> Result<(), ManifestError> {
+        self.send_frame(0x8, &[])
+    }
+
+    fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), ManifestError> {
+        let mut mask = [0u8; 4];
+        getrandom::fill(&mut mask).map_err(|e| ManifestError::Rng(e.to_string()))?;
+
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x80 | (opcode & 0x0f)); // FIN=1
+        let len = payload.len();
+        if len < 126 {
+            frame.push(0x80 | (len as u8));
+        } else if len <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+
+        let stream = self.reader.get_mut();
+        stream.write_all(&frame)?;
+        stream.flush()?;
+        Ok(())
+    }
+
+    fn read_text(&mut self) -> Result<Option<String>, ManifestError> {
+        loop {
+            let mut h2 = [0u8; 2];
+            match self.reader.read_exact(&mut h2) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(ManifestError::Io(e)),
+            }
+            let opcode = h2[0] & 0x0f;
+            let masked = (h2[1] & 0x80) != 0;
+            let len_code = h2[1] & 0x7f;
+            let payload_len: usize = match len_code {
+                0..=125 => usize::from(len_code),
+                126 => {
+                    let mut b = [0u8; 2];
+                    self.reader.read_exact(&mut b)?;
+                    usize::from(u16::from_be_bytes(b))
+                }
+                127 => {
+                    let mut b = [0u8; 8];
+                    self.reader.read_exact(&mut b)?;
+                    u64::from_be_bytes(b) as usize
+                }
+                _ => unreachable!(),
+            };
+            if payload_len > MAX_MANIFEST_DOWNLOAD_BYTES {
+                return Err(ManifestError::Transport {
+                    transport: self.url.clone(),
+                    message: "WebSocket frame exceeds maximum allowed size".into(),
+                });
+            }
+            let mask_key = if masked {
+                let mut m = [0u8; 4];
+                self.reader.read_exact(&mut m)?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; payload_len];
+            self.reader.read_exact(&mut payload)?;
+            if let Some(m) = mask_key {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+
+            match opcode {
+                0x1 => {
+                    let text = String::from_utf8(payload).map_err(|e| ManifestError::Transport {
+                        transport: self.url.clone(),
+                        message: format!("non-UTF-8 WebSocket text frame: {e}"),
+                    })?;
+                    return Ok(Some(text));
+                }
+                0x8 => return Ok(None), // Close
+                0x9 => {
+                    // Ping -> reply with Pong
+                    self.send_frame(0xA, &payload)?;
+                }
+                _ => continue,
+            }
+        }
+    }
+}
+
+/// Computes RFC 6455 `Sec-WebSocket-Accept = Base64(SHA-1(key + GUID))`.
+pub(crate) fn compute_ws_accept(sec_websocket_key: &str) -> String {
+    let mut sha1 = Sha1::new();
+    sha1.update(sec_websocket_key.as_bytes());
+    sha1.update(WS_ACCEPT_GUID.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(sha1.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DeltaPointer, RootManifestPayload, MANIFEST_SCHEMA_VERSION};
+    use libtorrent_bridge::loopback_dht_session_config;
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use std::thread;
+    use tempfile::tempdir;
+
+    fn make_manifest(
+        curator_pubkey: String,
+        sequence: u64,
+        base_fill: u8,
+        signers: &[&CuratorKeypair],
+    ) -> SignedRootManifest {
+        let payload = RootManifestPayload {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            curator_pubkey,
+            curator_name: "Open Science Collective".into(),
+            sequence,
+            timestamp: 1_797_724_800 + sequence,
+            base_index_bt2: format!("btmh:1220{}", hex::encode([base_fill; 32])),
+            base_manifest_sha256: hex::encode([base_fill.wrapping_add(1); 32]),
+            delta_segments: vec![DeltaPointer {
+                shard_id: format!("delta-{sequence}"),
+                bt2_infohash: format!("btmh:1220{}", hex::encode([base_fill.wrapping_add(2); 32])),
+                manifest_sha256: hex::encode([base_fill.wrapping_add(3); 32]),
+                published_at: 1_797_724_800 + sequence,
+                description: None,
+            }],
+            offline_sqlite_bt2: None,
+            bootstrap_relays: vec!["onion:testlibrary.onion/manifest.json".into()],
+            key_rotation: None,
+        };
+        let mut m = SignedRootManifest::sign_new(payload, signers[0]).unwrap();
+        for kp in &signers[1..] {
+            m.co_sign(kp).unwrap();
+        }
+        m
+    }
+
+    /// Real 4-node live loopback `libtorrent-rasterbar` 2.0 `BEP 44` DHT mesh test!
+    /// Proves that:
+    /// 1. Our Rust `ed25519-dalek` BEP 44 signature is cryptographically accepted by
+    ///    real C++ `libtorrent-rasterbar` DHT nodes over UDP KRPC (`dht_nodes_stored >= 1`).
+    /// 2. An independent DHT node resolves the `<1000`-byte pointer by public key + salt,
+    ///    strictly verifies the Ed25519 signature in Rust, and sees monotonic updates (`seq 1 -> 2`).
+    #[test]
+    fn live_loopback_libtorrent_bep44_dht_mesh_publish_resolve_and_update() {
+        let cfg = loopback_dht_session_config();
+        let nodes: Vec<Arc<LibtorrentSession>> = (0..4)
+            .map(|_| Arc::new(LibtorrentSession::new(&cfg).unwrap()))
+            .collect();
+        let ports: Vec<u16> = nodes.iter().map(|n| n.listen_port()).collect();
+
+        // Cross-seed all 4 nodes into a live localhost Kademlia routing mesh
+        for (i, node) in nodes.iter().enumerate() {
+            for (j, &p) in ports.iter().enumerate() {
+                if i != j {
+                    node.add_dht_node("127.0.0.1", p).unwrap();
+                }
+            }
+        }
+        // Allow UDP KRPC ping/find_node routing table bootstrap on loopback
+        thread::sleep(Duration::from_millis(800));
+
+        let curator = CuratorKeypair::generate().unwrap();
+        let policy = GovernancePolicy::single_key(&curator.public_key_bytes());
+        let manifest_v1 = make_manifest(curator.ed25519_uri(), 1, 0xaa, &[&curator]);
+
+        let publisher = LibtorrentBep44Transport::with_default_salt(
+            Arc::clone(&nodes[0]),
+            Duration::from_secs(10),
+        );
+        let pub_rep = publisher.publish(&curator, &manifest_v1, None).unwrap();
+        assert!(
+            pub_rep.bencoded_bytes <= 1000,
+            "BEP 44 payload must be <= 1000 bytes"
+        );
+        assert!(
+            pub_rep.dht_nodes_stored >= 1,
+            "expected >= 1 live loopback libtorrent DHT node to verify & store BEP 44 item, got {}",
+            pub_rep.dht_nodes_stored
+        );
+
+        let reader = LibtorrentBep44Transport::with_default_salt(
+            Arc::clone(&nodes[3]),
+            Duration::from_secs(10),
+        );
+        let (ptr_v1, _) = reader
+            .resolve_verified(&policy, Some(1))
+            .unwrap()
+            .expect("node 3 must resolve BEP 44 pointer from loopback DHT mesh");
+        assert_eq!(ptr_v1.sequence, 1);
+        assert!(ptr_v1.matches_manifest(&manifest_v1).unwrap());
+
+        // Publish monotonic update seq=2 on Node 0 and resolve from Node 2
+        let manifest_v2 = make_manifest(curator.ed25519_uri(), 2, 0xbb, &[&curator]);
+        let pub_rep2 = publisher.publish(&curator, &manifest_v2, None).unwrap();
+        assert!(pub_rep2.dht_nodes_stored >= 1);
+
+        let reader2 = LibtorrentBep44Transport::with_default_salt(
+            Arc::clone(&nodes[2]),
+            Duration::from_secs(10),
+        );
+        let (ptr_v2, _) = reader2
+            .resolve_verified(&policy, Some(2))
+            .unwrap()
+            .expect("node 2 must resolve updated BEP 44 seq=2 pointer");
+        assert_eq!(ptr_v2.sequence, 2);
+        assert!(ptr_v2.matches_manifest(&manifest_v2).unwrap());
+    }
+
+    /// Embedded real RFC 6455 WebSocket Nostr relay used for deterministic loopback tests.
+    fn spawn_local_nostr_relay(initial_events: Vec<NostrManifestEvent>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = Arc::new(Mutex::new(initial_events));
+
+        thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let store = Arc::clone(&store);
+                thread::spawn(move || {
+                    let _ = handle_test_ws_relay_conn(conn, store);
+                });
+            }
+        });
+        format!("ws://127.0.0.1:{}/", addr.port())
+    }
+
+    fn handle_test_ws_relay_conn(
+        stream: TcpStream,
+        store: Arc<Mutex<Vec<NostrManifestEvent>>>,
+    ) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream);
+        let mut ws_key = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                    ws_key = v.trim().to_owned();
+                }
+            }
+        }
+        let accept = compute_ws_accept(&ws_key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        reader.get_mut().write_all(resp.as_bytes())?;
+        reader.get_mut().flush()?;
+
+        loop {
+            let mut h2 = [0u8; 2];
+            if reader.read_exact(&mut h2).is_err() {
+                break;
+            }
+            let opcode = h2[0] & 0x0f;
+            if opcode == 0x8 {
+                break;
+            }
+            let masked = (h2[1] & 0x80) != 0;
+            let len = match h2[1] & 0x7f {
+                l @ 0..=125 => usize::from(l),
+                126 => {
+                    let mut b = [0u8; 2];
+                    reader.read_exact(&mut b)?;
+                    usize::from(u16::from_be_bytes(b))
+                }
+                127 => {
+                    let mut b = [0u8; 8];
+                    reader.read_exact(&mut b)?;
+                    u64::from_be_bytes(b) as usize
+                }
+                _ => unreachable!(),
+            };
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                reader.read_exact(&mut m)?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf)?;
+            if let Some(m) = mask {
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+            if opcode != 0x1 {
+                continue;
+            }
+            let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&buf) else {
+                continue;
+            };
+            match arr.first().and_then(|v| v.as_str()) {
+                Some("EVENT") => {
+                    if let Some(ev_val) = arr.get(1) {
+                        if let Ok(ev) =
+                            serde_json::from_value::<NostrManifestEvent>(ev_val.clone())
+                        {
+                            let id = ev.id.clone();
+                            store.lock().unwrap().push(ev);
+                            let ok_msg = serde_json::json!(["OK", id, true, "stored"]).to_string();
+                            write_unmasked_ws_text(reader.get_mut(), &ok_msg)?;
+                        }
+                    }
+                }
+                Some("REQ") => {
+                    let sub = arr
+                        .get(1)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("sub")
+                        .to_owned();
+                    let d_filter = arr
+                        .get(2)
+                        .and_then(|f| f.get("#d"))
+                        .and_then(|a| a.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let events = store.lock().unwrap().clone();
+                    for ev in events {
+                        let matches_d = match &d_filter {
+                            None => true,
+                            Some(want) => ev.tags.iter().any(|t| {
+                                t.first().map(String::as_str) == Some("d")
+                                    && t.get(1).map(String::as_str) == Some(want.as_str())
+                            }),
+                        };
+                        if matches_d {
+                            let ev_msg = serde_json::json!(["EVENT", sub, ev]).to_string();
+                            write_unmasked_ws_text(reader.get_mut(), &ev_msg)?;
+                        }
+                    }
+                    let eose = serde_json::json!(["EOSE", sub]).to_string();
+                    write_unmasked_ws_text(reader.get_mut(), &eose)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn write_unmasked_ws_text(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
+        let bytes = text.as_bytes();
+        let mut frame = Vec::with_capacity(10 + bytes.len());
+        frame.push(0x81);
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else if bytes.len() <= u16::MAX as usize {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(bytes);
+        stream.write_all(&frame)?;
+        stream.flush()
+    }
+
+    #[test]
+    fn nostr_ws_relay_publish_resolve_ignores_forged_and_rolled_back_events() {
+        let k1 = CuratorKeypair::generate().unwrap();
+        let k2 = CuratorKeypair::generate().unwrap();
+        let k3 = CuratorKeypair::generate().unwrap();
+        let rogue = CuratorKeypair::generate().unwrap();
+
+        let policy = GovernancePolicy::threshold_quorum(
+            2,
+            vec![
+                k1.public_key_bytes(),
+                k2.public_key_bytes(),
+                k3.public_key_bytes(),
+            ],
+            None,
+        )
+        .unwrap();
+        let cid = policy.canonical_id().unwrap();
+
+        // Pre-populate relay with (a) stale seq=2 manifest and (b) forged seq=999 manifest
+        let stale = make_manifest(cid.clone(), 2, 0x10, &[&k1, &k2]);
+        let forged = make_manifest(cid.clone(), 999, 0xff, &[&rogue, &k1]);
+        let ev_stale = NostrManifestEvent::wrap_manifest(&cid, &k1, &stale).unwrap();
+        let ev_forged = NostrManifestEvent::wrap_manifest(&cid, &rogue, &forged).unwrap();
+
+        let relay_url = spawn_local_nostr_relay(vec![ev_stale, ev_forged]);
+        let transport = NostrEnvelopeTransport::new(&relay_url, Duration::from_secs(5));
+
+        // Publish genuine 2-of-3 quorum manifest at seq=5
+        let genuine = make_manifest(cid.clone(), 5, 0x55, &[&k1, &k3]);
+        let ev_genuine = NostrManifestEvent::wrap_manifest(&cid, &k1, &genuine).unwrap();
+        transport.publish_event(&ev_genuine).unwrap();
+
+        // Client with watermark min_sequence=4 MUST ignore seq=2 (rollback) & seq=999 (rogue)
+        // and return the genuine seq=5 manifest!
+        let (resolved, report) = transport
+            .fetch_latest_verified(&policy, Some(4))
+            .unwrap()
+            .expect("expected verified seq=5 manifest from Nostr relay");
+        assert_eq!(report.sequence, 5);
+        assert_eq!(resolved, genuine);
+    }
+
+    #[test]
+    fn tor_socks5h_onion_tunnel_prevents_dns_leak_and_resolves_manifest() {
+        let curator = CuratorKeypair::generate().unwrap();
+        let policy = GovernancePolicy::single_key(&curator.public_key_bytes());
+        let manifest = make_manifest(curator.ed25519_uri(), 14, 0x77, &[&curator]);
+        let body = serde_json::to_vec(&manifest).unwrap();
+
+        // Direct clearnet fetch of `.onion` MUST be refused immediately!
+        let direct_onion = TorOnionHttpTransport::direct_http(
+            "http://dlibtest77777777777777777777777777777777777777777777ad.onion/manifest.json",
+            Duration::from_secs(2),
+        );
+        let err = direct_onion.fetch_verified(&policy, None).unwrap_err();
+        assert!(err.to_string().contains("DNS leak protection"));
+
+        // 1. Spawn local HTTP origin serving the signed manifest
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let body_clone = body.clone();
+        thread::spawn(move || {
+            if let Ok((mut s, _)) = http_listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_clone.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(&body_clone);
+                let _ = s.flush();
+            }
+        });
+
+        // 2. Spawn embedded RFC 1928 SOCKS5h proxy asserting ATYP=0x03 (.onion hostname!)
+        let socks_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        let observed_host = Arc::new(Mutex::new(String::new()));
+        let observed_host_clone = Arc::clone(&observed_host);
+        thread::spawn(move || {
+            if let Ok((mut client, _)) = socks_listener.accept() {
+                let mut greet = [0u8; 3];
+                client.read_exact(&mut greet).unwrap();
+                assert_eq!(greet, [0x05, 0x01, 0x00]);
+                client.write_all(&[0x05, 0x00]).unwrap();
+
+                let mut head = [0u8; 5];
+                client.read_exact(&mut head).unwrap();
+                assert_eq!(head[0], 0x05);
+                assert_eq!(head[1], 0x01); // CONNECT
+                assert_eq!(head[3], 0x03); // ATYP = DOMAINNAME (SOCKS5h!)
+                let host_len = usize::from(head[4]);
+                let mut hbytes = vec![0u8; host_len];
+                client.read_exact(&mut hbytes).unwrap();
+                let mut pbytes = [0u8; 2];
+                client.read_exact(&mut pbytes).unwrap();
+                *observed_host_clone.lock().unwrap() = String::from_utf8(hbytes).unwrap();
+
+                // Reply success and proxy TCP bidirectionally to local HTTP origin
+                client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .unwrap();
+                let mut upstream = TcpStream::connect(http_addr).unwrap();
+                let mut c2 = client.try_clone().unwrap();
+                let mut u2 = upstream.try_clone().unwrap();
+                let t = thread::spawn(move || {
+                    let _ = std::io::copy(&mut c2, &mut u2);
+                    let _ = u2.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut upstream, &mut client);
+                let _ = client.shutdown(std::net::Shutdown::Write);
+                let _ = t.join();
+            }
+        });
+
+        let onion_host = "dlibtest77777777777777777777777777777777777777777777ad.onion";
+        let tor_transport = TorOnionHttpTransport::via_socks5h(
+            socks_addr.to_string(),
+            format!("http://{onion_host}/manifest.json"),
+            Duration::from_secs(5),
+        );
+        let (resolved, report) = tor_transport.fetch_verified(&policy, Some(14)).unwrap();
+        assert_eq!(report.sequence, 14);
+        assert_eq!(resolved, manifest);
+        assert_eq!(*observed_host.lock().unwrap(), onion_host);
+    }
+
+    #[test]
+    fn multi_transport_resolver_picks_highest_verified_and_persists_anti_rollback_watermark() {
+        let dir = tempdir().unwrap();
+        let k1 = CuratorKeypair::generate().unwrap();
+        let k2 = CuratorKeypair::generate().unwrap();
+        let policy = GovernancePolicy::threshold_quorum(
+            2,
+            vec![k1.public_key_bytes(), k2.public_key_bytes()],
+            None,
+        )
+        .unwrap();
+        let cid = policy.canonical_id().unwrap();
+
+        let wm_path = dir.path().join("watermarks.json");
+        let mut wm = AntiRollbackWatermarkStore::load_or_default(&wm_path).unwrap();
+        wm.advance(&cid, 11).unwrap();
+        wm.save_atomic(&wm_path).unwrap();
+
+        // Mirror 1: valid signature but stale rollback seq=10 (MUST be rejected!)
+        let stale_path = dir.path().join("mirror_stale.json");
+        make_manifest(cid.clone(), 10, 0x01, &[&k1, &k2])
+            .save_json(&stale_path)
+            .unwrap();
+
+        // Mirror 2: seq=99 but tampered after signing (MUST be rejected!)
+        let tampered_path = dir.path().join("mirror_tampered.json");
+        let mut tampered = make_manifest(cid.clone(), 99, 0x02, &[&k1, &k2]);
+        tampered.payload.curator_name = "Tampered".into();
+        tampered.save_json(&tampered_path).unwrap();
+
+        // Nostr relay: genuine 2-of-2 quorum seq=12
+        let genuine = make_manifest(cid.clone(), 12, 0x03, &[&k1, &k2]);
+        let ev = NostrManifestEvent::wrap_manifest(&cid, &k1, &genuine).unwrap();
+        let relay_url = spawn_local_nostr_relay(vec![ev]);
+
+        let resolver = MultiTransportResolver::new()
+            .add_file_mirror(LocalFileMirrorTransport::new(&stale_path))
+            .add_file_mirror(LocalFileMirrorTransport::new(&tampered_path))
+            .add_nostr_relay(NostrEnvelopeTransport::new(&relay_url, Duration::from_secs(5)))
+            .with_watermark_store(&wm_path);
+
+        let res = resolver.resolve(&policy, None).unwrap();
+        assert_eq!(res.winning_sequence, 12);
+        assert!(res.winning_transport.starts_with("nostr:"));
+        assert_eq!(res.manifest.as_ref(), Some(&genuine));
+
+        // Watermark store must now have persisted seq=12
+        let wm_after = AntiRollbackWatermarkStore::load_or_default(&wm_path).unwrap();
+        assert_eq!(wm_after.min_sequence_for(&cid), Some(12));
+
+        // Subsequent resolution against ONLY the stale seq=10 mirror MUST fail Unresolvable!
+        let stale_only = MultiTransportResolver::new()
+            .add_file_mirror(LocalFileMirrorTransport::new(&stale_path))
+            .with_watermark_store(&wm_path);
+        assert!(matches!(
+            stale_only.resolve(&policy, None),
+            Err(ManifestError::Unresolvable)
+        ));
+    }
+}

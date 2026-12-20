@@ -1,0 +1,612 @@
+//! Canonical signed root manifest schema, M-of-N multi-curator quorum governance,
+//! and strict anti-rollback verification.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::ManifestError;
+use crate::keygen::{verify_ed25519_strict, CuratorKeypair};
+use crate::zbase32::{format_pkarr_uri, parse_ed25519_pubkey};
+
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const MANIFEST_SIGNING_DOMAIN: &[u8] = b"decentralized-library:root-manifest:v1\0";
+
+/// Pointer to an incremental Phase 3 Tantivy delta shard published after the base index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaPointer {
+    pub shard_id: String,
+    /// BitTorrent v2 infohash (`btmh:1220<64-hex>` or 64-char hex).
+    pub bt2_infohash: String,
+    /// SHA-256 hex digest of the Phase 3 `ShardIndexManifest` JSON.
+    pub manifest_sha256: String,
+    pub published_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Cryptographic governance policy pinned by subscribers for a curator feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum GovernancePolicy {
+    /// Single Ed25519 curator key (1-of-1).
+    SingleKey {
+        /// 64-char hex, `ed25519:<hex>`, or `pk:<z-base-32>`.
+        public_key: String,
+    },
+    /// M-of-N multi-curator threshold multisig quorum (e.g. 2-of-3 or 3-of-5).
+    ThresholdQuorum {
+        /// Minimum distinct authorized signers required (`1 <= threshold <= signers.len()`).
+        threshold: usize,
+        /// Authorized Ed25519 signer public keys (`pk:...`, `ed25519:...`, or 64-hex).
+        signers: Vec<String>,
+        /// Optional dedicated Ed25519 public key used as the BEP 44 DHT slot for discovery.
+        /// Defaults to the lexicographically smallest signer key when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dht_slot_pubkey: Option<String>,
+    },
+}
+
+impl GovernancePolicy {
+    pub fn single_key(pubkey_bytes: &[u8; 32]) -> Self {
+        Self::SingleKey {
+            public_key: format!("ed25519:{}", hex::encode(pubkey_bytes)),
+        }
+    }
+
+    pub fn threshold_quorum(
+        threshold: usize,
+        signers: Vec<[u8; 32]>,
+        dht_slot_pubkey: Option<[u8; 32]>,
+    ) -> Result<Self, ManifestError> {
+        let policy = Self::ThresholdQuorum {
+            threshold,
+            signers: signers
+                .into_iter()
+                .map(|pk| format!("ed25519:{}", hex::encode(pk)))
+                .collect(),
+            dht_slot_pubkey: dht_slot_pubkey.map(|pk| format!("ed25519:{}", hex::encode(pk))),
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Validates all keys, deduplicates signer set, and enforces `1 <= threshold <= signers.len()`.
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        match self {
+            GovernancePolicy::SingleKey { public_key } => {
+                parse_ed25519_pubkey(public_key)?;
+                Ok(())
+            }
+            GovernancePolicy::ThresholdQuorum {
+                threshold,
+                signers,
+                dht_slot_pubkey,
+            } => {
+                if *threshold == 0 {
+                    return Err(ManifestError::InvalidGovernancePolicy(
+                        "quorum threshold must be >= 1".into(),
+                    ));
+                }
+                if signers.is_empty() {
+                    return Err(ManifestError::InvalidGovernancePolicy(
+                        "quorum must specify at least one signer".into(),
+                    ));
+                }
+                let mut unique = HashSet::new();
+                for s in signers {
+                    let pk = parse_ed25519_pubkey(s)?;
+                    if !unique.insert(pk) {
+                        return Err(ManifestError::InvalidGovernancePolicy(format!(
+                            "duplicate signer key {} in quorum policy",
+                            hex::encode(pk)
+                        )));
+                    }
+                }
+                if *threshold > unique.len() {
+                    return Err(ManifestError::InvalidGovernancePolicy(format!(
+                        "quorum threshold {threshold} exceeds unique signer count {}",
+                        unique.len()
+                    )));
+                }
+                if let Some(slot) = dht_slot_pubkey {
+                    parse_ed25519_pubkey(slot)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the required number of distinct authorized signatures.
+    pub fn required_threshold(&self) -> usize {
+        match self {
+            GovernancePolicy::SingleKey { .. } => 1,
+            GovernancePolicy::ThresholdQuorum { threshold, .. } => *threshold,
+        }
+    }
+
+    /// Returns all normalized 32-byte authorized signer keys (sorted deterministically).
+    pub fn normalized_signers(&self) -> Result<Vec<[u8; 32]>, ManifestError> {
+        self.validate()?;
+        let mut keys = match self {
+            GovernancePolicy::SingleKey { public_key } => vec![parse_ed25519_pubkey(public_key)?],
+            GovernancePolicy::ThresholdQuorum { signers, .. } => signers
+                .iter()
+                .map(|s| parse_ed25519_pubkey(s))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        keys.sort();
+        Ok(keys)
+    }
+
+    /// Returns the 32-byte Ed25519 public key used to address this curator's BEP 44 DHT slot.
+    pub fn dht_slot_pubkey(&self) -> Result<[u8; 32], ManifestError> {
+        self.validate()?;
+        match self {
+            GovernancePolicy::SingleKey { public_key } => parse_ed25519_pubkey(public_key),
+            GovernancePolicy::ThresholdQuorum {
+                dht_slot_pubkey: Some(slot),
+                ..
+            } => parse_ed25519_pubkey(slot),
+            GovernancePolicy::ThresholdQuorum {
+                dht_slot_pubkey: None,
+                ..
+            } => {
+                let keys = self.normalized_signers()?;
+                Ok(keys[0])
+            }
+        }
+    }
+
+    /// Canonical identifier string for this curator governance policy:
+    /// - `pk:<z-base-32>` for `SingleKey`
+    /// - `quorum:<m>-of-<n>:<first-16-hex-of-sha256>` for `ThresholdQuorum`
+    pub fn canonical_id(&self) -> Result<String, ManifestError> {
+        self.validate()?;
+        match self {
+            GovernancePolicy::SingleKey { public_key } => {
+                let pk = parse_ed25519_pubkey(public_key)?;
+                Ok(format_pkarr_uri(&pk))
+            }
+            GovernancePolicy::ThresholdQuorum { threshold, .. } => {
+                let keys = self.normalized_signers()?;
+                let mut h = Sha256::new();
+                h.update(b"decentralized-library:quorum-id:v1\0");
+                h.update((*threshold as u64).to_be_bytes());
+                for k in &keys {
+                    h.update(k);
+                }
+                let digest = hex::encode(h.finalize());
+                Ok(format!("quorum:{}-of-{}:{}", threshold, keys.len(), &digest[..32]))
+            }
+        }
+    }
+}
+
+/// Optional cryptographic key-rotation notice signed by the CURRENT quorum/key before handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRotationNotice {
+    pub next_governance: GovernancePolicy,
+    pub effective_sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Unsigned root manifest payload published by a curator or curator quorum.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootManifestPayload {
+    pub schema_version: u32,
+    /// Curator primary identifier (`ed25519:<hex>`, `pk:<zbase32>`, or `quorum:...`).
+    pub curator_pubkey: String,
+    pub curator_name: String,
+    /// Strictly monotonic anti-rollback counter (`>= 1`).
+    pub sequence: u64,
+    /// Publication Unix epoch timestamp in seconds.
+    pub timestamp: u64,
+    /// BitTorrent v2 infohash of the immutable Phase 3 Base Tantivy shard (`btmh:1220<64-hex>` or `<64-hex>`).
+    pub base_index_bt2: String,
+    /// SHA-256 hex digest of the base shard's `shard_manifest.json`.
+    pub base_manifest_sha256: String,
+    /// Ordered list (oldest -> newest) of incremental Phase 3 Delta Tantivy shards.
+    #[serde(default)]
+    pub delta_segments: Vec<DeltaPointer>,
+    /// Optional BitTorrent v2 infohash of the Phase 3 offline SQLite FTS5 + `zstd` bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_sqlite_bt2: Option<String>,
+    /// Censorship-resistant bootstrap relays & mirrors (`i2p:...`, `onion:...`, `wss://...`, `https://...`).
+    #[serde(default)]
+    pub bootstrap_relays: Vec<String>,
+    /// Optional signed handoff to a successor governance policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_rotation: Option<KeyRotationNotice>,
+}
+
+impl RootManifestPayload {
+    /// Validates structural invariants before signing or accepting a manifest.
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.schema_version != MANIFEST_SCHEMA_VERSION {
+            return Err(ManifestError::UnsupportedSchemaVersion(self.schema_version));
+        }
+        if self.sequence == 0 {
+            return Err(ManifestError::InvalidManifestField {
+                field: "sequence",
+                reason: "sequence must be >= 1".into(),
+            });
+        }
+        if self.curator_name.trim().is_empty() {
+            return Err(ManifestError::InvalidManifestField {
+                field: "curator_name",
+                reason: "curator_name cannot be empty".into(),
+            });
+        }
+        normalize_bt2_hash(&self.base_index_bt2)?;
+        parse_sha256_hex(&self.base_manifest_sha256, "base_manifest_sha256")?;
+        for delta in &self.delta_segments {
+            normalize_bt2_hash(&delta.bt2_infohash)?;
+            parse_sha256_hex(&delta.manifest_sha256, "delta_segments[].manifest_sha256")?;
+        }
+        if let Some(ref offline) = self.offline_sqlite_bt2 {
+            normalize_bt2_hash(offline)?;
+        }
+        if let Some(ref rot) = self.key_rotation {
+            rot.next_governance.validate()?;
+            if rot.effective_sequence <= self.sequence {
+                return Err(ManifestError::InvalidManifestField {
+                    field: "key_rotation.effective_sequence",
+                    reason: "effective_sequence must be strictly greater than current sequence"
+                        .into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Deterministic canonical JSON representation (lexicographically sorted keys at every object depth).
+    pub fn canonical_json_bytes(&self) -> Result<Vec<u8>, ManifestError> {
+        let value = serde_json::to_value(self)?;
+        let canonical = canonicalize_json_value(value);
+        Ok(serde_json::to_vec(&canonical)?)
+    }
+
+    /// Domain-separated canonical byte sequence signed by Ed25519 curators.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, ManifestError> {
+        let canonical = self.canonical_json_bytes()?;
+        let mut buf = Vec::with_capacity(MANIFEST_SIGNING_DOMAIN.len() + canonical.len());
+        buf.extend_from_slice(MANIFEST_SIGNING_DOMAIN);
+        buf.extend_from_slice(&canonical);
+        Ok(buf)
+    }
+
+    /// SHA-256 digest of the canonical JSON payload.
+    pub fn payload_sha256(&self) -> Result<[u8; 32], ManifestError> {
+        let bytes = self.canonical_json_bytes()?;
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        Ok(h.finalize().into())
+    }
+}
+
+/// Individual Ed25519 signature attached to a [`SignedRootManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CuratorSignature {
+    /// 64-character lowercase hex Ed25519 public key of the signer.
+    pub signer_pubkey_hex: String,
+    /// 128-character lowercase hex Ed25519 signature over `payload.canonical_signing_bytes()`.
+    pub signature_hex: String,
+}
+
+/// Outcome of cryptographically verifying a [`SignedRootManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedManifestReport {
+    pub curator_id: String,
+    pub sequence: u64,
+    pub timestamp: u64,
+    pub valid_signers: Vec<String>,
+    pub threshold_required: usize,
+    pub payload_sha256_hex: String,
+}
+
+/// Signed root manifest carrying 1 (SingleKey) or M-of-N (ThresholdQuorum) Ed25519 signatures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRootManifest {
+    pub payload: RootManifestPayload,
+    pub signatures: Vec<CuratorSignature>,
+}
+
+impl SignedRootManifest {
+    /// Creates a newly signed root manifest with an initial curator signature.
+    pub fn sign_new(
+        payload: RootManifestPayload,
+        keypair: &CuratorKeypair,
+    ) -> Result<Self, ManifestError> {
+        payload.validate()?;
+        let mut manifest = Self {
+            payload,
+            signatures: Vec::new(),
+        };
+        manifest.co_sign(keypair)?;
+        Ok(manifest)
+    }
+
+    /// Appends a distinct curator's signature to support offline M-of-N co-signing workflows.
+    pub fn co_sign(&mut self, keypair: &CuratorKeypair) -> Result<(), ManifestError> {
+        self.payload.validate()?;
+        let signer_hex = keypair.public_key_hex();
+        if self
+            .signatures
+            .iter()
+            .any(|s| s.signer_pubkey_hex.eq_ignore_ascii_case(&signer_hex))
+        {
+            return Err(ManifestError::DuplicateSigner(signer_hex));
+        }
+        let msg = self.payload.canonical_signing_bytes()?;
+        let sig = keypair.sign_bytes(&msg);
+        self.signatures.push(CuratorSignature {
+            signer_pubkey_hex: signer_hex,
+            signature_hex: hex::encode(sig),
+        });
+        Ok(())
+    }
+
+    /// Strictly verifies the manifest against a pinned [`GovernancePolicy`] and optional
+    /// anti-rollback `min_sequence` watermark.
+    ///
+    /// Security checks enforced:
+    /// 1. Payload schema and hash field integrity.
+    /// 2. Anti-rollback: `payload.sequence >= min_sequence` (when provided).
+    /// 3. Zero duplicate signers (prevents ballot-stuffing a 2-of-3 quorum with 1 key).
+    /// 4. Strict Ed25519 (`verify_strict`) over domain-separated canonical JSON for every signature.
+    /// 5. Every signature must come from an authorized signer in `policy`.
+    /// 6. Total distinct valid authorized signatures `>= policy.required_threshold()`.
+    pub fn verify(
+        &self,
+        policy: &GovernancePolicy,
+        min_sequence: Option<u64>,
+    ) -> Result<VerifiedManifestReport, ManifestError> {
+        policy.validate()?;
+        self.payload.validate()?;
+
+        if let Some(min_seq) = min_sequence {
+            if self.payload.sequence < min_seq {
+                return Err(ManifestError::RollbackDetected {
+                    received: self.payload.sequence,
+                    min_expected: min_seq,
+                });
+            }
+        }
+
+        let authorized: HashSet<[u8; 32]> = policy.normalized_signers()?.into_iter().collect();
+        let msg = self.payload.canonical_signing_bytes()?;
+        let mut seen_signers: HashSet<[u8; 32]> = HashSet::new();
+        let mut valid_signers: Vec<String> = Vec::new();
+
+        for sig_entry in &self.signatures {
+            let pk = parse_ed25519_pubkey(&sig_entry.signer_pubkey_hex)?;
+            if !seen_signers.insert(pk) {
+                return Err(ManifestError::DuplicateSigner(hex::encode(pk)));
+            }
+            if !authorized.contains(&pk) {
+                return Err(ManifestError::UnauthorizedSigner(hex::encode(pk)));
+            }
+            let sig_bytes = parse_sig_64(&sig_entry.signature_hex)?;
+            verify_ed25519_strict(&pk, &msg, &sig_bytes)?;
+            valid_signers.push(hex::encode(pk));
+        }
+
+        let required = policy.required_threshold();
+        if valid_signers.len() < required {
+            return Err(ManifestError::InsufficientQuorum {
+                valid: valid_signers.len(),
+                required,
+            });
+        }
+
+        valid_signers.sort();
+        Ok(VerifiedManifestReport {
+            curator_id: policy.canonical_id()?,
+            sequence: self.payload.sequence,
+            timestamp: self.payload.timestamp,
+            valid_signers,
+            threshold_required: required,
+            payload_sha256_hex: hex::encode(self.payload.payload_sha256()?),
+        })
+    }
+
+    pub fn save_json(&self, path: &Path) -> Result<(), ManifestError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(self)?;
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    pub fn load_json(path: &Path) -> Result<Self, ManifestError> {
+        let bytes = fs::read(path)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+/// Parses a BitTorrent v2 infohash from `btmh:1220<64-hex>` or bare `<64-hex>` into 32 raw bytes.
+pub fn normalize_bt2_hash(input: &str) -> Result<[u8; 32], ManifestError> {
+    let trimmed = input.trim();
+    let hex_part = trimmed
+        .strip_prefix("btmh:1220")
+        .or_else(|| trimmed.strip_prefix("urn:btmh:1220"))
+        .unwrap_or(trimmed);
+    parse_sha256_hex(hex_part, "bt2_infohash")
+}
+
+/// Formats a 32-byte BitTorrent v2 infohash as a canonical `btmh:1220<64-hex>` URI.
+pub fn format_bt2_uri(hash: &[u8; 32]) -> String {
+    format!("btmh:1220{}", hex::encode(hash))
+}
+
+pub fn parse_sha256_hex(input: &str, field: &'static str) -> Result<[u8; 32], ManifestError> {
+    let bytes = hex::decode(input.trim()).map_err(|e| ManifestError::InvalidManifestField {
+        field,
+        reason: format!("invalid hex: {e}"),
+    })?;
+    bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| ManifestError::InvalidManifestField {
+            field,
+            reason: format!("expected 32-byte SHA-256 digest, got {} bytes", v.len()),
+        })
+}
+
+fn parse_sig_64(sig_hex: &str) -> Result<[u8; 64], ManifestError> {
+    let bytes = hex::decode(sig_hex.trim())
+        .map_err(|e| ManifestError::InvalidSignatureEncoding(format!("invalid hex: {e}")))?;
+    bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| ManifestError::InvalidSignatureEncoding(format!(
+            "expected 64-byte Ed25519 signature, got {} bytes",
+            v.len()
+        )))
+}
+
+/// Recursively sorts all JSON object keys lexicographically so canonical signing bytes
+/// are 100% deterministic independent of `serde_json` feature flags or insertion order.
+fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<String, serde_json::Value> = map
+                .into_iter()
+                .map(|(k, v)| (k, canonicalize_json_value(v)))
+                .collect();
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonicalize_json_value).collect())
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_payload(curator_pubkey: String, sequence: u64) -> RootManifestPayload {
+        RootManifestPayload {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            curator_pubkey,
+            curator_name: "Open Science Collective".into(),
+            sequence,
+            timestamp: 1_797_724_800,
+            base_index_bt2: format!("btmh:1220{}", "ab".repeat(32)),
+            base_manifest_sha256: "cd".repeat(32),
+            delta_segments: vec![DeltaPointer {
+                shard_id: "delta-2026-w51".into(),
+                bt2_infohash: format!("btmh:1220{}", "ef".repeat(32)),
+                manifest_sha256: "12".repeat(32),
+                published_at: 1_797_724_800,
+                description: Some("Weekly open-access errata".into()),
+            }],
+            offline_sqlite_bt2: Some(format!("btmh:1220{}", "34".repeat(32))),
+            bootstrap_relays: vec![
+                "wss://relay.example.invalid".into(),
+                "onion:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion".into(),
+            ],
+            key_rotation: None,
+        }
+    }
+
+    #[test]
+    fn single_key_sign_verify_tamper_and_rollback_detection() {
+        let kp = CuratorKeypair::generate().unwrap();
+        let policy = GovernancePolicy::single_key(&kp.public_key_bytes());
+        let payload = sample_payload(kp.ed25519_uri(), 42);
+
+        let manifest = SignedRootManifest::sign_new(payload, &kp).unwrap();
+        let report = manifest.verify(&policy, Some(42)).unwrap();
+        assert_eq!(report.sequence, 42);
+        assert_eq!(report.valid_signers, vec![kp.public_key_hex()]);
+
+        // Anti-rollback: sequence 42 MUST be rejected if client already saw sequence 43!
+        let err = manifest.verify(&policy, Some(43)).unwrap_err();
+        assert!(matches!(
+            err,
+            ManifestError::RollbackDetected {
+                received: 42,
+                min_expected: 43
+            }
+        ));
+
+        // Tampering with even 1 bit of payload invalidates signature
+        let mut tampered = manifest.clone();
+        tampered.payload.curator_name = "Evil Mirror".into();
+        let err = tampered.verify(&policy, None).unwrap_err();
+        assert!(matches!(err, ManifestError::InvalidSignature { .. }));
+    }
+
+    #[test]
+    fn m_of_n_quorum_signing_enforcement_and_ballot_stuffing_rejection() {
+        let k1 = CuratorKeypair::generate().unwrap();
+        let k2 = CuratorKeypair::generate().unwrap();
+        let k3 = CuratorKeypair::generate().unwrap();
+        let rogue = CuratorKeypair::generate().unwrap();
+
+        let policy = GovernancePolicy::threshold_quorum(
+            2,
+            vec![
+                k1.public_key_bytes(),
+                k2.public_key_bytes(),
+                k3.public_key_bytes(),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let payload = sample_payload(policy.canonical_id().unwrap(), 7);
+        let mut manifest = SignedRootManifest::sign_new(payload, &k1).unwrap();
+
+        // 1-of-3 signature is insufficient for 2-of-3 quorum
+        let err = manifest.verify(&policy, None).unwrap_err();
+        assert!(matches!(
+            err,
+            ManifestError::InsufficientQuorum {
+                valid: 1,
+                required: 2
+            }
+        ));
+
+        // Duplicate signature from k1 is rejected (prevents ballot stuffing!)
+        assert!(matches!(
+            manifest.co_sign(&k1),
+            Err(ManifestError::DuplicateSigner(_))
+        ));
+        let mut stuffed = manifest.clone();
+        stuffed.signatures.push(manifest.signatures[0].clone());
+        assert!(matches!(
+            stuffed.verify(&policy, None),
+            Err(ManifestError::DuplicateSigner(_))
+        ));
+
+        // Rogue key outside policy is rejected
+        let mut with_rogue = manifest.clone();
+        with_rogue.co_sign(&rogue).unwrap();
+        assert!(matches!(
+            with_rogue.verify(&policy, None),
+            Err(ManifestError::UnauthorizedSigner(_))
+        ));
+
+        // Adding k3's co-signature satisfies 2-of-3 quorum!
+        manifest.co_sign(&k3).unwrap();
+        let report = manifest.verify(&policy, Some(1)).unwrap();
+        assert_eq!(report.threshold_required, 2);
+        assert_eq!(report.valid_signers.len(), 2);
+        assert!(report.valid_signers.contains(&k1.public_key_hex()));
+        assert!(report.valid_signers.contains(&k3.public_key_hex()));
+    }
+}

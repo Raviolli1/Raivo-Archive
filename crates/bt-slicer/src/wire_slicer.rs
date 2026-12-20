@@ -1,0 +1,593 @@
+//! Zero-metadata `BEP 3` BitTorrent v1 Peer Wire Protocol surgical piece-slicer.
+//!
+//! Unlike conventional BitTorrent clients that must first download the entire
+//! 1–4 MB `.torrent` info dictionary via `BEP 9` (`ut_metadata`), this client
+//! uses a pre-indexed [`ContainerOffsetRecord`] containing `(v1_infohash,
+//! piece_length, start_piece..=end_piece, piece_sha1_list, intra_piece_offset,
+//! byte_length)` to:
+//! 1. Complete a standard 68-byte `BEP 3` handshake directly with a swarm peer.
+//! 2. Request **only** the 16 KiB sub-blocks belonging to `[start_piece..=end_piece]`.
+//! 3. Verify every piece's `SHA-1` against `record.piece_sha1_list`.
+//! 4. Slice `[intra_piece_offset .. +byte_length]`, inflate `DEFLATE` if `.zip`,
+//!    and validate `CRC-32`, `SHA-256`, `MD5`, and `BEP 52` Merkle root.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+use archive_schema::{CompressionFlag, ContainerOffsetRecord, MultiHasher};
+use flate2::read::DeflateDecoder;
+use sha1::{Digest as _, Sha1};
+use thiserror::Error;
+use tracing::{debug, warn};
+
+const PROTOCOL_STR: &[u8; 19] = b"BitTorrent protocol";
+const BLOCK_SIZE: u32 = 16_384; // Standard 16 KiB BEP 3 request block size
+const MAX_INFLIGHT_REQUESTS: usize = 16;
+const MAX_MESSAGE_LEN: u32 = 256 * 1024; // Guard against malicious giant frames
+
+const MSG_CHOKE: u8 = 0;
+const MSG_UNCHOKE: u8 = 1;
+const MSG_INTERESTED: u8 = 2;
+const MSG_HAVE: u8 = 4;
+const MSG_BITFIELD: u8 = 5;
+const MSG_REQUEST: u8 = 6;
+const MSG_PIECE: u8 = 7;
+
+#[derive(Debug, Error)]
+pub enum WireSliceError {
+    #[error("I/O error communicating with peer {peer}: {source}")]
+    Io {
+        peer: SocketAddr,
+        #[source]
+        source: io::Error,
+    },
+    #[error("record lacks v1_infohash or piece_sha1_list required for BEP 3 wire slicing")]
+    MissingV1Metadata,
+    #[error("invalid v1_infohash hex: {0}")]
+    InvalidInfohash(String),
+    #[error("piece hash count mismatch: expected {expected} hashes for {start}..={end}, got {actual}")]
+    PieceHashCountMismatch {
+        start: u32,
+        end: u32,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("protocol error from peer {peer}: {detail}")]
+    Protocol { peer: SocketAddr, detail: String },
+    #[error("peer {peer} does not advertise any needed pieces in {start}..={end}")]
+    PeerMissingPieces {
+        peer: SocketAddr,
+        start: u32,
+        end: u32,
+    },
+    #[error("SHA-1 mismatch on piece {piece_index} from peer {peer}: expected {expected}, got {actual}")]
+    PieceSha1Mismatch {
+        peer: SocketAddr,
+        piece_index: u32,
+        expected: String,
+        actual: String,
+    },
+    #[error("CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}")]
+    Crc32Mismatch { expected: u32, actual: u32 },
+    #[error("SHA-256 mismatch: expected {expected}, got {actual}")]
+    Sha256Mismatch { expected: String, actual: String },
+    #[error("MD5 mismatch: expected {expected}, got {actual}")]
+    Md5Mismatch { expected: String, actual: String },
+    #[error("uncompressed length mismatch: expected {expected}, got {actual}")]
+    UncompressedLengthMismatch { expected: u64, actual: u64 },
+    #[error("unsupported compression flag {0:?}")]
+    UnsupportedCompression(CompressionFlag),
+    #[error("timed out fetching pieces {start}..={end}")]
+    Timeout { start: u32, end: u32 },
+    #[error("all {attempted} peer(s) failed to serve pieces {start}..={end}: {last_error}")]
+    AllPeersFailed {
+        attempted: usize,
+        start: u32,
+        end: u32,
+        last_error: String,
+    },
+}
+
+/// Verified payload and transfer telemetry produced by the zero-metadata `BEP 3` wire slicer.
+#[derive(Debug, Clone)]
+pub struct WireSliceOutcome {
+    pub bytes: Vec<u8>,
+    pub raw_piece_bytes_downloaded: u64,
+    pub pieces_fetched: usize,
+    pub peer_used: SocketAddr,
+    pub sha256_hex: String,
+    pub md5_hex: String,
+    pub bt2_merkle_root_hex: Option<String>,
+}
+
+/// Attempts to fetch strictly `[record.start_piece ..= record.end_piece]` across
+/// candidate `peers` using the zero-metadata `BEP 3` wire protocol, verifying
+/// every piece `SHA-1` and returning the extracted, decompressed, verified file.
+///
+/// `total_torrent_len` is optional; when provided, exact short-final-piece sizing
+/// is known immediately. When omitted, short final pieces are detected automatically
+/// via `SHA-1` prefix matching on block boundaries.
+pub fn slice_record_from_peers(
+    record: &ContainerOffsetRecord,
+    peers: &[SocketAddr],
+    total_torrent_len: Option<u64>,
+    timeout: Duration,
+) -> Result<WireSliceOutcome, WireSliceError> {
+    let infohash = parse_v1_infohash(record)?;
+    let expected_pieces = (record.end_piece - record.start_piece + 1) as usize;
+    if record.piece_sha1_list.len() != expected_pieces {
+        return Err(WireSliceError::PieceHashCountMismatch {
+            start: record.start_piece,
+            end: record.end_piece,
+            expected: expected_pieces,
+            actual: record.piece_sha1_list.len(),
+        });
+    }
+    if peers.is_empty() {
+        return Err(WireSliceError::AllPeersFailed {
+            attempted: 0,
+            start: record.start_piece,
+            end: record.end_piece,
+            last_error: "empty peer list".into(),
+        });
+    }
+
+    let mut last_err = String::new();
+    for &peer in peers {
+        match fetch_pieces_from_peer(peer, infohash, record, total_torrent_len, timeout) {
+            Ok((raw_pieces_buf, raw_bytes_downloaded)) => {
+                let outcome = extract_and_verify_payload(
+                    record,
+                    &raw_pieces_buf,
+                    raw_bytes_downloaded,
+                    expected_pieces,
+                    peer,
+                )?;
+                return Ok(outcome);
+            }
+            Err(err) => {
+                warn!(%peer, error = %err, "BEP 3 wire slice attempt failed; trying next peer");
+                last_err = err.to_string();
+            }
+        }
+    }
+
+    Err(WireSliceError::AllPeersFailed {
+        attempted: peers.len(),
+        start: record.start_piece,
+        end: record.end_piece,
+        last_error: last_err,
+    })
+}
+
+fn parse_v1_infohash(record: &ContainerOffsetRecord) -> Result<[u8; 20], WireSliceError> {
+    let ih_hex = record
+        .v1_infohash
+        .as_deref()
+        .ok_or(WireSliceError::MissingV1Metadata)?;
+    if record.piece_sha1_list.is_empty() {
+        return Err(WireSliceError::MissingV1Metadata);
+    }
+    let bytes = hex::decode(ih_hex).map_err(|_| WireSliceError::InvalidInfohash(ih_hex.into()))?;
+    if bytes.len() != 20 {
+        return Err(WireSliceError::InvalidInfohash(ih_hex.into()));
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+struct PieceAssembly {
+    piece_index: u32,
+    expected_sha1: [u8; 20],
+    expected_len: Option<usize>,
+    /// Minimum bytes needed inside this piece for our file slice (used for unknown-length tail detection).
+    min_needed_len: usize,
+    blocks: HashMap<u32, Vec<u8>>,
+    next_request_offset: u32,
+    verified_bytes: Option<Vec<u8>>,
+}
+
+impl PieceAssembly {
+    fn is_done(&self) -> bool {
+        self.verified_bytes.is_some()
+    }
+
+    /// Returns the next `(begin, length)` 16 KiB block request if any remain unqueued.
+    fn next_block_to_request(&mut self, piece_length: u32) -> Option<(u32, u32)> {
+        if self.is_done() {
+            return None;
+        }
+        let max_len = self.expected_len.map(|l| l as u32).unwrap_or(piece_length);
+        if self.next_request_offset >= max_len {
+            return None;
+        }
+        let begin = self.next_request_offset;
+        let len = BLOCK_SIZE.min(max_len - begin);
+        self.next_request_offset += len;
+        Some((begin, len))
+    }
+
+    /// Inserts a received block and attempts cryptographic `SHA-1` completion check.
+    fn insert_block(&mut self, begin: u32, data: Vec<u8>, peer: SocketAddr) -> Result<bool, WireSliceError> {
+        if self.is_done() {
+            return Ok(true);
+        }
+        self.blocks.insert(begin, data);
+
+        // Assemble contiguous prefix starting from offset 0.
+        let mut assembled = Vec::new();
+        let mut cursor = 0u32;
+        while let Some(chunk) = self.blocks.get(&cursor) {
+            assembled.extend_from_slice(chunk);
+            cursor += chunk.len() as u32;
+        }
+
+        if let Some(target_len) = self.expected_len {
+            if assembled.len() == target_len {
+                let actual: [u8; 20] = Sha1::digest(&assembled).into();
+                if actual != self.expected_sha1 {
+                    return Err(WireSliceError::PieceSha1Mismatch {
+                        peer,
+                        piece_index: self.piece_index,
+                        expected: hex::encode(self.expected_sha1),
+                        actual: hex::encode(actual),
+                    });
+                }
+                self.verified_bytes = Some(assembled);
+                return Ok(true);
+            }
+        } else if assembled.len() >= self.min_needed_len {
+            // Unknown-length final piece: verify SHA-1 at contiguous block boundaries.
+            let actual: [u8; 20] = Sha1::digest(&assembled).into();
+            if actual == self.expected_sha1 {
+                self.verified_bytes = Some(assembled);
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+}
+
+fn fetch_pieces_from_peer(
+    peer: SocketAddr,
+    infohash: [u8; 20],
+    record: &ContainerOffsetRecord,
+    total_torrent_len: Option<u64>,
+    timeout: Duration,
+) -> Result<(Vec<u8>, u64), WireSliceError> {
+    let deadline = Instant::now() + timeout;
+    let mut stream = TcpStream::connect_timeout(&peer, timeout.min(Duration::from_secs(5)))
+        .map_err(|source| WireSliceError::Io { peer, source })?;
+    stream
+        .set_nodelay(true)
+        .map_err(|source| WireSliceError::Io { peer, source })?;
+    let io_timeout = timeout.min(Duration::from_secs(5));
+    stream
+        .set_read_timeout(Some(io_timeout))
+        .map_err(|source| WireSliceError::Io { peer, source })?;
+    stream
+        .set_write_timeout(Some(io_timeout))
+        .map_err(|source| WireSliceError::Io { peer, source })?;
+
+    // 1. Send standard 68-byte BEP 3 handshake (zero reserved bytes -> clean BEP 3 BITFIELD).
+    let mut handshake = [0u8; 68];
+    handshake[0] = 19;
+    handshake[1..20].copy_from_slice(PROTOCOL_STR);
+    // bytes 20..28 remain 0 (pure BEP 3)
+    handshake[28..48].copy_from_slice(&infohash);
+    handshake[48..68].copy_from_slice(b"-DL0100-SLICER000001");
+    stream
+        .write_all(&handshake)
+        .map_err(|source| WireSliceError::Io { peer, source })?;
+
+    // 2. Read and validate remote handshake.
+    let mut remote_hs = [0u8; 68];
+    stream
+        .read_exact(&mut remote_hs)
+        .map_err(|source| WireSliceError::Io { peer, source })?;
+    if remote_hs[0] != 19 || &remote_hs[1..20] != PROTOCOL_STR {
+        return Err(WireSliceError::Protocol {
+            peer,
+            detail: "invalid BitTorrent protocol handshake header".into(),
+        });
+    }
+    if remote_hs[28..48] != infohash {
+        return Err(WireSliceError::Protocol {
+            peer,
+            detail: "remote peer returned mismatched v1 infohash".into(),
+        });
+    }
+
+    // 3. Express INTERESTED immediately.
+    send_frame(&mut stream, MSG_INTERESTED, &[], peer)?;
+
+    // 4. Initialize piece assemblies strictly for [start_piece..=end_piece].
+    let effective_total_len = total_torrent_len
+        .or((record.torrent_total_length > 0).then_some(record.torrent_total_length));
+    let pl = record.piece_length as u64;
+    let slice_end_global = record.global_byte_offset + record.byte_length;
+    let mut assemblies: Vec<PieceAssembly> = record
+        .piece_sha1_list
+        .iter()
+        .enumerate()
+        .map(|(idx, &expected_sha1)| {
+            let piece_index = record.start_piece + idx as u32;
+            let piece_start_global = piece_index as u64 * pl;
+            let expected_len = effective_total_len.map(|total| {
+                pl.min(total.saturating_sub(piece_start_global)) as usize
+            });
+            let min_needed_len = if piece_index == record.end_piece {
+                slice_end_global.saturating_sub(piece_start_global) as usize
+            } else {
+                record.piece_length as usize
+            };
+            // Any piece strictly before end_piece is guaranteed to be a full piece_length.
+            let final_expected_len = if piece_index < record.end_piece {
+                Some(record.piece_length as usize)
+            } else {
+                expected_len
+            };
+            PieceAssembly {
+                piece_index,
+                expected_sha1,
+                expected_len: final_expected_len,
+                min_needed_len,
+                blocks: HashMap::new(),
+                next_request_offset: 0,
+                verified_bytes: None,
+            }
+        })
+        .collect();
+
+    let mut peer_choking = true;
+    let mut peer_has_pieces: HashSet<u32> = HashSet::new();
+    let mut saw_bitfield = false;
+    let mut inflight: usize = 0;
+    let mut raw_bytes_downloaded: u64 = 0;
+
+    // 5. Message loop until every target piece passes SHA-1 verification.
+    while !assemblies.iter().all(PieceAssembly::is_done) {
+        if Instant::now() >= deadline {
+            return Err(WireSliceError::Timeout {
+                start: record.start_piece,
+                end: record.end_piece,
+            });
+        }
+
+        // Pipeline up to MAX_INFLIGHT_REQUESTS when unchoked.
+        if !peer_choking {
+            for asm in &mut assemblies {
+                while inflight < MAX_INFLIGHT_REQUESTS {
+                    if saw_bitfield && !peer_has_pieces.contains(&asm.piece_index) {
+                        break;
+                    }
+                    let Some((begin, len)) = asm.next_block_to_request(record.piece_length) else {
+                        break;
+                    };
+                    send_request(&mut stream, asm.piece_index, begin, len, peer)?;
+                    inflight += 1;
+                }
+            }
+        }
+
+        let Some((msg_id, payload)) = read_frame(&mut stream, peer)? else {
+            continue; // keep-alive
+        };
+
+        match msg_id {
+            MSG_CHOKE => {
+                peer_choking = true;
+            }
+            MSG_UNCHOKE => {
+                peer_choking = false;
+                debug!(%peer, "BEP 3 peer unchoked");
+            }
+            MSG_HAVE => {
+                if payload.len() == 4 {
+                    let idx = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    if idx >= record.start_piece && idx <= record.end_piece {
+                        peer_has_pieces.insert(idx);
+                    }
+                }
+            }
+            MSG_BITFIELD => {
+                saw_bitfield = true;
+                for p in record.start_piece..=record.end_piece {
+                    let byte_idx = (p / 8) as usize;
+                    let bit_mask = 0x80u8 >> (p % 8);
+                    if payload.get(byte_idx).map(|&b| (b & bit_mask) != 0).unwrap_or(false) {
+                        peer_has_pieces.insert(p);
+                    }
+                }
+                if (record.start_piece..=record.end_piece)
+                    .any(|p| !peer_has_pieces.contains(&p))
+                {
+                    return Err(WireSliceError::PeerMissingPieces {
+                        peer,
+                        start: record.start_piece,
+                        end: record.end_piece,
+                    });
+                }
+            }
+            MSG_PIECE => {
+                if payload.len() < 8 {
+                    return Err(WireSliceError::Protocol {
+                        peer,
+                        detail: "truncated PIECE message".into(),
+                    });
+                }
+                let piece_idx =
+                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let begin =
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let block = payload[8..].to_vec();
+                raw_bytes_downloaded += block.len() as u64;
+                inflight = inflight.saturating_sub(1);
+
+                if piece_idx >= record.start_piece && piece_idx <= record.end_piece {
+                    let slot = (piece_idx - record.start_piece) as usize;
+                    assemblies[slot].insert_block(begin, block, peer)?;
+                }
+            }
+            _ => {
+                // Ignore irrelevant messages (NOT_INTERESTED, PORT, CANCEL, etc.).
+            }
+        }
+    }
+
+    let mut combined = Vec::new();
+    for asm in assemblies {
+        combined.extend_from_slice(asm.verified_bytes.as_deref().unwrap_or(&[]));
+    }
+    Ok((combined, raw_bytes_downloaded))
+}
+
+fn send_frame(stream: &mut TcpStream, msg_id: u8, payload: &[u8], peer: SocketAddr) -> Result<(), WireSliceError> {
+    let len = (1 + payload.len()) as u32;
+    let mut header = [0u8; 5];
+    header[..4].copy_from_slice(&len.to_be_bytes());
+    header[4] = msg_id;
+    stream
+        .write_all(&header)
+        .map_err(|source| WireSliceError::Io { peer, source })?;
+    if !payload.is_empty() {
+        stream
+            .write_all(payload)
+            .map_err(|source| WireSliceError::Io { peer, source })?;
+    }
+    Ok(())
+}
+
+fn send_request(
+    stream: &mut TcpStream,
+    piece_index: u32,
+    begin: u32,
+    length: u32,
+    peer: SocketAddr,
+) -> Result<(), WireSliceError> {
+    let mut body = [0u8; 12];
+    body[0..4].copy_from_slice(&piece_index.to_be_bytes());
+    body[4..8].copy_from_slice(&begin.to_be_bytes());
+    body[8..12].copy_from_slice(&length.to_be_bytes());
+    send_frame(stream, MSG_REQUEST, &body, peer)
+}
+
+fn read_frame(stream: &mut TcpStream, peer: SocketAddr) -> Result<Option<(u8, Vec<u8>)>, WireSliceError> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|source| WireSliceError::Io { peer, source })?;
+    let len = u32::from_be_bytes(len_buf);
+    if len == 0 {
+        return Ok(None);
+    }
+    if len > MAX_MESSAGE_LEN {
+        return Err(WireSliceError::Protocol {
+            peer,
+            detail: format!("oversized BEP 3 message length {len}"),
+        });
+    }
+    let mut id_buf = [0u8; 1];
+    stream
+        .read_exact(&mut id_buf)
+        .map_err(|source| WireSliceError::Io { peer, source })?;
+    let mut payload = vec![0u8; (len - 1) as usize];
+    if !payload.is_empty() {
+        stream
+            .read_exact(&mut payload)
+            .map_err(|source| WireSliceError::Io { peer, source })?;
+    }
+    Ok(Some((id_buf[0], payload)))
+}
+
+/// Slices `[intra_piece_offset .. +byte_length]`, decompresses if needed, and
+/// cryptographically verifies `CRC-32`, `SHA-256`, and `MD5`.
+pub fn extract_and_verify_payload(
+    record: &ContainerOffsetRecord,
+    raw_pieces_buf: &[u8],
+    raw_piece_bytes_downloaded: u64,
+    pieces_fetched: usize,
+    peer_used: SocketAddr,
+) -> Result<WireSliceOutcome, WireSliceError> {
+    let slice_start = record.intra_piece_offset as usize;
+    let slice_end = slice_start + record.byte_length as usize;
+    if slice_end > raw_pieces_buf.len() {
+        return Err(WireSliceError::Protocol {
+            peer: peer_used,
+            detail: format!(
+                "sliced range {slice_start}..{slice_end} exceeds downloaded piece bytes {}",
+                raw_pieces_buf.len()
+            ),
+        });
+    }
+    let stored = &raw_pieces_buf[slice_start..slice_end];
+
+    let extracted = match record.compression_flag {
+        CompressionFlag::None => stored.to_vec(),
+        CompressionFlag::ZipDeflate => {
+            let mut dec = DeflateDecoder::new(stored);
+            let mut out = Vec::with_capacity(record.uncompressed_length as usize);
+            dec.read_to_end(&mut out)
+                .map_err(|source| WireSliceError::Io {
+                    peer: peer_used,
+                    source,
+                })?;
+            out
+        }
+        other => return Err(WireSliceError::UnsupportedCompression(other)),
+    };
+
+    if extracted.len() as u64 != record.uncompressed_length {
+        return Err(WireSliceError::UncompressedLengthMismatch {
+            expected: record.uncompressed_length,
+            actual: extracted.len() as u64,
+        });
+    }
+
+    if let Some(expected_crc) = record.crc32 {
+        let actual_crc = crc32fast::hash(&extracted);
+        if actual_crc != expected_crc {
+            return Err(WireSliceError::Crc32Mismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+            });
+        }
+    }
+
+    let mut hasher = MultiHasher::new();
+    hasher.update(&extracted);
+    let digests = hasher.finalize();
+    let sha256_hex = digests.sha256_hex();
+    let md5_hex = digests.md5_hex();
+
+    if let Some(ref exp) = record.file_sha256 {
+        if !exp.eq_ignore_ascii_case(&sha256_hex) {
+            return Err(WireSliceError::Sha256Mismatch {
+                expected: exp.clone(),
+                actual: sha256_hex,
+            });
+        }
+    }
+    if let Some(ref exp) = record.file_md5 {
+        if !exp.eq_ignore_ascii_case(&md5_hex) {
+            return Err(WireSliceError::Md5Mismatch {
+                expected: exp.clone(),
+                actual: md5_hex,
+            });
+        }
+    }
+
+    Ok(WireSliceOutcome {
+        bytes: extracted,
+        raw_piece_bytes_downloaded,
+        pieces_fetched,
+        peer_used,
+        sha256_hex,
+        md5_hex,
+        bt2_merkle_root_hex: digests.bt2_merkle_root_hex(),
+    })
+}

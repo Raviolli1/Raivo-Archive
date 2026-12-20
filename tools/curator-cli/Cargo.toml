@@ -1,0 +1,23 @@
+[package]
+name = "curator-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for serverless Ed25519 / M-of-N curator manifest signing, BEP 44 DHT / Nostr / Tor publishing & resolution, and federated multi-curator search"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+libtorrent-bridge.workspace = true
+manifest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tantivy-p2p-vfs.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+index-compiler.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "pin-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Library@Home headless auto-pinning daemon with BEP 33 DHT rarity balancing and fail-closed I2P SAM v3 / SOCKS5 / WireGuard privacy transports"
+
+[dependencies]
+container-index.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+libtorrent-bridge.workspace = true
+manifest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

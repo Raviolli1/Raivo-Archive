@@ -1,0 +1,458 @@
+import { invoke } from '@tauri-apps/api/core';
+import type {
+  AppStatusSnapshot,
+  CachedBookEntry,
+  CatalogDocument,
+  CuratorSubscription,
+  DownloadJob,
+  FederatedSearchResponse,
+  ParsedEpubBook,
+  ReaderSearchRequest,
+  ReaderSettings,
+  ReadingProgress,
+  SampleBootstrapResult,
+  WifiSyncStatus,
+} from './types';
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+// ============================================================================
+// Pure Native Tauri v2 IPC Bridge (with clean in-memory preview fallback when
+// running `vite dev` outside the native desktop/mobile shell)
+// ============================================================================
+
+let previewSettings: ReaderSettings = {
+  schema_version: 1,
+  rolling_cache_budget_bytes: 10 * 1024 * 1024 * 1024,
+  upload_rate_limit_kbps: 256,
+  download_rate_limit_kbps: 0,
+  background_seeding_enabled: true,
+  privacy_transport: {
+    mode: 'clearnet',
+    listen_interfaces: '0.0.0.0:0',
+    enable_dht: true,
+    dht_loopback_mode: false,
+  },
+  offline_sqlite_path: null,
+  wifi_sync_port: 8088,
+  wifi_sync_require_pin: true,
+};
+
+let previewWifi: WifiSyncStatus | null = null;
+const previewProgress = new Map<string, ReadingProgress>();
+let previewCurators: CuratorSubscription[] = [
+  {
+    alias: 'Open Science Collective',
+    governance: {
+      mode: 'threshold_quorum',
+      threshold: 2,
+      signers: ['ed25519:7f9a...01', 'ed25519:3c4d...02', 'ed25519:9b1e...03'],
+    },
+    trust_priority: 80,
+    enabled: true,
+    dht_salt: 'dlib:v1',
+    nostr_relays: ['wss://relay.example.invalid'],
+    mirror_urls: [],
+    last_seen_sequence: 42,
+    local_shard_dir: '/local/shards/open-science',
+  },
+  {
+    alias: 'Public Domain Classics',
+    governance: { mode: 'single_key', public_key: 'ed25519:4e2a90c188b211f0' },
+    trust_priority: 100,
+    enabled: true,
+    dht_salt: 'dlib:v1',
+    nostr_relays: [],
+    mirror_urls: [],
+    last_seen_sequence: 19,
+    local_shard_dir: '/local/shards/public-domain',
+  },
+];
+
+let previewBooks: CachedBookEntry[] = [
+  {
+    file_sha256: 'e1c0a9f27b0d4c8a293011a4f7c8b91029384756abcdef1234567890abcdef01',
+    work_cluster_id: 'W-EUCLID',
+    title: 'The Elements of Euclid (Verified Critical Edition)',
+    author: 'Euclid of Alexandria',
+    format: 'epub',
+    language: 'en',
+    year: 1847,
+    size_bytes: 418_204,
+    bt2_merkle_root: '9f8e7d6c5b4a39281716151413121110aabbccddeeff00112233445566778899',
+    v2_infohash: '9f8e7d6c5b4a39281716151413121110aabbccddeeff00112233445566778899',
+    v2_torrent_path: null,
+    file_path: '/cache/euclid.epub',
+    acquired_at: 1_797_724_800,
+    last_accessed_at: 1_797_724_900,
+    pinned_by_user: true,
+    seeding_active: true,
+    bytes_uploaded: 2_450_112,
+    source_tier: 'hot-v2',
+  },
+];
+
+const previewCatalog: CatalogDocument[] = [
+  {
+    work_cluster_id: 'W-EUCLID',
+    title: 'The Elements of Euclid (Verified Critical Edition)',
+    author: 'Euclid of Alexandria',
+    isbn13: null,
+    doi: null,
+    language: 'en',
+    format: 'epub',
+    year: 1847,
+    is_stem: true,
+    filesize: 418_204,
+    demand_score: 96,
+    file_sha256: 'e1c0a9f27b0d4c8a293011a4f7c8b91029384756abcdef1234567890abcdef01',
+    file_md5: null,
+    bt2_merkle_root: '9f8e7d6c5b4a39281716151413121110aabbccddeeff00112233445566778899',
+    v1_infohash: null,
+    v2_infohash: '9f8e7d6c5b4a39281716151413121110aabbccddeeff00112233445566778899',
+    collection_name: 'core-mathematics-v2',
+    oa_pdf_url: null,
+    retrieval_json: null,
+  },
+  {
+    work_cluster_id: 'W-DARWIN-1859',
+    title: 'On the Origin of Species',
+    author: 'Charles Darwin',
+    isbn13: null,
+    doi: null,
+    language: 'en',
+    format: 'epub',
+    year: 1859,
+    is_stem: false,
+    filesize: 612_400,
+    demand_score: 112,
+    file_sha256: 'd2a7f3194e8b5c6011223344556677889900aabbccddeeff1122334455667788',
+    file_md5: null,
+    bt2_merkle_root: '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff',
+    v1_infohash: null,
+    v2_infohash: null,
+    collection_name: 'core-natural-history-v2',
+    oa_pdf_url: null,
+    retrieval_json: null,
+  },
+  {
+    work_cluster_id: 'W-SHANNON-1948',
+    title: 'A Mathematical Theory of Communication',
+    author: 'Claude E. Shannon',
+    isbn13: null,
+    doi: '10.1002/j.1538-7305.1948.tb01338.x',
+    language: 'en',
+    format: 'pdf',
+    year: 1948,
+    is_stem: true,
+    filesize: 1_240_500,
+    demand_score: 140,
+    file_sha256: 'c3b8e4205f9a6d71223344556677889900aabbccddeeff223344556677889900',
+    file_md5: null,
+    bt2_merkle_root: '223344556677889900aabbccddeeff223344556677889900aabbccddeeff0011',
+    v1_infohash: null,
+    v2_infohash: null,
+    collection_name: 'core-stem-information-v2',
+    oa_pdf_url: null,
+    retrieval_json: null,
+  },
+];
+
+export async function getAppStatus(): Promise<AppStatusSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<AppStatusSnapshot>('get_app_status');
+  }
+  const used = previewBooks.reduce((a, b) => a + b.size_bytes, 0);
+  const uploaded = previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
+  return {
+    data_dir: '~/.local/share/org.decentralizedlibrary.reader',
+    libtorrent_version: '2.0.10.0',
+    listen_port: 48291,
+    settings: previewSettings,
+    cache: {
+      total_books: previewBooks.length,
+      pinned_books: previewBooks.filter((b) => b.pinned_by_user).length,
+      active_seeds: previewBooks.filter((b) => b.seeding_active).length,
+      used_bytes: used,
+      budget_bytes: previewSettings.rolling_cache_budget_bytes,
+      total_uploaded_bytes: uploaded,
+    },
+    subscribed_curators: previewCurators.filter((c) => c.enabled).length,
+    active_downloads: 0,
+    wifi_sync: previewWifi,
+  };
+}
+
+export async function searchCatalog(request: ReaderSearchRequest): Promise<FederatedSearchResponse> {
+  if (isTauriRuntime()) {
+    return invoke<FederatedSearchResponse>('search_catalog', { request });
+  }
+  const q = request.text.trim().toLowerCase();
+  const filtered = previewCatalog.filter((doc) => {
+    if (q && !`${doc.title} ${doc.author ?? ''}`.toLowerCase().includes(q)) return false;
+    if (request.format && doc.format.toLowerCase() !== request.format.toLowerCase()) return false;
+    if (request.language && (doc.language ?? '').toLowerCase() !== request.language.toLowerCase()) return false;
+    if (request.is_stem !== null && doc.is_stem !== request.is_stem) return false;
+    if (request.year_min !== null && (doc.year ?? 0) < request.year_min) return false;
+    if (request.year_max !== null && (doc.year ?? 9999) > request.year_max) return false;
+    return true;
+  });
+  return {
+    hits: filtered.map((doc) => ({
+      score: doc.demand_score,
+      primary_curator: doc.work_cluster_id === 'W-EUCLID' ? 'Public Domain Classics' : 'Open Science Collective',
+      primary_shard_id: 'core-base-2026',
+      primary_trust_priority: doc.work_cluster_id === 'W-EUCLID' ? 100 : 80,
+      curators_vouching:
+        doc.work_cluster_id === 'W-EUCLID'
+          ? ['Public Domain Classics', 'Open Science Collective']
+          : ['Open Science Collective'],
+      doc,
+    })),
+    curators_queried: previewCurators.length,
+    total_candidates_matched: filtered.length,
+    telemetry: {
+      chunks_requested: 4,
+      mem_cache_hits: 1,
+      disk_cache_hits: 0,
+      remote_fetches: 3,
+      remote_bytes_fetched: 393_216,
+      total_index_bytes: 1_572_864,
+    },
+  };
+}
+
+export async function listCurators(): Promise<CuratorSubscription[]> {
+  if (isTauriRuntime()) {
+    return invoke<CuratorSubscription[]>('list_curators');
+  }
+  return [...previewCurators];
+}
+
+export async function addCuratorSubscription(req: {
+  alias: string;
+  key_or_policy: string;
+  trust_priority: number;
+  local_shard_dir: string | null;
+  nostr_relays: string[];
+  mirror_urls: string[];
+}): Promise<CuratorSubscription[]> {
+  if (isTauriRuntime()) {
+    return invoke<CuratorSubscription[]>('add_curator_subscription', { req });
+  }
+  previewCurators = [
+    ...previewCurators.filter((c) => c.alias !== req.alias),
+    {
+      alias: req.alias,
+      governance: { mode: 'single_key', public_key: req.key_or_policy },
+      trust_priority: req.trust_priority,
+      enabled: true,
+      dht_salt: 'dlib:v1',
+      nostr_relays: req.nostr_relays,
+      mirror_urls: req.mirror_urls,
+      last_seen_sequence: 1,
+      local_shard_dir: req.local_shard_dir,
+    },
+  ];
+  return [...previewCurators];
+}
+
+export async function removeCuratorSubscription(aliasOrId: string): Promise<CuratorSubscription[]> {
+  if (isTauriRuntime()) {
+    return invoke<CuratorSubscription[]>('remove_curator_subscription', { aliasOrId });
+  }
+  previewCurators = previewCurators.filter((c) => c.alias !== aliasOrId);
+  return [...previewCurators];
+}
+
+export async function startDownload(doc: CatalogDocument): Promise<DownloadJob> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadJob>('start_download', {
+      request: {
+        doc,
+        hot_v2_torrent_path: null,
+        hot_peers: [],
+        cold_peers: [],
+        cold_torrent_path: null,
+      },
+    });
+  }
+  const sha = doc.file_sha256 ?? `preview-${doc.work_cluster_id}`;
+  const entry: CachedBookEntry = {
+    file_sha256: sha,
+    work_cluster_id: doc.work_cluster_id,
+    title: doc.title,
+    author: doc.author,
+    format: doc.format,
+    language: doc.language,
+    year: doc.year,
+    size_bytes: doc.filesize,
+    bt2_merkle_root: doc.bt2_merkle_root,
+    v2_infohash: doc.v2_infohash,
+    v2_torrent_path: null,
+    file_path: `/cache/${sha}.${doc.format}`,
+    acquired_at: Math.floor(Date.now() / 1000),
+    last_accessed_at: Math.floor(Date.now() / 1000),
+    pinned_by_user: false,
+    seeding_active: previewSettings.background_seeding_enabled,
+    bytes_uploaded: 0,
+    source_tier: 'hot-v2',
+  };
+  previewBooks = [entry, ...previewBooks.filter((b) => b.file_sha256 !== sha)];
+  return {
+    job_id: `dl-${Date.now()}`,
+    title: doc.title,
+    author: doc.author,
+    format: doc.format,
+    target_sha256: sha,
+    state: 'completed',
+    progress_percent: 100,
+    source_tier: 'hot-v2',
+    error: null,
+    completed_book: entry,
+    updated_at: Math.floor(Date.now() / 1000),
+  };
+}
+
+export async function listLocalLibrary(): Promise<CachedBookEntry[]> {
+  if (isTauriRuntime()) {
+    return invoke<CachedBookEntry[]>('list_local_library');
+  }
+  return [...previewBooks];
+}
+
+export async function togglePinBook(fileSha256: string, pinned: boolean): Promise<CachedBookEntry> {
+  if (isTauriRuntime()) {
+    return invoke<CachedBookEntry>('toggle_pin_book', { fileSha256, pinned });
+  }
+  previewBooks = previewBooks.map((b) =>
+    b.file_sha256 === fileSha256 ? { ...b, pinned_by_user: pinned } : b
+  );
+  return previewBooks.find((b) => b.file_sha256 === fileSha256)!;
+}
+
+export async function deleteLocalBook(fileSha256: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('delete_local_book', { fileSha256 });
+  }
+  previewBooks = previewBooks.filter((b) => b.file_sha256 !== fileSha256);
+  return true;
+}
+
+export async function importLocalBook(req: {
+  path: string;
+  title: string | null;
+  author: string | null;
+  language: string | null;
+  year: number | null;
+}): Promise<CachedBookEntry> {
+  if (isTauriRuntime()) {
+    return invoke<CachedBookEntry>('import_local_book', { req });
+  }
+  throw new Error('Local disk import requires the native Tauri v2 desktop/mobile app.');
+}
+
+export async function openEpubBook(fileSha256: string): Promise<ParsedEpubBook> {
+  if (isTauriRuntime()) {
+    return invoke<ParsedEpubBook>('open_epub_book', { fileSha256 });
+  }
+  return {
+    title: 'The Elements of Euclid (Verified Critical Edition)',
+    author: 'Euclid of Alexandria',
+    language: 'en',
+    total_words: 64,
+    chapters: [
+      {
+        index: 0,
+        id: 'ch1',
+        href: 'OEBPS/ch1.xhtml',
+        title: 'Book I: Definitions',
+        body_html:
+          '<h1>Book I: Definitions</h1><p>A point is that which has no part. A line is breadthless length. The extremities of a line are points.</p><p>A straight line is a line which lies evenly with the points on itself.</p>',
+        word_count: 34,
+      },
+      {
+        index: 1,
+        id: 'ch2',
+        href: 'OEBPS/ch2.xhtml',
+        title: 'Book I: Postulates',
+        body_html:
+          '<h1>Book I: Postulates</h1><p>Let the following be postulated: to draw a straight line from any point to any point; and to describe a circle with any centre and distance.</p>',
+        word_count: 30,
+      },
+    ],
+  };
+}
+
+export async function readPdfBase64(fileSha256: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('read_pdf_base64', { fileSha256 });
+  }
+  throw new Error('PDF binary streaming requires the native Tauri v2 backend.');
+}
+
+export async function saveReadingProgress(progress: ReadingProgress): Promise<ReadingProgress> {
+  if (isTauriRuntime()) {
+    return invoke<ReadingProgress>('save_reading_progress', { progress });
+  }
+  previewProgress.set(progress.file_sha256, progress);
+  return progress;
+}
+
+export async function getReadingProgress(fileSha256: string): Promise<ReadingProgress | null> {
+  if (isTauriRuntime()) {
+    return invoke<ReadingProgress | null>('get_reading_progress', { fileSha256 });
+  }
+  return previewProgress.get(fileSha256) ?? null;
+}
+
+export async function startWifiSync(
+  port: number | null,
+  requirePin: boolean | null
+): Promise<WifiSyncStatus> {
+  if (isTauriRuntime()) {
+    return invoke<WifiSyncStatus>('start_wifi_sync', { port, requirePin });
+  }
+  const p = port && port > 0 ? port : 8088;
+  const pin = requirePin === false ? null : '482910';
+  previewWifi = {
+    running: true,
+    bind_addr: `0.0.0.0:${p}`,
+    lan_ip: '192.168.1.42',
+    port: p,
+    portal_url: pin ? `http://192.168.1.42:${p}/?pin=${pin}` : `http://192.168.1.42:${p}/`,
+    opds_url: pin ? `http://192.168.1.42:${p}/opds?pin=${pin}` : `http://192.168.1.42:${p}/opds`,
+    pin,
+    books_available: previewBooks.length,
+  };
+  return previewWifi;
+}
+
+export async function stopWifiSync(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('stop_wifi_sync');
+  }
+  previewWifi = null;
+  return true;
+}
+
+export async function updateSettings(settings: ReaderSettings): Promise<AppStatusSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<AppStatusSnapshot>('update_settings', { settings });
+  }
+  previewSettings = settings;
+  return getAppStatus();
+}
+
+export async function seedSampleCatalog(): Promise<SampleBootstrapResult> {
+  if (isTauriRuntime()) {
+    return invoke<SampleBootstrapResult>('seed_sample_catalog');
+  }
+  return {
+    curators_added: previewCurators.length,
+    books_imported: previewBooks.length,
+    shard_dir: '/preview/sample_public_domain',
+  };
+}

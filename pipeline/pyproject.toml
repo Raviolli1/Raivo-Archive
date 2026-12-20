@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "curation-pipeline"
+version = "0.1.0"
+description = "Out-of-core DuckDB metadata ingestion, identifier canonicalization, work deduplication, and Core Library distillation pipeline."
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.1.0",
+    "pyarrow>=17.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+distill-catalog = "curation_pipeline.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/curation_pipeline"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

@@ -1,0 +1,657 @@
+//! Federated multi-curator subscriptions, cryptographic key-rotation handoff,
+//! and merged local search deduplicated by `file_sha256` across multiple Phase 3
+//! [`MultiShardSearcher`] instances.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tantivy_p2p_vfs::{
+    CatalogDocument, MultiShardSearcher, SearchQuery, TelemetrySnapshot,
+};
+
+use crate::bep44::BEP44_DEFAULT_SALT;
+use crate::error::ManifestError;
+use crate::model::{GovernancePolicy, SignedRootManifest, VerifiedManifestReport};
+
+/// Client-side subscription to an independent curator or multi-curator quorum.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuratorSubscription {
+    pub alias: String,
+    pub governance: GovernancePolicy,
+    /// Higher trust priority wins metadata tie-breaks (e.g. a Metadata Errata curator
+    /// with priority 100 overrides a raw mirror's typos for the same `file_sha256`).
+    pub trust_priority: u32,
+    pub enabled: bool,
+    #[serde(default = "default_dht_salt")]
+    pub dht_salt: String,
+    #[serde(default)]
+    pub nostr_relays: Vec<String>,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
+    #[serde(default)]
+    pub last_seen_sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_manifest: Option<SignedRootManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_shard_dir: Option<PathBuf>,
+}
+
+fn default_dht_salt() -> String {
+    BEP44_DEFAULT_SALT.to_owned()
+}
+
+impl CuratorSubscription {
+    pub fn new(
+        alias: impl Into<String>,
+        governance: GovernancePolicy,
+        trust_priority: u32,
+    ) -> Result<Self, ManifestError> {
+        governance.validate()?;
+        let alias = alias.into();
+        if alias.trim().is_empty() {
+            return Err(ManifestError::InvalidManifestField {
+                field: "alias",
+                reason: "subscription alias cannot be empty".into(),
+            });
+        }
+        Ok(Self {
+            alias,
+            governance,
+            trust_priority,
+            enabled: true,
+            dht_salt: BEP44_DEFAULT_SALT.to_owned(),
+            nostr_relays: Vec::new(),
+            mirror_urls: Vec::new(),
+            last_seen_sequence: 0,
+            latest_manifest: None,
+            local_shard_dir: None,
+        })
+    }
+
+    pub fn curator_id(&self) -> Result<String, ManifestError> {
+        self.governance.canonical_id()
+    }
+}
+
+/// Persisted client subscription registry (`subscriptions.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuratorSubscriptionStore {
+    pub schema_version: u32,
+    pub subscriptions: Vec<CuratorSubscription>,
+}
+
+impl Default for CuratorSubscriptionStore {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            subscriptions: Vec::new(),
+        }
+    }
+}
+
+impl CuratorSubscriptionStore {
+    pub fn load_or_default(path: &Path) -> Result<Self, ManifestError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read(path)?;
+        let mut store: Self = serde_json::from_slice(&raw)?;
+        if store.schema_version == 0 {
+            store.schema_version = 1;
+        }
+        Ok(store)
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ManifestError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = path.with_extension("tmp");
+        let bytes = serde_json::to_vec_pretty(self)?;
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Inserts or updates a subscription by matching `alias` or canonical curator ID.
+    pub fn upsert(&mut self, sub: CuratorSubscription) -> Result<(), ManifestError> {
+        sub.governance.validate()?;
+        let new_id = sub.curator_id()?;
+        if let Some(existing) = self.subscriptions.iter_mut().find(|s| {
+            s.alias == sub.alias
+                || s.governance
+                    .canonical_id()
+                    .map(|id| id == new_id)
+                    .unwrap_or(false)
+        }) {
+            *existing = sub;
+        } else {
+            self.subscriptions.push(sub);
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, alias_or_id: &str) -> bool {
+        let before = self.subscriptions.len();
+        self.subscriptions.retain(|s| {
+            s.alias != alias_or_id
+                && s.governance
+                    .canonical_id()
+                    .map(|id| id != alias_or_id)
+                    .unwrap_or(true)
+        });
+        self.subscriptions.len() < before
+    }
+
+    pub fn find(&self, alias_or_id: &str) -> Option<&CuratorSubscription> {
+        self.subscriptions.iter().find(|s| {
+            s.alias == alias_or_id
+                || s.governance
+                    .canonical_id()
+                    .map(|id| id == alias_or_id)
+                    .unwrap_or(false)
+        })
+    }
+
+    pub fn find_mut(&mut self, alias_or_id: &str) -> Option<&mut CuratorSubscription> {
+        self.subscriptions.iter_mut().find(|s| {
+            s.alias == alias_or_id
+                || s.governance
+                    .canonical_id()
+                    .map(|id| id == alias_or_id)
+                    .unwrap_or(false)
+        })
+    }
+
+    /// Strictly verifies `manifest` against the subscription's pinned governance policy
+    /// (supporting signed `key_rotation` handoff when previously announced by the current
+    /// quorum) and advances `last_seen_sequence` monotonically.
+    pub fn apply_verified_manifest(
+        &mut self,
+        alias_or_id: &str,
+        manifest: SignedRootManifest,
+    ) -> Result<VerifiedManifestReport, ManifestError> {
+        let sub = self.find_mut(alias_or_id).ok_or_else(|| {
+            ManifestError::InvalidManifestField {
+                field: "subscription",
+                reason: format!("unknown curator subscription '{alias_or_id}'"),
+            }
+        })?;
+        let min_seq = if sub.last_seen_sequence > 0 {
+            Some(sub.last_seen_sequence)
+        } else {
+            None
+        };
+
+        // Check if a previously verified manifest scheduled a key rotation effective at this sequence.
+        let scheduled_rotation = sub
+            .latest_manifest
+            .as_ref()
+            .and_then(|prev| prev.payload.key_rotation.as_ref())
+            .filter(|rot| manifest.payload.sequence >= rot.effective_sequence)
+            .map(|rot| rot.next_governance.clone());
+
+        let (report, rotated_to) = match manifest.verify(&sub.governance, min_seq) {
+            Ok(rep) => (rep, None),
+            Err(primary_err) => {
+                if let Some(next_gov) = scheduled_rotation {
+                    let rep = manifest.verify(&next_gov, min_seq)?;
+                    (rep, Some(next_gov))
+                } else {
+                    return Err(primary_err);
+                }
+            }
+        };
+
+        if let Some(new_gov) = rotated_to {
+            sub.governance = new_gov;
+        }
+        sub.last_seen_sequence = report.sequence;
+        sub.latest_manifest = Some(manifest);
+        Ok(report)
+    }
+}
+
+/// A search hit merged across one or more independent subscribed curators.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederatedSearchHit {
+    /// Best relevance score observed across vouching curators.
+    pub score: f64,
+    /// Alias of the winning curator supplying the canonical metadata record.
+    pub primary_curator: String,
+    /// Shard ID within the primary curator's catalog.
+    pub primary_shard_id: String,
+    /// Trust priority of the primary curator.
+    pub primary_trust_priority: u32,
+    /// All subscribed curator aliases vouching for this exact `file_sha256` (or work).
+    pub curators_vouching: Vec<String>,
+    /// Winning catalog document.
+    pub doc: CatalogDocument,
+}
+
+/// Aggregated response from [`FederatedCatalogSearcher::search`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FederatedSearchResponse {
+    pub hits: Vec<FederatedSearchHit>,
+    pub curators_queried: usize,
+    pub total_candidates_matched: usize,
+    pub telemetry: TelemetrySnapshot,
+}
+
+struct AttachedCurator {
+    alias: String,
+    trust_priority: u32,
+    searcher: MultiShardSearcher,
+}
+
+/// Executes a single search locally across multiple independent curators' Phase 3
+/// [`MultiShardSearcher`] instances and deduplicates hits by `file_sha256`.
+#[derive(Default)]
+pub struct FederatedCatalogSearcher {
+    curators: Vec<AttachedCurator>,
+}
+
+impl FederatedCatalogSearcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_curator(
+        &mut self,
+        alias: impl Into<String>,
+        trust_priority: u32,
+        searcher: MultiShardSearcher,
+    ) {
+        self.curators.push(AttachedCurator {
+            alias: alias.into(),
+            trust_priority,
+            searcher,
+        });
+    }
+
+    pub fn curator_count(&self) -> usize {
+        self.curators.len()
+    }
+
+    /// Queries every subscribed curator locally, deduplicates by normalized `file_sha256`
+    /// (falling back to `work_cluster_id` when `file_sha256` is absent), preserves all
+    /// `curators_vouching`, and lets higher `trust_priority` win metadata errata overrides.
+    pub fn search(&self, query: &SearchQuery) -> Result<FederatedSearchResponse, ManifestError> {
+        let limit = query.effective_limit();
+        let mut per_curator_query = query.clone();
+        per_curator_query.offset = 0;
+        per_curator_query.limit = (limit + query.offset).saturating_mul(2).max(50);
+
+        struct MergedEntry {
+            best_score: f64,
+            primary_curator: String,
+            primary_shard_id: String,
+            primary_trust_priority: u32,
+            vouchers: Vec<(u32, String)>,
+            doc: CatalogDocument,
+        }
+
+        let mut merged: HashMap<String, MergedEntry> = HashMap::new();
+        let mut total_candidates = 0usize;
+        let mut combined_telemetry = TelemetrySnapshot::default();
+
+        for curator in &self.curators {
+            let resp = curator.searcher.search(&per_curator_query)?;
+            total_candidates += resp.total_candidates_matched;
+            add_telemetry(&mut combined_telemetry, &resp.telemetry);
+
+            for hit in resp.hits {
+                let dedup_key = hit
+                    .doc
+                    .file_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("sha256:{}", s.to_ascii_lowercase()))
+                    .unwrap_or_else(|| format!("work:{}", hit.doc.work_cluster_id));
+
+                match merged.get_mut(&dedup_key) {
+                    Some(entry) => {
+                        if !entry.vouchers.iter().any(|(_, a)| a == &curator.alias) {
+                            entry
+                                .vouchers
+                                .push((curator.trust_priority, curator.alias.clone()));
+                        }
+                        if hit.score > entry.best_score {
+                            entry.best_score = hit.score;
+                        }
+                        // Higher trust priority (e.g. Community Metadata Errata) supplies the
+                        // winning metadata fields while preserving identical content hash!
+                        let take_metadata = curator.trust_priority > entry.primary_trust_priority
+                            || (curator.trust_priority == entry.primary_trust_priority
+                                && hit.score > entry.best_score);
+                        if take_metadata {
+                            entry.primary_curator = curator.alias.clone();
+                            entry.primary_shard_id = hit.shard_id;
+                            entry.primary_trust_priority = curator.trust_priority;
+                            entry.doc = hit.doc;
+                        }
+                    }
+                    None => {
+                        merged.insert(
+                            dedup_key,
+                            MergedEntry {
+                                best_score: hit.score,
+                                primary_curator: curator.alias.clone(),
+                                primary_shard_id: hit.shard_id,
+                                primary_trust_priority: curator.trust_priority,
+                                vouchers: vec![(curator.trust_priority, curator.alias.clone())],
+                                doc: hit.doc,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut hits: Vec<FederatedSearchHit> = merged
+            .into_values()
+            .map(|mut entry| {
+                entry
+                    .vouchers
+                    .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let curators_vouching = entry.vouchers.into_iter().map(|(_, a)| a).collect();
+                FederatedSearchHit {
+                    score: entry.best_score,
+                    primary_curator: entry.primary_curator,
+                    primary_shard_id: entry.primary_shard_id,
+                    primary_trust_priority: entry.primary_trust_priority,
+                    curators_vouching,
+                    doc: entry.doc,
+                }
+            })
+            .collect();
+
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.curators_vouching.len().cmp(&a.curators_vouching.len()))
+                .then_with(|| b.primary_trust_priority.cmp(&a.primary_trust_priority))
+                .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id))
+        });
+
+        let paged = hits.into_iter().skip(query.offset).take(limit).collect();
+
+        Ok(FederatedSearchResponse {
+            hits: paged,
+            curators_queried: self.curators.len(),
+            total_candidates_matched: total_candidates,
+            telemetry: combined_telemetry,
+        })
+    }
+}
+
+fn add_telemetry(dst: &mut TelemetrySnapshot, src: &TelemetrySnapshot) {
+    dst.chunks_requested += src.chunks_requested;
+    dst.mem_cache_hits += src.mem_cache_hits;
+    dst.disk_cache_hits += src.disk_cache_hits;
+    dst.remote_fetches += src.remote_fetches;
+    dst.remote_bytes_fetched += src.remote_bytes_fetched;
+    dst.total_index_bytes += src.total_index_bytes;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use index_compiler::{compile_tantivy_shard, ShardCompileOptions};
+    use tantivy_p2p_vfs::{ChunkedVfsDirectory, LocalChunkFetcher, ShardIndexManifest};
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::keygen::CuratorKeypair;
+    use crate::model::{KeyRotationNotice, RootManifestPayload, MANIFEST_SCHEMA_VERSION};
+
+    fn sample_doc(
+        work_id: &str,
+        title: &str,
+        author: &str,
+        file_sha256: &str,
+        demand: f64,
+    ) -> CatalogDocument {
+        CatalogDocument {
+            work_cluster_id: work_id.into(),
+            title: title.into(),
+            author: Some(author.into()),
+            isbn13: None,
+            doi: None,
+            language: Some("en".into()),
+            format: "pdf".into(),
+            year: Some(2024),
+            is_stem: true,
+            filesize: 500_000,
+            demand_score: demand,
+            file_sha256: Some(file_sha256.into()),
+            file_md5: None,
+            bt2_merkle_root: Some(file_sha256.into()),
+            v1_infohash: None,
+            v2_infohash: None,
+            collection_name: None,
+            oa_pdf_url: None,
+            retrieval_json: None,
+        }
+    }
+
+    fn open_local_shard(dir: &Path) -> MultiShardSearcher {
+        let manifest = ShardIndexManifest::from_file(&dir.join("index_manifest.json")).unwrap();
+        let fetcher = Arc::new(LocalChunkFetcher::new(dir));
+        let vfs = ChunkedVfsDirectory::new(manifest, fetcher, 64, None);
+        MultiShardSearcher::open(vfs, vec![]).unwrap()
+    }
+
+    #[test]
+    fn federated_search_deduplicates_by_file_sha256_and_honors_errata_trust_priority() {
+        let tmp = tempdir().unwrap();
+        let shared_sha = "a1".repeat(32);
+        let sci_only_sha = "b2".repeat(32);
+        let gut_only_sha = "c3".repeat(32);
+
+        // Curator 1: Open Science Collective (priority 50) — has minor author typo on shared_sha
+        let sci_dir = tmp.path().join("open_science");
+        compile_tantivy_shard(
+            &[
+                sample_doc(
+                    "W-SCI-1",
+                    "Quantum Statistical Thermodynamics",
+                    "E. T. Jaynes (OCR typo)",
+                    &shared_sha,
+                    120.0,
+                ),
+                sample_doc(
+                    "W-SCI-2",
+                    "Thermodynamics of Open Quantum Systems",
+                    "H. P. Breuer",
+                    &sci_only_sha,
+                    80.0,
+                ),
+            ],
+            &sci_dir,
+            &ShardCompileOptions {
+                shard_id: "open-science-base".into(),
+                build_torrent: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Curator 2: Community Metadata Errata (priority 100) — fixes author metadata for same file_sha256!
+        let errata_dir = tmp.path().join("metadata_errata");
+        compile_tantivy_shard(
+            &[
+                sample_doc(
+                    "W-ERRATA-1",
+                    "Quantum Statistical Thermodynamics (Verified Edition)",
+                    "Edwin Thompson Jaynes",
+                    &shared_sha,
+                    120.0,
+                ),
+                sample_doc(
+                    "W-GUT-1",
+                    "Classical Thermodynamics Reflections",
+                    "Sadi Carnot",
+                    &gut_only_sha,
+                    60.0,
+                ),
+            ],
+            &errata_dir,
+            &ShardCompileOptions {
+                shard_id: "errata-base".into(),
+                build_torrent: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut fed = FederatedCatalogSearcher::new();
+        fed.add_curator("open-science-collective", 50, open_local_shard(&sci_dir));
+        fed.add_curator("community-metadata-errata", 100, open_local_shard(&errata_dir));
+
+        let q = SearchQuery {
+            text: "thermodynamics".into(),
+            ..Default::default()
+        };
+        let resp = fed.search(&q).unwrap();
+
+        assert_eq!(resp.curators_queried, 2);
+        // 4 raw documents across 2 curators -> 3 unique `file_sha256` results!
+        assert_eq!(resp.hits.len(), 3);
+
+        let shared_hit = resp
+            .hits
+            .iter()
+            .find(|h| h.doc.file_sha256.as_deref() == Some(shared_sha.as_str()))
+            .expect("shared file_sha256 must appear exactly once");
+        assert_eq!(shared_hit.primary_curator, "community-metadata-errata");
+        assert_eq!(
+            shared_hit.doc.author.as_deref(),
+            Some("Edwin Thompson Jaynes")
+        );
+        assert_eq!(
+            shared_hit.curators_vouching,
+            vec!["community-metadata-errata", "open-science-collective"]
+        );
+    }
+
+    #[test]
+    fn subscription_store_enforces_anti_rollback_and_signed_key_rotation_handoff() {
+        let tmp = tempdir().unwrap();
+        let store_path = tmp.path().join("subscriptions.json");
+
+        let old_key = CuratorKeypair::generate().unwrap();
+        let new_k1 = CuratorKeypair::generate().unwrap();
+        let new_k2 = CuratorKeypair::generate().unwrap();
+        let new_quorum = GovernancePolicy::threshold_quorum(
+            2,
+            vec![new_k1.public_key_bytes(), new_k2.public_key_bytes()],
+            None,
+        )
+        .unwrap();
+
+        let mut store = CuratorSubscriptionStore::load_or_default(&store_path).unwrap();
+        store
+            .upsert(
+                CuratorSubscription::new(
+                    "gutenberg-mirror",
+                    GovernancePolicy::single_key(&old_key.public_key_bytes()),
+                    80,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        // Sequence 10 signed by old key announces rotation to 2-of-2 quorum effective at seq 11
+        let m10 = SignedRootManifest::sign_new(
+            RootManifestPayload {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                curator_pubkey: old_key.ed25519_uri(),
+                curator_name: "Gutenberg Mirror".into(),
+                sequence: 10,
+                timestamp: 1_797_724_810,
+                base_index_bt2: format!("btmh:1220{}", "aa".repeat(32)),
+                base_manifest_sha256: "bb".repeat(32),
+                delta_segments: vec![],
+                offline_sqlite_bt2: None,
+                bootstrap_relays: vec![],
+                key_rotation: Some(KeyRotationNotice {
+                    next_governance: new_quorum.clone(),
+                    effective_sequence: 11,
+                    reason: Some("Upgrade single key to 2-of-2 multi-curator quorum".into()),
+                }),
+            },
+            &old_key,
+        )
+        .unwrap();
+        let rep10 = store
+            .apply_verified_manifest("gutenberg-mirror", m10)
+            .unwrap();
+        assert_eq!(rep10.sequence, 10);
+
+        // Sequence 9 rollback MUST fail!
+        let m9 = SignedRootManifest::sign_new(
+            RootManifestPayload {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                curator_pubkey: old_key.ed25519_uri(),
+                curator_name: "Gutenberg Mirror".into(),
+                sequence: 9,
+                timestamp: 1_797_724_809,
+                base_index_bt2: format!("btmh:1220{}", "aa".repeat(32)),
+                base_manifest_sha256: "bb".repeat(32),
+                delta_segments: vec![],
+                offline_sqlite_bt2: None,
+                bootstrap_relays: vec![],
+                key_rotation: None,
+            },
+            &old_key,
+        )
+        .unwrap();
+        assert!(matches!(
+            store.apply_verified_manifest("gutenberg-mirror", m9),
+            Err(ManifestError::RollbackDetected {
+                received: 9,
+                min_expected: 10
+            })
+        ));
+
+        // Sequence 11 signed by the NEW 2-of-2 quorum seamlessly activates the rotated governance!
+        let mut m11 = SignedRootManifest::sign_new(
+            RootManifestPayload {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                curator_pubkey: new_quorum.canonical_id().unwrap(),
+                curator_name: "Gutenberg Mirror".into(),
+                sequence: 11,
+                timestamp: 1_797_724_811,
+                base_index_bt2: format!("btmh:1220{}", "cc".repeat(32)),
+                base_manifest_sha256: "dd".repeat(32),
+                delta_segments: vec![],
+                offline_sqlite_bt2: None,
+                bootstrap_relays: vec![],
+                key_rotation: None,
+            },
+            &new_k1,
+        )
+        .unwrap();
+        m11.co_sign(&new_k2).unwrap();
+
+        let rep11 = store
+            .apply_verified_manifest("gutenberg-mirror", m11)
+            .unwrap();
+        assert_eq!(rep11.sequence, 11);
+        assert_eq!(rep11.threshold_required, 2);
+
+        store.save_atomic(&store_path).unwrap();
+        let reloaded = CuratorSubscriptionStore::load_or_default(&store_path).unwrap();
+        let sub = reloaded.find("gutenberg-mirror").unwrap();
+        assert_eq!(sub.governance, new_quorum);
+        assert_eq!(sub.last_seen_sequence, 11);
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "tantivy-p2p-vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-backend range-fetching Tantivy Directory over content-addressed 128 KiB chunks (local, static HTTP, and live libtorrent-rasterbar P2P), multi-shard delta search, and offline SQLite FTS5 search."
+
+[dependencies]
+archive-schema.workspace = true
+container-index.workspace = true
+hex.workspace = true
+libtorrent-bridge.workspace = true
+lru.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tantivy.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

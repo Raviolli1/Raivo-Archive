@@ -1,0 +1,25 @@
+[package]
+name = "manifest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Serverless Ed25519 / M-of-N signed root manifests, BEP 44 PKARR DHT pointers, Nostr & Tor SOCKS5h mirrors, and federated multi-curator search"
+
+[dependencies]
+base64.workspace = true
+container-index.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+libtorrent-bridge.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tantivy-p2p-vfs.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+index-compiler.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "search-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase 3 CLI for compiling 128 KiB content-addressed Tantivy shards, incremental delta segments, zstd dictionary-compressed offline SQLite FTS5 bundles, and querying over local/HTTP/live P2P libtorrent-rasterbar VFS."
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+index-compiler.workspace = true
+libtorrent-bridge.workspace = true
+serde_json.workspace = true
+tantivy-p2p-vfs.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

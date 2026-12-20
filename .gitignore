@@ -1,0 +1,30 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+*.tmp
+
+# Python / DuckDB
+pipeline/.venv/
+pipeline/__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.duckdb
+*.duckdb.wal
+dist/
+build/
+*.egg-info/
+
+# Frontend / Tauri v2 build outputs
+**/node_modules/
+apps/reader-tauri/dist/
+apps/reader-tauri/src-tauri/gen/schemas/
+
+# Local runtime/data outputs
+/data/
+/work/
+/out/
+library_pin_data/
+alexandria_reader_data/
