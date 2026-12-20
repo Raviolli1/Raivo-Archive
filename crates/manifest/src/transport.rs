@@ -570,6 +570,102 @@ pub fn fetch_http_bytes(
     Ok(body)
 }
 
+/// Downloads arbitrary binary or JSON bytes over `http://` or `https://` using `reqwest`
+/// (with automatic redirect following, HTTP/2 pooling, optional `SOCKS5h` proxy, and strict
+/// `.onion` DNS-leak protection). Ideal for open-access EPUB/PDF fetches and `index_manifest.json`.
+pub fn fetch_url_bytes(
+    url: &str,
+    socks5_proxy: Option<&str>,
+    timeout: Duration,
+    max_bytes: usize,
+    accept: Option<&str>,
+) -> Result<Vec<u8>, ManifestError> {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: "expected http:// or https:// URL scheme".into(),
+        });
+    };
+
+    let host_part = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host_part.is_empty() {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: "empty host in URL".into(),
+        });
+    }
+    if host_part.ends_with(".onion") && socks5_proxy.is_none() {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: "refusing to resolve .onion host without a SOCKS5h proxy (DNS leak protection)"
+                .into(),
+        });
+    }
+
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .user_agent("raivo-archive/0.3");
+    if let Some(proxy_addr) = socks5_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy_url = if proxy_addr.contains("://") {
+            proxy_addr.to_owned()
+        } else {
+            format!("socks5h://{proxy_addr}")
+        };
+        let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: format!("invalid SOCKS5h proxy '{proxy_addr}': {e}"),
+        })?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder.build().map_err(|e| ManifestError::Transport {
+        transport: trimmed.to_owned(),
+        message: format!("failed to build HTTP client: {e}"),
+    })?;
+
+    let mut req = client.get(trimmed);
+    if let Some(acc) = accept {
+        req = req.header(reqwest::header::ACCEPT, acc);
+    }
+    let resp = req.send().map_err(|e| ManifestError::Transport {
+        transport: trimmed.to_owned(),
+        message: format!("HTTP request failed: {e}"),
+    })?;
+    if !resp.status().is_success() {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: format!("HTTP status {}", resp.status()),
+        });
+    }
+
+    let mut buf = Vec::new();
+    let mut limited = resp.take((max_bytes + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: format!("failed reading HTTP response body: {e}"),
+        })?;
+    if buf.len() > max_bytes {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: format!("HTTP payload exceeded safety cap of {max_bytes} bytes"),
+        });
+    }
+    Ok(buf)
+}
+
 /// Local/synced filesystem mirror transport (e.g. offline USB, Syncthing, or static web root).
 #[derive(Debug, Clone)]
 pub struct LocalFileMirrorTransport {

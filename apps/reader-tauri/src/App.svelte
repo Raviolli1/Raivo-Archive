@@ -5,9 +5,11 @@
     confirmImportCuratorPack,
     confirmSubscribeInvite,
     deleteLocalBook,
+    enableStarterCatalog,
     exportCuratorInvite,
     exportCuratorPack,
     getAppStatus,
+    getStarterCatalogInfo,
     importLocalBook,
     isTauriRuntime,
     listCurators,
@@ -20,6 +22,7 @@
     seedSampleCatalog,
     startDownload,
     subscribeRecommendedCurator,
+    syncCurators,
     takePendingDeepLinks,
     togglePinBook,
     updateSettings,
@@ -40,6 +43,7 @@
     FederatedSearchResponse,
     PrivacyTransport,
     ReaderSettings,
+    StarterCatalogInfo,
     WifiSyncStatus,
   } from './lib/types';
 
@@ -51,14 +55,18 @@
   let localBooks = $state<CachedBookEntry[]>([]);
   let curators = $state<CuratorSubscription[]>([]);
   let recommendedCurators = $state<DiscoveredCurator[]>([]);
+  let starterInfo = $state<StarterCatalogInfo | null>(null);
   let wifiSync = $state<WifiSyncStatus | null>(null);
 
   let notice = $state<{ kind: 'info' | 'error'; text: string } | null>(null);
   let searching = $state<boolean>(false);
+  let enablingStarter = $state<boolean>(false);
+  let syncingCurators = $state<boolean>(false);
   let downloadingSha = $state<Record<string, boolean>>({});
   let openReaderBook = $state<CachedBookEntry | null>(null);
   let showWifiModal = $state<boolean>(false);
   let searchInputEl = $state<HTMLInputElement | null>(null);
+  let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   // 1-Click Invite Link / Curator Pack confirmation flow
   let inviteOrPackInput = $state<string>('');
@@ -105,16 +113,33 @@
     new Map(localBooks.map((b) => [b.file_sha256.toLowerCase(), b]))
   );
 
+  const localByWorkId = $derived(
+    new Map(
+      localBooks
+        .filter((b) => Boolean(b.work_cluster_id))
+        .map((b) => [b.work_cluster_id!.toLowerCase(), b])
+    )
+  );
+
   const enrichedHits = $derived(
     (searchResult?.hits ?? []).map((hit) => {
       const sha = hit.doc.file_sha256?.toLowerCase() ?? '';
+      const wid = hit.doc.work_cluster_id.toLowerCase();
       return {
         hit,
-        cached: sha ? localBySha.get(sha) : undefined,
-        busy: Boolean(downloadingSha[sha || hit.doc.work_cluster_id.toLowerCase()]),
+        cached: (sha ? localBySha.get(sha) : undefined) ?? localByWorkId.get(wid),
+        busy: Boolean(downloadingSha[sha || wid]),
       };
     })
   );
+
+  function transportHint(doc: CatalogDocument): string {
+    if (doc.v2_infohash || doc.bt2_merkle_root) return 'Hot BT v2 Swarm';
+    if (doc.retrieval_json) return 'Cold v1 Piece Slice';
+    if (doc.v1_infohash) return 'Legacy BT v1 Magnet → Hot v2';
+    if (doc.oa_pdf_url) return 'Open-Access WebSeed → Hot v2';
+    return 'Swarm';
+  }
 
   const cachePercent = $derived(
     status && status.cache.budget_bytes > 0
@@ -141,21 +166,30 @@
 
   async function refreshAll() {
     try {
-      const [st, books, curs, recs] = await Promise.all([
+      const [st, books, curs, recs, starter] = await Promise.all([
         getAppStatus(),
         listLocalLibrary(),
         listCurators(),
         listRecommendedCurators(),
+        getStarterCatalogInfo(),
       ]);
       status = st;
       wifiSync = st.wifi_sync;
       localBooks = books;
       curators = curs;
       recommendedCurators = recs;
+      starterInfo = starter;
       syncSettingsForm(st.settings);
     } catch (err) {
       notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  function scheduleSearch() {
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      void runSearch();
+    }, 180);
   }
 
   async function runSearch() {
@@ -230,10 +264,66 @@
       await runSearch();
       notice = {
         kind: 'info',
-        text: `Loaded ${res.books_imported} verified public-domain works across ${res.curators_added} curators.`,
+        text: `Loaded ${res.books_imported} offline demo public-domain works across ${res.curators_added} sample curators.`,
       };
     } catch (err) {
       notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function handleEnableStarterCatalog() {
+    enablingStarter = true;
+    notice = null;
+    try {
+      const summary = await enableStarterCatalog();
+      await refreshAll();
+      activeTab = 'discover';
+      await runSearch();
+      const first = summary.results[0];
+      if (first?.synced) {
+        notice = {
+          kind: 'info',
+          text: `Connected "${first.alias}" (verified manifest seq #${first.sequence}). Search ~81,000 public-domain books & STEM papers now — unsubscribe anytime in Curators.`,
+        };
+      } else {
+        notice = {
+          kind: 'error',
+          text: first?.error ?? 'Starter catalog subscribed, but remote sync failed. Check your connection and retry Sync.',
+        };
+      }
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      enablingStarter = false;
+    }
+  }
+
+  async function handleSyncCurators() {
+    syncingCurators = true;
+    notice = null;
+    try {
+      const summary = await syncCurators();
+      await refreshAll();
+      await runSearch();
+      if (summary.failed_count === 0) {
+        notice = {
+          kind: 'info',
+          text: `Verified & synced ${summary.synced_count} curator${summary.synced_count === 1 ? '' : 's'}.`,
+        };
+      } else {
+        const failedNames = summary.results
+          .filter((r) => !r.synced)
+          .map((r) => `${r.alias} (${r.error ?? 'unreachable'})`)
+          .join('; ');
+        notice = {
+          kind: 'error',
+          text: `Synced ${summary.synced_count}, ${summary.failed_count} failed: ${failedNames}`,
+        };
+      }
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      syncingCurators = false;
     }
   }
 
@@ -496,6 +586,7 @@
   onDestroy(() => {
     window.removeEventListener('keydown', handleGlobalKey);
     unlistenDeepLinks?.();
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
   });
 </script>
 
@@ -523,7 +614,7 @@
           placeholder="Search titles, authors, ISBN, DOI across subscribed curators…"
           bind:value={queryText}
           oninput={() => {
-            if (activeTab === 'discover') void runSearch();
+            if (activeTab === 'discover') scheduleSearch();
           }}
         />
         <span class="search-shortcut">/</span>
@@ -653,16 +744,24 @@
         <div class="empty-state">
           <h2>Zero-Backend Local Search Ready</h2>
           <p>
-            Subscribe to an Ed25519 or M-of-N quorum curator shard in the Curators tab, or load the
-            built-in verified public-domain sample library to try instant faceted search, EPUB/PDF
-            reading, and KOReader Wi-Fi Sync immediately.
+            Connect the opt-in signed <strong>Public-Domain Starter Catalog</strong> (~78,000 Project
+            Gutenberg EPUBs + ~3,000 arXiv open-access STEM PDFs, 1-click removable anytime), paste a
+            community <code>raivo://</code> invite link, or load the offline 3-book demo.
           </p>
-          <div class="action-row" style="justify-content: center;">
-            <button id="bootstrap-sample-btn" class="btn btn-primary" onclick={handleBootstrapSample}>
-              Load Public-Domain Sample Catalog
+          <div class="action-row" style="justify-content: center; flex-wrap: wrap;">
+            <button
+              id="enable-starter-catalog-btn"
+              class="btn btn-primary"
+              disabled={enablingStarter}
+              onclick={() => void handleEnableStarterCatalog()}
+            >
+              {enablingStarter ? 'Verifying & Syncing…' : 'Connect Public-Domain Starter Catalog'}
+            </button>
+            <button id="bootstrap-sample-btn" class="btn btn-secondary" onclick={handleBootstrapSample}>
+              Load Offline 3-Book Demo
             </button>
             <button class="btn btn-secondary" onclick={() => (activeTab = 'curators')}>
-              Add Curator Key
+              Add Community Curator
             </button>
           </div>
         </div>
@@ -731,10 +830,10 @@
                     disabled={busy}
                     onclick={() => void handleDownload(hit.doc)}
                   >
-                    {busy ? 'Fetching from Swarm…' : '1-Click Download'}
+                    {busy ? 'Fetching…' : '1-Click Download'}
                   </button>
                   <span style="font-size: 0.78rem; color: var(--ink-muted);">
-                    {hit.doc.bt2_merkle_root ? 'Hot BT v2 / Cold Fallback' : 'Cold v1 Piece Slice'}
+                    {transportHint(hit.doc)}
                   </span>
                 {/if}
               </div>
@@ -867,13 +966,46 @@
               </label>
             </div>
             {#if curators.length > 0}
-              <button type="button" class="btn btn-secondary" onclick={() => void handleExportPack()}>
-                Export My Pack (.json)
-              </button>
+              <div class="action-row">
+                <button
+                  id="sync-curators-btn"
+                  type="button"
+                  class="btn btn-secondary"
+                  disabled={syncingCurators}
+                  onclick={() => void handleSyncCurators()}
+                >
+                  {syncingCurators ? 'Syncing…' : 'Sync Curators'}
+                </button>
+                <button type="button" class="btn btn-secondary" onclick={() => void handleExportPack()}>
+                  Export My Pack (.json)
+                </button>
+              </div>
             {/if}
           </div>
         </form>
       </section>
+
+      {#if starterInfo && !starterInfo.already_subscribed}
+        <section class="panel">
+          <h2>Public-Domain Starter Catalog (Opt-In)</h2>
+          <p class="panel-sub">
+            {starterInfo.invite.description}
+          </p>
+          <div class="meta-line" style="margin-bottom: 12px;">
+            <span class="tag tag-sage">{governanceLabel(starterInfo.invite.governance)}</span>
+            <span class="mono">{starterInfo.invite.mirror_urls[0]}</span>
+          </div>
+          <div class="action-row">
+            <button
+              class="btn btn-primary"
+              disabled={enablingStarter}
+              onclick={() => void handleEnableStarterCatalog()}
+            >
+              {enablingStarter ? 'Verifying & Syncing…' : '1-Click Subscribe to Starter Catalog'}
+            </button>
+          </div>
+        </section>
+      {/if}
 
       {#if recommendedCurators.length > 0}
         <section class="panel">

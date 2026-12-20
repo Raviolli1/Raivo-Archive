@@ -19,16 +19,20 @@ use base64::Engine as _;
 use bt_slicer::{FetchRequest, FetchTier, HybridArchiveClient};
 use libtorrent_bridge::{LibtorrentSession, SessionConfig};
 use manifest::{
-    fetch_curator_pack_from_url, parse_raivo_uri, CuratorInvite, CuratorPack, CuratorSubscription,
-    CuratorSubscriptionStore, DiscoveredCurator, FederatedCatalogSearcher, FederatedSearchHit,
-    FederatedSearchResponse, GovernancePolicy, RaivoLink, SignedRootManifest, BEP44_DEFAULT_SALT,
+    fetch_curator_pack_from_url, fetch_url_bytes, parse_raivo_uri, CuratorInvite, CuratorPack,
+    CuratorSubscription, CuratorSubscriptionStore, DiscoveredCurator, FederatedCatalogSearcher,
+    FederatedSearchHit, FederatedSearchResponse, GovernancePolicy, LibtorrentBep44Transport,
+    MultiTransportResolver, NostrEnvelopeTransport, RaivoLink, SignedRootManifest,
+    TorOnionHttpTransport, BEP44_DEFAULT_SALT,
 };
 use pin_daemon::PrivacyTransport;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tantivy_p2p_vfs::{
-    CatalogDocument, ChunkedVfsDirectory, LocalChunkFetcher, MultiShardSearcher,
+    CatalogDocument, ChunkedVfsDirectory, HttpChunkFetcher, LocalChunkFetcher, MultiShardSearcher,
     OfflineSqliteSearcher, SearchQuery, ShardIndexManifest, TelemetrySnapshot,
 };
+use tracing::{info, warn};
 
 use crate::config::ReaderSettings;
 use crate::epub::{parse_epub_file, ParsedEpubBook};
@@ -36,12 +40,42 @@ use crate::error::ReaderCoreError;
 use crate::seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
 use crate::wifi_sync::{WifiSyncServer, WifiSyncStatus};
 
+/// Maximum allowed size (`32 MiB`) for a remote `index_manifest.json`.
+const MAX_INDEX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum allowed size (`256 MiB`) for a direct open-access EPUB/PDF download.
+const MAX_OPEN_ACCESS_BOOK_BYTES: usize = 256 * 1024 * 1024;
+
 /// Summary returned after importing one or more curators from a shareable [`CuratorPack`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackImportReport {
     pub pack_name: String,
     pub curators_imported: usize,
     pub subscriptions: Vec<CuratorSubscription>,
+}
+
+/// Sync result for a single subscribed curator after manifest & index-manifest verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuratorSyncStatus {
+    pub alias: String,
+    pub curator_id: String,
+    pub synced: bool,
+    pub sequence: u64,
+    pub winning_transport: Option<String>,
+    pub manifest_sha256: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Aggregated summary returned by [`ReaderEngine::sync_curators`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuratorSyncSummary {
+    pub synced_count: usize,
+    pub failed_count: usize,
+    pub results: Vec<CuratorSyncStatus>,
+}
+
+struct CachedCuratorSearcher {
+    cache_key: String,
+    searcher: Arc<MultiShardSearcher>,
 }
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -89,7 +123,9 @@ fn default_limit() -> usize {
 pub enum DownloadState {
     Queued,
     FetchingHot,
+    FetchingMagnet,
     SlicingCold,
+    FetchingOpenAccess,
     Verifying,
     Completed,
     Failed,
@@ -135,10 +171,12 @@ pub struct ReaderEngine {
     data_dir: PathBuf,
     settings_path: PathBuf,
     subs_path: PathBuf,
+    watermarks_path: PathBuf,
     settings: Mutex<ReaderSettings>,
     session: Mutex<Arc<LibtorrentSession>>,
     cache: Mutex<RollingCacheManager>,
     subscriptions: Mutex<CuratorSubscriptionStore>,
+    shard_cache: Mutex<HashMap<String, CachedCuratorSearcher>>,
     wifi_sync: Mutex<Option<WifiSyncServer>>,
     downloads: Arc<Mutex<HashMap<String, DownloadJob>>>,
     loopback_mode: bool,
@@ -150,6 +188,7 @@ impl ReaderEngine {
         fs::create_dir_all(data_dir)?;
         let settings_path = data_dir.join("reader_settings.json");
         let subs_path = data_dir.join("subscriptions.json");
+        let watermarks_path = data_dir.join("watermarks.json");
 
         let fallback = if loopback_mode {
             ReaderSettings::loopback_defaults()
@@ -173,10 +212,12 @@ impl ReaderEngine {
             data_dir: data_dir.to_path_buf(),
             settings_path,
             subs_path,
+            watermarks_path,
             settings: Mutex::new(settings),
             session: Mutex::new(session),
             cache: Mutex::new(cache),
             subscriptions: Mutex::new(subscriptions),
+            shard_cache: Mutex::new(HashMap::new()),
             wifi_sync: Mutex::new(None),
             downloads: Arc::new(Mutex::new(HashMap::new())),
             loopback_mode,
@@ -213,7 +254,9 @@ impl ReaderEngine {
                     j.state,
                     DownloadState::Queued
                         | DownloadState::FetchingHot
+                        | DownloadState::FetchingMagnet
                         | DownloadState::SlicingCold
+                        | DownloadState::FetchingOpenAccess
                         | DownloadState::Verifying
                 )
             })
@@ -240,14 +283,19 @@ impl ReaderEngine {
     /// Updates rolling cache budget, upload rate cap, background seeding toggle, or privacy mode.
     pub fn update_settings(&self, new_settings: ReaderSettings) -> Result<AppStatusSnapshot, ReaderCoreError> {
         let mut settings_guard = self.settings.lock().unwrap();
+        let privacy_changed = settings_guard.privacy_transport != new_settings.privacy_transport;
         let need_session_rebuild = settings_guard.upload_rate_limit_kbps
             != new_settings.upload_rate_limit_kbps
             || settings_guard.download_rate_limit_kbps != new_settings.download_rate_limit_kbps
-            || settings_guard.privacy_transport != new_settings.privacy_transport;
+            || privacy_changed;
 
         new_settings.save_atomic(&self.settings_path)?;
         *settings_guard = new_settings.clone();
         drop(settings_guard);
+
+        if privacy_changed {
+            self.shard_cache.lock().unwrap().clear();
+        }
 
         if need_session_rebuild {
             let cfg = build_session_config(&new_settings, self.loopback_mode);
@@ -292,18 +340,28 @@ impl ReaderEngine {
         sub.local_shard_dir = local_shard_dir;
         sub.nostr_relays = nostr_relays;
         sub.mirror_urls = mirror_urls;
+        let cid = sub.curator_id()?;
         store.upsert(sub)?;
         if let Some(m) = verified_manifest {
             store.apply_verified_manifest(&alias, m)?;
         }
         store.save_atomic(&self.subs_path)?;
+        self.shard_cache.lock().unwrap().remove(&cid);
         Ok(store.subscriptions.clone())
     }
 
     pub fn remove_curator(&self, alias_or_id: &str) -> Result<Vec<CuratorSubscription>, ReaderCoreError> {
         let mut store = self.subscriptions.lock().unwrap();
+        let cid = store
+            .find(alias_or_id)
+            .and_then(|s| s.curator_id().ok());
         store.remove(alias_or_id);
         store.save_atomic(&self.subs_path)?;
+        if let Some(id) = cid {
+            self.shard_cache.lock().unwrap().remove(&id);
+        } else {
+            self.shard_cache.lock().unwrap().clear();
+        }
         Ok(store.subscriptions.clone())
     }
 
@@ -317,9 +375,11 @@ impl ReaderEngine {
         invite: CuratorInvite,
     ) -> Result<Vec<CuratorSubscription>, ReaderCoreError> {
         let sub = invite.to_subscription()?;
+        let cid = sub.curator_id()?;
         let mut store = self.subscriptions.lock().unwrap();
         store.upsert(sub)?;
         store.save_atomic(&self.subs_path)?;
+        self.shard_cache.lock().unwrap().remove(&cid);
         Ok(store.subscriptions.clone())
     }
 
@@ -347,6 +407,7 @@ impl ReaderEngine {
         pack.validate()?;
         let mut store = self.subscriptions.lock().unwrap();
         let mut imported = 0usize;
+        let mut invalidate_ids = Vec::new();
         for invite in &pack.curators {
             let cid = invite.canonical_id()?;
             if let Some(selected) = selected_canonical_ids {
@@ -355,9 +416,14 @@ impl ReaderEngine {
                 }
             }
             store.upsert(invite.to_subscription()?)?;
+            invalidate_ids.push(cid);
             imported += 1;
         }
         store.save_atomic(&self.subs_path)?;
+        let mut sc = self.shard_cache.lock().unwrap();
+        for id in invalidate_ids {
+            sc.remove(&id);
+        }
         Ok(PackImportReport {
             pack_name: pack.pack_name,
             curators_imported: imported,
@@ -367,10 +433,7 @@ impl ReaderEngine {
 
     /// Downloads and validates a remote [`CuratorPack`] JSON URL, respecting configured SOCKS5 proxy.
     pub fn fetch_curator_pack_url(&self, url: &str) -> Result<CuratorPack, ReaderCoreError> {
-        let socks5_proxy = match &self.settings.lock().unwrap().privacy_transport {
-            PrivacyTransport::Socks5 { host, port, .. } => Some(format!("{host}:{port}")),
-            _ => None,
-        };
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
         Ok(fetch_curator_pack_from_url(
             url,
             socks5_proxy.as_deref(),
@@ -440,8 +503,217 @@ impl ReaderEngine {
         self.subscribe_invite(invite)
     }
 
-    /// Executes a faceted search across all subscribed curators' Phase 3 Tantivy shards
-    /// (deduplicating by `file_sha256`), or falls back to the configured air-gapped offline SQLite FTS5 DB.
+    /// Synchronizes all enabled remote curator subscriptions (resolving Ed25519 / M-of-N signed
+    /// manifests via HTTP/HTTPS/Tor mirrors, Nostr relays, and Mainline DHT `BEP 44`, enforcing
+    /// persisted anti-rollback watermarks, and SHA-256-verifying remote `index_manifest.json`).
+    pub fn sync_curators(&self) -> CuratorSyncSummary {
+        let subs = self.subscriptions.lock().unwrap().subscriptions.clone();
+        let mut results = Vec::new();
+        let mut synced_count = 0usize;
+        let mut failed_count = 0usize;
+
+        for sub in subs {
+            if !sub.enabled {
+                continue;
+            }
+            if sub.local_shard_dir.as_ref().is_some_and(|d| d.join("index_manifest.json").is_file())
+                && sub.mirror_urls.is_empty()
+                && sub.nostr_relays.is_empty()
+            {
+                let cid = sub.curator_id().unwrap_or_else(|_| sub.alias.clone());
+                results.push(CuratorSyncStatus {
+                    alias: sub.alias,
+                    curator_id: cid,
+                    synced: true,
+                    sequence: sub.last_seen_sequence,
+                    winning_transport: Some("local-shard".to_owned()),
+                    manifest_sha256: sub
+                        .latest_manifest
+                        .as_ref()
+                        .map(|m| m.payload.base_manifest_sha256.clone()),
+                    error: None,
+                });
+                synced_count += 1;
+                continue;
+            }
+
+            match self.sync_curator(&sub.alias) {
+                Ok(st) => {
+                    synced_count += 1;
+                    results.push(st);
+                }
+                Err(err) => {
+                    failed_count += 1;
+                    let cid = sub.curator_id().unwrap_or_else(|_| sub.alias.clone());
+                    results.push(CuratorSyncStatus {
+                        alias: sub.alias,
+                        curator_id: cid,
+                        synced: false,
+                        sequence: sub.last_seen_sequence,
+                        winning_transport: None,
+                        manifest_sha256: None,
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        CuratorSyncSummary {
+            synced_count,
+            failed_count,
+            results,
+        }
+    }
+
+    /// Synchronizes one subscribed curator by alias or canonical ID.
+    pub fn sync_curator(&self, alias_or_id: &str) -> Result<CuratorSyncStatus, ReaderCoreError> {
+        let sub = self
+            .subscriptions
+            .lock()
+            .unwrap()
+            .find(alias_or_id)
+            .cloned()
+            .ok_or_else(|| {
+                ReaderCoreError::InvalidRequest(format!("curator '{alias_or_id}' not found"))
+            })?;
+        let curator_id = sub.curator_id()?;
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+
+        let mut resolver = MultiTransportResolver::new().with_watermark_store(&self.watermarks_path);
+
+        let mut mirror_bases: Vec<String> = Vec::new();
+        for raw_url in &sub.mirror_urls {
+            let (manifest_url, base_url) = derive_manifest_and_mirror_base(raw_url);
+            if !mirror_bases.iter().any(|u| u == &base_url) {
+                mirror_bases.push(base_url);
+            }
+            let transport = match &socks5_proxy {
+                Some(proxy) => {
+                    TorOnionHttpTransport::via_socks5h(proxy, manifest_url, Duration::from_secs(15))
+                }
+                None => TorOnionHttpTransport::direct_http(manifest_url, Duration::from_secs(15)),
+            };
+            resolver = resolver.add_http_mirror(transport);
+        }
+
+        for relay_url in &sub.nostr_relays {
+            let transport = match &socks5_proxy {
+                Some(proxy) => NostrEnvelopeTransport::with_socks5_proxy(
+                    relay_url,
+                    proxy,
+                    Duration::from_secs(10),
+                ),
+                None => NostrEnvelopeTransport::new(relay_url, Duration::from_secs(10)),
+            };
+            resolver = resolver.add_nostr_relay(transport);
+        }
+
+        // Attach BEP 44 Mainline DHT lookup when no mirrors/relays exist (or when non-loopback
+        // and no fast static mirror is configured).
+        let use_dht = !self.loopback_mode && sub.mirror_urls.is_empty();
+        if use_dht {
+            let session = Arc::clone(&self.session.lock().unwrap());
+            let salt = if sub.dht_salt.trim().is_empty() {
+                BEP44_DEFAULT_SALT.to_owned()
+            } else {
+                sub.dht_salt.clone()
+            };
+            resolver = resolver.with_dht(LibtorrentBep44Transport::new(
+                session,
+                salt,
+                Duration::from_secs(6),
+            ));
+        }
+
+        let min_seq = if sub.last_seen_sequence > 0 {
+            Some(sub.last_seen_sequence)
+        } else {
+            None
+        };
+
+        let resolution = resolver.resolve(&sub.governance, min_seq)?;
+        let Some(verified_manifest) = resolution.manifest else {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "curator '{}' resolved sequence {} over {} without a full signed root manifest",
+                sub.alias, resolution.winning_sequence, resolution.winning_transport
+            )));
+        };
+
+        let base_manifest_sha256 = verified_manifest.payload.base_manifest_sha256.clone();
+
+        // Collect any additional HTTP/HTTPS mirror bases published inside the verified manifest
+        for relay in &verified_manifest.payload.bootstrap_relays {
+            let trimmed = relay.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                let (_, base) = derive_manifest_and_mirror_base(trimmed);
+                if !mirror_bases.iter().any(|u| u == &base) {
+                    mirror_bases.push(base);
+                }
+            }
+        }
+
+        // Ensure base `index_manifest.json` (and any delta manifests) are cached & SHA-256 verified
+        let cache_dir = self.remote_shard_cache_dir(&curator_id);
+        if !mirror_bases.is_empty() {
+            ensure_verified_index_manifest(
+                &cache_dir.join("index_manifest.json"),
+                &base_manifest_sha256,
+                &mirror_bases,
+                "index_manifest.json",
+                socks5_proxy.as_deref(),
+            )?;
+
+            for delta in &verified_manifest.payload.delta_segments {
+                let rel_path = format!("deltas/{}/index_manifest.json", delta.shard_id);
+                let dest = cache_dir
+                    .join("deltas")
+                    .join(&delta.shard_id)
+                    .join("index_manifest.json");
+                if let Err(err) = ensure_verified_index_manifest(
+                    &dest,
+                    &delta.manifest_sha256,
+                    &mirror_bases,
+                    &rel_path,
+                    socks5_proxy.as_deref(),
+                ) {
+                    warn!(
+                        curator = %sub.alias,
+                        delta_id = %delta.shard_id,
+                        %err,
+                        "failed to sync optional delta shard manifest"
+                    );
+                }
+            }
+        }
+
+        {
+            let mut store = self.subscriptions.lock().unwrap();
+            store.apply_verified_manifest(&sub.alias, verified_manifest)?;
+            store.save_atomic(&self.subs_path)?;
+        }
+        self.shard_cache.lock().unwrap().remove(&curator_id);
+
+        info!(
+            curator = %sub.alias,
+            sequence = resolution.winning_sequence,
+            transport = %resolution.winning_transport,
+            "synchronized verified curator manifest"
+        );
+
+        Ok(CuratorSyncStatus {
+            alias: sub.alias,
+            curator_id,
+            synced: true,
+            sequence: resolution.winning_sequence,
+            winning_transport: Some(resolution.winning_transport),
+            manifest_sha256: Some(base_manifest_sha256),
+            error: None,
+        })
+    }
+
+    /// Executes a faceted search across all subscribed curators' Tantivy shards
+    /// (both local shards and remote HTTPS/HTTP/Tor mirrors with persistent disk + LRU caching,
+    /// deduplicating by `file_sha256`), or falls back to the configured offline SQLite FTS5 DB.
     pub fn search(&self, req: ReaderSearchRequest) -> Result<FederatedSearchResponse, ReaderCoreError> {
         let query = SearchQuery {
             text: req.text,
@@ -468,13 +740,36 @@ impl ReaderEngine {
                     continue;
                 }
             }
+
             if let Some(ref shard_dir) = sub.local_shard_dir {
                 if shard_dir.join("index_manifest.json").is_file() {
-                    let sm = ShardIndexManifest::from_file(&shard_dir.join("index_manifest.json"))?;
-                    let fetcher = Arc::new(LocalChunkFetcher::new(shard_dir));
-                    let vfs = ChunkedVfsDirectory::new(sm, fetcher, 64, None);
-                    let searcher = MultiShardSearcher::open(vfs, vec![])?;
-                    fed.add_curator(&sub.alias, sub.trust_priority, searcher);
+                    match self.open_cached_local_searcher(sub, shard_dir) {
+                        Ok(searcher) => {
+                            fed.add_shared_curator(&sub.alias, sub.trust_priority, searcher);
+                            continue;
+                        }
+                        Err(err) => {
+                            warn!(curator = %sub.alias, %err, "failed opening local curator shard");
+                        }
+                    }
+                }
+            }
+
+            if !sub.mirror_urls.is_empty()
+                || sub.latest_manifest.is_some()
+                || !sub.nostr_relays.is_empty()
+            {
+                match self.open_or_sync_remote_searcher(sub) {
+                    Ok(searcher) => {
+                        fed.add_shared_curator(&sub.alias, sub.trust_priority, searcher);
+                    }
+                    Err(err) => {
+                        warn!(
+                            curator = %sub.alias,
+                            %err,
+                            "skipping unreachable remote curator during search"
+                        );
+                    }
                 }
             }
         }
@@ -519,9 +814,208 @@ impl ReaderEngine {
         })
     }
 
-    /// Executes a 1-click book acquisition synchronously (checking Local Cache -> Hot v2 Swarm ->
-    /// Cold v1 surgical piece slice via `HybridArchiveClient` -> automatic Hot v2 promotion into
-    /// the 10 GiB rolling cache).
+    fn open_cached_local_searcher(
+        &self,
+        sub: &CuratorSubscription,
+        shard_dir: &Path,
+    ) -> Result<Arc<MultiShardSearcher>, ReaderCoreError> {
+        let curator_id = sub.curator_id()?;
+        let manifest_path = shard_dir.join("index_manifest.json");
+        let mtime = fs::metadata(&manifest_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cache_key = format!("local:{}:{mtime}", shard_dir.display());
+
+        if let Some(hit) = self.shard_cache.lock().unwrap().get(&curator_id) {
+            if hit.cache_key == cache_key {
+                return Ok(Arc::clone(&hit.searcher));
+            }
+        }
+
+        let sm = ShardIndexManifest::from_file(&manifest_path)?;
+        let fetcher = Arc::new(LocalChunkFetcher::new(shard_dir));
+        let vfs = ChunkedVfsDirectory::new(sm, fetcher, 128, None);
+        let searcher = Arc::new(MultiShardSearcher::open(vfs, vec![])?);
+        self.shard_cache.lock().unwrap().insert(
+            curator_id,
+            CachedCuratorSearcher {
+                cache_key,
+                searcher: Arc::clone(&searcher),
+            },
+        );
+        Ok(searcher)
+    }
+
+    fn open_or_sync_remote_searcher(
+        &self,
+        sub: &CuratorSubscription,
+    ) -> Result<Arc<MultiShardSearcher>, ReaderCoreError> {
+        let curator_id = sub.curator_id()?;
+        let cache_dir = self.remote_shard_cache_dir(&curator_id);
+        let manifest_path = cache_dir.join("index_manifest.json");
+
+        // Auto-sync on first query if we have no verified root manifest or index_manifest yet
+        let effective_sub = if sub.latest_manifest.is_none() || !manifest_path.is_file() {
+            self.sync_curator(&sub.alias)?;
+            self.subscriptions
+                .lock()
+                .unwrap()
+                .find(&sub.alias)
+                .cloned()
+                .ok_or_else(|| {
+                    ReaderCoreError::InvalidRequest(format!(
+                        "curator '{}' disappeared during sync",
+                        sub.alias
+                    ))
+                })?
+        } else {
+            sub.clone()
+        };
+
+        let Some(ref signed) = effective_sub.latest_manifest else {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "curator '{}' has no verified root manifest yet",
+                effective_sub.alias
+            )));
+        };
+
+        let delta_sig: String = signed
+            .payload
+            .delta_segments
+            .iter()
+            .map(|d| d.manifest_sha256.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let cache_key = format!(
+            "remote:{}:{delta_sig}",
+            signed.payload.base_manifest_sha256
+        );
+
+        if let Some(hit) = self.shard_cache.lock().unwrap().get(&curator_id) {
+            if hit.cache_key == cache_key {
+                return Ok(Arc::clone(&hit.searcher));
+            }
+        }
+
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+        let mut mirror_bases: Vec<String> = Vec::new();
+        for raw in &effective_sub.mirror_urls {
+            let (_, base) = derive_manifest_and_mirror_base(raw);
+            if !mirror_bases.iter().any(|u| u == &base) {
+                mirror_bases.push(base);
+            }
+        }
+        for relay in &signed.payload.bootstrap_relays {
+            let trimmed = relay.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                let (_, base) = derive_manifest_and_mirror_base(trimmed);
+                if !mirror_bases.iter().any(|u| u == &base) {
+                    mirror_bases.push(base);
+                }
+            }
+        }
+
+        if mirror_bases.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "curator '{}' has no HTTP/HTTPS/Tor chunk mirror URLs configured",
+                effective_sub.alias
+            )));
+        }
+
+        // Verify cached index_manifest.json matches the cryptographically signed root manifest
+        ensure_verified_index_manifest(
+            &manifest_path,
+            &signed.payload.base_manifest_sha256,
+            &mirror_bases,
+            "index_manifest.json",
+            socks5_proxy.as_deref(),
+        )?;
+
+        let base_manifest = ShardIndexManifest::from_file(&manifest_path)?;
+        let base_fetcher = Arc::new(
+            HttpChunkFetcher::with_mirrors(
+                mirror_bases.clone(),
+                socks5_proxy.as_deref(),
+                Duration::from_secs(20),
+            )
+            .map_err(|e| ReaderCoreError::InvalidRequest(e.to_string()))?,
+        );
+        let base_vfs =
+            ChunkedVfsDirectory::new(base_manifest, base_fetcher, 256, Some(cache_dir.clone()));
+
+        let mut delta_dirs = Vec::new();
+        for delta in &signed.payload.delta_segments {
+            let delta_cache_dir = cache_dir.join("deltas").join(&delta.shard_id);
+            let delta_manifest_path = delta_cache_dir.join("index_manifest.json");
+            if delta_manifest_path.is_file() {
+                if let Ok(dm) = ShardIndexManifest::from_file(&delta_manifest_path) {
+                    let delta_bases: Vec<String> = mirror_bases
+                        .iter()
+                        .map(|b| format!("{b}/deltas/{}", delta.shard_id))
+                        .collect();
+                    if let Ok(df) = HttpChunkFetcher::with_mirrors(
+                        delta_bases,
+                        socks5_proxy.as_deref(),
+                        Duration::from_secs(20),
+                    ) {
+                        delta_dirs.push(ChunkedVfsDirectory::new(
+                            dm,
+                            Arc::new(df),
+                            64,
+                            Some(delta_cache_dir),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let searcher = Arc::new(MultiShardSearcher::open(base_vfs, delta_dirs)?);
+        self.shard_cache.lock().unwrap().insert(
+            curator_id,
+            CachedCuratorSearcher {
+                cache_key,
+                searcher: Arc::clone(&searcher),
+            },
+        );
+        Ok(searcher)
+    }
+
+    fn remote_shard_cache_dir(&self, curator_id: &str) -> PathBuf {
+        let safe: String = curator_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.data_dir.join("shard_cache").join(safe)
+    }
+
+    /// Returns `Ok(Some(proxy_addr))` for SOCKS5/Tor, `Ok(None)` for Clearnet/WireGuard,
+    /// or `Err` (fail-closed) when `I2pSam` is active and clearnet HTTP/HTTPS is prohibited.
+    fn resolve_http_proxy_policy(&self) -> Result<Option<String>, ReaderCoreError> {
+        match &self.settings.lock().unwrap().privacy_transport {
+            PrivacyTransport::Clearnet { .. } | PrivacyTransport::WireGuardInterface { .. } => {
+                Ok(None)
+            }
+            PrivacyTransport::Socks5 { host, port, .. } => Ok(Some(format!("{host}:{port}"))),
+            PrivacyTransport::I2pSam { .. } => Err(ReaderCoreError::DownloadFailed(
+                "clearnet HTTP/HTTPS requests are disabled while I2P SAM privacy isolation is active"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Executes a 1-click book acquisition synchronously across all available tiers:
+    /// Local Rolling Cache -> Hot v2 `.torrent` -> Hot v2 Magnet (DHT) -> Cold v1 Surgical Piece
+    /// Slice -> Legacy v1 Magnet (DHT) -> Direct Open-Access HTTPS/WebSeed -> automatic Hot v2
+    /// promotion into the rolling cache.
     pub fn download_book_blocking(
         &self,
         req: DownloadRequest,
@@ -542,20 +1036,30 @@ impl ReaderEngine {
         };
         self.record_job(&job);
 
-        // 1. Instant local rolling-cache hit
-        if let Some(ref target_sha) = req.doc.file_sha256 {
-            if let Ok(existing) = self.cache.lock().unwrap().touch(target_sha) {
-                job.state = DownloadState::Completed;
-                job.progress_percent = 100.0;
-                job.source_tier = Some("local-cache".to_owned());
-                job.completed_book = Some(existing);
-                job.updated_at = now_unix_secs();
-                self.record_job(&job);
-                return Ok(job);
+        // 1. Instant local rolling-cache hit (by SHA-256 or work_cluster_id)
+        let cached_hit = {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(ref target_sha) = req.doc.file_sha256 {
+                cache
+                    .touch(target_sha)
+                    .ok()
+                    .or_else(|| cache.touch_by_work_cluster_id(&req.doc.work_cluster_id).ok())
+            } else {
+                cache.touch_by_work_cluster_id(&req.doc.work_cluster_id).ok()
             }
+        };
+        if let Some(existing) = cached_hit {
+            job.state = DownloadState::Completed;
+            job.progress_percent = 100.0;
+            job.source_tier = Some("local-cache".to_owned());
+            job.target_sha256 = Some(existing.file_sha256.clone());
+            job.completed_book = Some(existing);
+            job.updated_at = now_unix_secs();
+            self.record_job(&job);
+            return Ok(job);
         }
 
-        // 2. Acquire bytes via Hot BitTorrent v2 swarm or Cold v1 surgical piece slice
+        // 2. Acquire bytes via Hot BT v2, Cold v1 piece slice, legacy magnet, or open-access HTTPS
         let res = self.acquire_book_bytes(&req, &mut job);
         match res {
             Ok((bytes, tier_label)) => {
@@ -583,6 +1087,7 @@ impl ReaderEngine {
                 job.state = DownloadState::Completed;
                 job.progress_percent = 100.0;
                 job.source_tier = Some(tier_label);
+                job.target_sha256 = Some(entry.file_sha256.clone());
                 job.completed_book = Some(entry);
                 job.updated_at = now_unix_secs();
                 self.record_job(&job);
@@ -613,75 +1118,274 @@ impl ReaderEngine {
             .iter()
             .filter_map(|s| s.parse().ok())
             .collect();
+        let mut errors: Vec<String> = Vec::new();
 
-        // A. Direct Hot BitTorrent v2 swarm transfer when torrent file + peers/DHT are available
+        // Tier 1: Direct Hot BitTorrent v2 swarm transfer when local .torrent file is available
         if let Some(ref tp) = req.hot_v2_torrent_path {
             if tp.is_file() {
                 job.state = DownloadState::FetchingHot;
-                job.progress_percent = 25.0;
+                job.progress_percent = 20.0;
                 job.updated_at = now_unix_secs();
                 self.record_job(job);
 
-                let tbytes = fs::read(tp)?;
-                let dl_tmp = self.data_dir.join("tmp_downloads").join(&job.job_id);
-                fs::create_dir_all(&dl_tmp)?;
-                let session = Arc::clone(&self.session.lock().unwrap());
-                let hid = session.add_torrent_bytes(&tbytes, &dl_tmp, false, false, false)?;
-                if let Some(ref oa_url) = req.doc.oa_pdf_url {
-                    let _ = session.add_url_seed(hid, oa_url);
+                match self.download_via_local_torrent(tp, req, &hot_peers, &job.job_id) {
+                    Ok(bytes) => return Ok((bytes, "hot-v2".to_owned())),
+                    Err(err) => {
+                        warn!(%err, "local Hot v2 torrent transfer failed; trying fallbacks");
+                        errors.push(format!("hot-v2-torrent: {err}"));
+                    }
                 }
-                for peer in &hot_peers {
-                    let _ = session.connect_peer(hid, &peer.ip().to_string(), peer.port());
-                }
-                session.wait_for_seeding(hid, Duration::from_secs(15))?;
-                let _ = session.remove_torrent(hid, false);
-
-                let downloaded = find_first_regular_file(&dl_tmp)?;
-                let bytes = fs::read(&downloaded)?;
-                let _ = fs::remove_dir_all(&dl_tmp);
-                return Ok((bytes, "hot-v2".to_owned()));
             }
         }
 
-        // B. Phase 2 HybridArchiveClient (Cold v1 surgical piece slice -> Hot v2 promotion)
+        // Tier 2: Live BitTorrent v2 Magnet over Mainline DHT (when `v2_infohash` is present)
+        if let Some(ref v2_hash) = req.doc.v2_infohash {
+            if let Some(magnet) = build_v2_magnet_uri(v2_hash, req.doc.oa_pdf_url.as_deref()) {
+                let has_fallback = req.doc.retrieval_json.is_some()
+                    || req.doc.v1_infohash.is_some()
+                    || req.doc.oa_pdf_url.is_some();
+                let timeout = if has_fallback {
+                    Duration::from_secs(12)
+                } else {
+                    Duration::from_secs(30)
+                };
+
+                job.state = DownloadState::FetchingMagnet;
+                job.progress_percent = 30.0;
+                job.updated_at = now_unix_secs();
+                self.record_job(job);
+
+                match self.download_via_magnet_uri(
+                    &magnet,
+                    &hot_peers,
+                    req.doc.file_sha256.as_deref(),
+                    &req.doc.format,
+                    &format!("{}-v2", job.job_id),
+                    timeout,
+                ) {
+                    Ok(bytes) => return Ok((bytes, "hot-v2-magnet".to_owned())),
+                    Err(err) => {
+                        warn!(%err, "Hot v2 magnet transfer failed; trying fallbacks");
+                        errors.push(format!("hot-v2-magnet: {err}"));
+                    }
+                }
+            }
+        }
+
+        // Tier 3: Cold legacy v1 surgical piece slice -> Hot v2 promotion via HybridArchiveClient
         if let Some(ref ret_json) = req.doc.retrieval_json {
             if let Ok(record) = serde_json::from_str::<ContainerOffsetRecord>(ret_json) {
                 job.state = DownloadState::SlicingCold;
-                job.progress_percent = 35.0;
+                job.progress_percent = 45.0;
                 job.updated_at = now_unix_secs();
                 self.record_job(job);
 
                 let cas_dir = self.data_dir.join("slicer_cas");
                 let cfg = build_session_config(&self.settings.lock().unwrap(), self.loopback_mode);
-                let client = HybridArchiveClient::new(&cas_dir, &cfg)?;
-                let mut fetch_req = FetchRequest::from_record(record);
-                fetch_req.hot_peers = hot_peers;
-                fetch_req.cold_peers = cold_peers;
-                if let Some(ref cp) = req.cold_torrent_path {
-                    if cp.is_file() {
-                        fetch_req.cold_torrent_bytes = Some(fs::read(cp)?);
+                match HybridArchiveClient::new(&cas_dir, &cfg) {
+                    Ok(client) => {
+                        let mut fetch_req = FetchRequest::from_record(record);
+                        fetch_req.hot_peers = hot_peers.clone();
+                        fetch_req.cold_peers = cold_peers.clone();
+                        if let Some(ref cp) = req.cold_torrent_path {
+                            if cp.is_file() {
+                                fetch_req.cold_torrent_bytes = Some(fs::read(cp)?);
+                            }
+                        }
+                        if let Some(ref oa_url) = req.doc.oa_pdf_url {
+                            fetch_req.web_seeds.push(oa_url.clone());
+                        }
+                        fetch_req.hot_timeout = Duration::from_secs(8);
+                        fetch_req.cold_timeout = Duration::from_secs(15);
+
+                        match client.fetch_or_promote(&fetch_req) {
+                            Ok(fetched) => {
+                                let bytes = fs::read(&fetched.saved_path)?;
+                                let tier = match fetched.tier {
+                                    FetchTier::LocalCache => "local-cache",
+                                    FetchTier::HotSwarmV2 => "hot-v2",
+                                    FetchTier::ColdSlicedAndPromoted => "cold-v1-promoted",
+                                };
+                                return Ok((bytes, tier.to_owned()));
+                            }
+                            Err(err) => {
+                                warn!(%err, "Cold v1 surgical slice failed; trying fallbacks");
+                                errors.push(format!("cold-v1-slice: {err}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(format!("cold-v1-client: {err}"));
                     }
                 }
-                if let Some(ref oa_url) = req.doc.oa_pdf_url {
-                    fetch_req.web_seeds.push(oa_url.clone());
-                }
-                fetch_req.hot_timeout = Duration::from_secs(8);
-                fetch_req.cold_timeout = Duration::from_secs(15);
-
-                let fetched = client.fetch_or_promote(&fetch_req)?;
-                let bytes = fs::read(&fetched.saved_path)?;
-                let tier = match fetched.tier {
-                    FetchTier::LocalCache => "local-cache",
-                    FetchTier::HotSwarmV2 => "hot-v2",
-                    FetchTier::ColdSlicedAndPromoted => "cold-v1-promoted",
-                };
-                return Ok((bytes, tier.to_owned()));
             }
         }
 
-        Err(ReaderCoreError::DownloadFailed(
-            "no hot v2 torrent, cold container offset record, or cached copy available for this work".into(),
-        ))
+        // Tier 4: Existing Legacy BitTorrent v1 Magnet over Mainline DHT (auto-promoted to Hot v2!)
+        if let Some(ref v1_hash) = req.doc.v1_infohash {
+            if let Some(magnet) = build_v1_magnet_uri(v1_hash, req.doc.oa_pdf_url.as_deref()) {
+                let has_fallback = req.doc.oa_pdf_url.is_some();
+                let timeout = if has_fallback {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(30)
+                };
+
+                job.state = DownloadState::FetchingMagnet;
+                job.progress_percent = 55.0;
+                job.updated_at = now_unix_secs();
+                self.record_job(job);
+
+                let mut magnet_peers = cold_peers;
+                magnet_peers.extend(hot_peers);
+                match self.download_via_magnet_uri(
+                    &magnet,
+                    &magnet_peers,
+                    req.doc.file_sha256.as_deref(),
+                    &req.doc.format,
+                    &format!("{}-v1", job.job_id),
+                    timeout,
+                ) {
+                    Ok(bytes) => return Ok((bytes, "legacy-v1-magnet".to_owned())),
+                    Err(err) => {
+                        warn!(%err, "Legacy v1 magnet transfer failed; trying fallbacks");
+                        errors.push(format!("legacy-v1-magnet: {err}"));
+                    }
+                }
+            }
+        }
+
+        // Tier 5: Direct Open-Access HTTPS / WebSeed download (e.g. Project Gutenberg EPUB, arXiv PDF)
+        // Automatically promoted to a standalone BitTorrent v2 Hot swarm on completion!
+        if let Some(ref oa_url) = req.doc.oa_pdf_url {
+            let trimmed = oa_url.trim();
+            if !trimmed.is_empty() {
+                job.state = DownloadState::FetchingOpenAccess;
+                job.progress_percent = 65.0;
+                job.updated_at = now_unix_secs();
+                self.record_job(job);
+
+                match self.download_via_open_access_url(
+                    trimmed,
+                    req.doc.file_sha256.as_deref(),
+                    &req.doc.format,
+                ) {
+                    Ok(bytes) => return Ok((bytes, "open-access-promoted".to_owned())),
+                    Err(err) => {
+                        warn!(url = %trimmed, %err, "Open-access HTTPS download failed");
+                        errors.push(format!("open-access: {err}"));
+                    }
+                }
+            }
+        }
+
+        let detail = if errors.is_empty() {
+            "no hot v2 torrent, magnet infohash, cold container slice, open-access URL, or cached copy available for this work".to_owned()
+        } else {
+            format!("all download tiers failed ({})", errors.join("; "))
+        };
+        Err(ReaderCoreError::DownloadFailed(detail))
+    }
+
+    fn download_via_local_torrent(
+        &self,
+        tp: &Path,
+        req: &DownloadRequest,
+        hot_peers: &[SocketAddr],
+        job_id: &str,
+    ) -> Result<Vec<u8>, ReaderCoreError> {
+        let tbytes = fs::read(tp)?;
+        let dl_tmp = self.data_dir.join("tmp_downloads").join(job_id);
+        fs::create_dir_all(&dl_tmp)?;
+        let session = Arc::clone(&self.session.lock().unwrap());
+        let hid = session.add_torrent_bytes(&tbytes, &dl_tmp, false, false, false)?;
+        if let Some(ref oa_url) = req.doc.oa_pdf_url {
+            let _ = session.add_url_seed(hid, oa_url);
+        }
+        for peer in hot_peers {
+            let _ = session.connect_peer(hid, &peer.ip().to_string(), peer.port());
+        }
+        let wait_res = session.wait_for_seeding(hid, Duration::from_secs(15));
+        let _ = session.remove_torrent(hid, false);
+        if let Err(err) = wait_res {
+            let _ = fs::remove_dir_all(&dl_tmp);
+            return Err(err.into());
+        }
+        let downloaded = find_best_downloaded_file(
+            &dl_tmp,
+            req.doc.file_sha256.as_deref(),
+            &req.doc.format,
+        );
+        let bytes = match downloaded.and_then(|p| fs::read(&p).map_err(Into::into)) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dl_tmp);
+                return Err(err);
+            }
+        };
+        let _ = fs::remove_dir_all(&dl_tmp);
+        verify_optional_sha256(&bytes, req.doc.file_sha256.as_deref())?;
+        Ok(bytes)
+    }
+
+    fn download_via_magnet_uri(
+        &self,
+        magnet_uri: &str,
+        peers: &[SocketAddr],
+        expected_sha256: Option<&str>,
+        expected_format: &str,
+        sub_job_id: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ReaderCoreError> {
+        let dl_tmp = self.data_dir.join("tmp_downloads").join(sub_job_id);
+        fs::create_dir_all(&dl_tmp)?;
+        let session = Arc::clone(&self.session.lock().unwrap());
+        let hid = session.add_magnet_uri(magnet_uri, &dl_tmp, false, false)?;
+        for peer in peers {
+            let _ = session.connect_peer(hid, &peer.ip().to_string(), peer.port());
+        }
+        let wait_res = session.wait_for_seeding(hid, timeout);
+        let _ = session.remove_torrent(hid, false);
+        if let Err(err) = wait_res {
+            let _ = fs::remove_dir_all(&dl_tmp);
+            return Err(err.into());
+        }
+
+        let downloaded = find_best_downloaded_file(&dl_tmp, expected_sha256, expected_format);
+        let bytes = match downloaded.and_then(|p| fs::read(&p).map_err(Into::into)) {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dl_tmp);
+                return Err(err);
+            }
+        };
+        let _ = fs::remove_dir_all(&dl_tmp);
+        verify_optional_sha256(&bytes, expected_sha256)?;
+        Ok(bytes)
+    }
+
+    fn download_via_open_access_url(
+        &self,
+        url: &str,
+        expected_sha256: Option<&str>,
+        expected_format: &str,
+    ) -> Result<Vec<u8>, ReaderCoreError> {
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+        let bytes = fetch_url_bytes(
+            url,
+            socks5_proxy.as_deref(),
+            Duration::from_secs(45),
+            MAX_OPEN_ACCESS_BOOK_BYTES,
+            Some("*/*"),
+        )?;
+        if bytes.is_empty() {
+            return Err(ReaderCoreError::DownloadFailed(format!(
+                "open-access URL '{url}' returned an empty response"
+            )));
+        }
+        verify_optional_sha256(&bytes, expected_sha256)?;
+        validate_book_magic_header(&bytes, expected_format, url)?;
+        Ok(bytes)
     }
 
     /// Imports a local `.epub` or `.pdf` file directly into the rolling cache & Hot v2 seeder.
@@ -871,22 +1575,239 @@ fn fallback_title_from_path(path: &Path) -> String {
         .replace(['_', '-'], " ")
 }
 
-fn find_first_regular_file(dir: &Path) -> Result<PathBuf, ReaderCoreError> {
-    for entry in fs::read_dir(dir)? {
-        let p = entry?.path();
-        if p.is_file() {
-            return Ok(p);
-        }
-        if p.is_dir() {
-            if let Ok(found) = find_first_regular_file(&p) {
-                return Ok(found);
+fn derive_manifest_and_mirror_base(raw_url: &str) -> (String, String) {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    if trimmed.to_ascii_lowercase().ends_with(".json") {
+        let base = trimmed
+            .rsplit_once('/')
+            .map(|(prefix, _)| prefix.to_owned())
+            .unwrap_or_else(|| trimmed.to_owned());
+        (trimmed.to_owned(), base)
+    } else {
+        (format!("{trimmed}/root_manifest.json"), trimmed.to_owned())
+    }
+}
+
+fn ensure_verified_index_manifest(
+    dest_path: &Path,
+    expected_sha256: &str,
+    mirror_bases: &[String],
+    rel_path: &str,
+    socks5_proxy: Option<&str>,
+) -> Result<(), ReaderCoreError> {
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if dest_path.is_file() {
+        if let Ok(existing) = fs::read(dest_path) {
+            let actual = hex::encode(Sha256::digest(&existing));
+            if actual == expected {
+                return Ok(());
             }
         }
     }
-    Err(ReaderCoreError::DownloadFailed(format!(
-        "no downloaded file found under {}",
-        dir.display()
-    )))
+
+    let mut last_err = None;
+    for base in mirror_bases {
+        let url = format!("{}/{}", base.trim_end_matches('/'), rel_path.trim_start_matches('/'));
+        match fetch_url_bytes(
+            &url,
+            socks5_proxy,
+            Duration::from_secs(20),
+            MAX_INDEX_MANIFEST_BYTES,
+            Some("application/json"),
+        ) {
+            Ok(bytes) => {
+                let actual = hex::encode(Sha256::digest(&bytes));
+                if actual != expected {
+                    warn!(
+                        url = %url,
+                        expected = %expected,
+                        actual = %actual,
+                        "mirror served index_manifest.json with mismatched SHA-256; rejecting"
+                    );
+                    last_err = Some(ReaderCoreError::InvalidRequest(format!(
+                        "index_manifest.json SHA-256 mismatch from '{url}': expected {expected}, got {actual}"
+                    )));
+                    continue;
+                }
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let tmp = dest_path.with_extension("json.tmp");
+                fs::write(&tmp, &bytes)?;
+                fs::rename(&tmp, dest_path)?;
+                return Ok(());
+            }
+            Err(err) => {
+                warn!(url = %url, %err, "failed downloading remote index_manifest.json");
+                last_err = Some(err.into());
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        ReaderCoreError::InvalidRequest(format!(
+            "could not download verified '{rel_path}' from any mirror"
+        ))
+    }))
+}
+
+fn build_v2_magnet_uri(raw: &str, oa_web_seed: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut uri = if trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+        trimmed.to_owned()
+    } else {
+        let hex_hash = trimmed
+            .strip_prefix("urn:btmh:1220")
+            .or_else(|| trimmed.strip_prefix("btmh:1220"))
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        if hex_hash.len() != 64 || !hex_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        format!("magnet:?xt=urn:btmh:1220{hex_hash}")
+    };
+    if let Some(ws) = oa_web_seed.map(str::trim).filter(|s| !s.is_empty()) {
+        uri.push_str("&ws=");
+        uri.push_str(&percent_encode_query_value(ws));
+    }
+    Some(uri)
+}
+
+fn build_v1_magnet_uri(raw: &str, oa_web_seed: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut uri = if trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+        trimmed.to_owned()
+    } else {
+        let hex_hash = trimmed
+            .strip_prefix("urn:btih:")
+            .or_else(|| trimmed.strip_prefix("btih:"))
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        if hex_hash.len() != 40 || !hex_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        format!("magnet:?xt=urn:btih:{hex_hash}")
+    };
+    if let Some(ws) = oa_web_seed.map(str::trim).filter(|s| !s.is_empty()) {
+        uri.push_str("&ws=");
+        uri.push_str(&percent_encode_query_value(ws));
+    }
+    Some(uri)
+}
+
+fn percent_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn verify_optional_sha256(bytes: &[u8], expected_sha256: Option<&str>) -> Result<(), ReaderCoreError> {
+    if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = hex::encode(Sha256::digest(bytes));
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(ReaderCoreError::DownloadFailed(format!(
+                "SHA-256 verification failed: expected {expected}, got {actual}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_book_magic_header(
+    bytes: &[u8],
+    expected_format: &str,
+    url: &str,
+) -> Result<(), ReaderCoreError> {
+    let fmt = expected_format.trim().to_ascii_lowercase();
+    if fmt == "pdf" && !bytes.starts_with(b"%PDF-") {
+        return Err(ReaderCoreError::DownloadFailed(format!(
+            "open-access URL '{url}' did not return a valid PDF document"
+        )));
+    }
+    if fmt == "epub" && !bytes.starts_with(b"PK\x03\x04") {
+        return Err(ReaderCoreError::DownloadFailed(format!(
+            "open-access URL '{url}' did not return a valid EPUB archive"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_regular_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ReaderCoreError> {
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.is_file() {
+            out.push(p);
+        } else if p.is_dir() {
+            collect_regular_files(&p, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn find_best_downloaded_file(
+    dir: &Path,
+    expected_sha256: Option<&str>,
+    expected_format: &str,
+) -> Result<PathBuf, ReaderCoreError> {
+    let mut files = Vec::new();
+    collect_regular_files(dir, &mut files)?;
+    if files.is_empty() {
+        return Err(ReaderCoreError::DownloadFailed(format!(
+            "no downloaded file found under {}",
+            dir.display()
+        )));
+    }
+    if files.len() == 1 {
+        return Ok(files.remove(0));
+    }
+
+    if let Some(target_sha) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        for p in &files {
+            if let Ok(bytes) = fs::read(p) {
+                let actual = hex::encode(Sha256::digest(&bytes));
+                if actual.eq_ignore_ascii_case(target_sha) {
+                    return Ok(p.clone());
+                }
+            }
+        }
+    }
+
+    let wanted_ext = expected_format.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !wanted_ext.is_empty() {
+        let mut ext_matches: Vec<(u64, PathBuf)> = files
+            .iter()
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case(&wanted_ext))
+                    .unwrap_or(false)
+            })
+            .map(|p| (fs::metadata(p).map(|m| m.len()).unwrap_or(0), p.clone()))
+            .collect();
+        ext_matches.sort_by_key(|a| std::cmp::Reverse(a.0));
+        if let Some((_, best)) = ext_matches.into_iter().next() {
+            return Ok(best);
+        }
+    }
+
+    files.sort_by(|a, b| {
+        let la = fs::metadata(a).map(|m| m.len()).unwrap_or(0);
+        let lb = fs::metadata(b).map(|m| m.len()).unwrap_or(0);
+        lb.cmp(&la)
+    });
+    Ok(files.remove(0))
 }
 
 fn now_unix_secs() -> u64 {
@@ -899,12 +1820,13 @@ fn now_unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::TcpStream;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
 
     use index_compiler::{compile_tantivy_shard, ShardCompileOptions};
     use libtorrent_bridge::{create_torrent, loopback_session_config};
-    use manifest::CuratorKeypair;
-    use sha2::{Digest, Sha256};
+    use manifest::{CuratorKeypair, RecommendedCurator, RootManifestPayload, MANIFEST_SCHEMA_VERSION};
     use tempfile::tempdir;
 
     use super::*;
@@ -1059,4 +1981,310 @@ mod tests {
 
         assert!(engine.stop_wifi_sync());
     }
+
+    /// Proves zero-backend remote curator search & 1-click open-access book promotion:
+    /// 1. Compiles a chunked Tantivy shard + signs `root_manifest.json` (with a Web-of-Trust rec).
+    /// 2. Serves static `/catalog/` + open-access `/ebooks/pride.epub` over loopback HTTP.
+    /// 3. Subscribes `ReaderEngine` with ONLY the curator public key + mirror URL (no local shard).
+    /// 4. Verifies Ed25519 signature, SHA-256 index verification, cached LRU repeat queries,
+    ///    persistent disk cache on engine restart, Web-of-Trust discovery, and 1-click open-access
+    ///    download -> automatic Hot BT v2 promotion -> instant work_cluster_id cache hit!
+    #[test]
+    fn remote_http_curator_sync_search_and_open_access_download_promotes_to_hot_v2() {
+        let tmp = tempdir().unwrap();
+        let mirror_root = tmp.path().join("static_mirror");
+        let catalog_dir = mirror_root.join("catalog");
+        let ebooks_dir = mirror_root.join("ebooks");
+        let app_dir = tmp.path().join("reader_remote_app");
+        fs::create_dir_all(&catalog_dir).unwrap();
+        fs::create_dir_all(&ebooks_dir).unwrap();
+
+        // Bind ephemeral HTTP server first so we know exact port for oa_pdf_url
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let epub_bytes = build_minimal_epub_bytes(
+            "Pride and Prejudice",
+            "Jane Austen",
+            &[(
+                "Chapter 1",
+                "<p>It is a truth universally acknowledged, that a single man in possession of a good fortune, must be in want of a wife.</p>",
+            )],
+        );
+        let expected_sha = hex::encode(Sha256::digest(&epub_bytes));
+        fs::write(ebooks_dir.join("1342.epub"), &epub_bytes).unwrap();
+
+        let oa_url = format!("http://{addr}/ebooks/1342.epub");
+        let doc = CatalogDocument {
+            work_cluster_id: "pg:1342".into(),
+            title: "Pride and Prejudice".into(),
+            author: Some("Jane Austen".into()),
+            isbn13: None,
+            doi: None,
+            language: Some("en".into()),
+            format: "epub".into(),
+            year: Some(1813),
+            is_stem: false,
+            filesize: epub_bytes.len() as u64,
+            demand_score: 120.0,
+            file_sha256: None, // Open-access upstream catalog doesn't pre-know file SHA-256
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: None,
+            v2_infohash: None,
+            collection_name: Some("project-gutenberg".into()),
+            oa_pdf_url: Some(oa_url),
+            retrieval_json: None,
+        };
+
+        compile_tantivy_shard(
+            &[doc],
+            &catalog_dir,
+            &ShardCompileOptions {
+                shard_id: "starter-pd-v1".into(),
+                build_torrent: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let idx_bytes = fs::read(catalog_dir.join("index_manifest.json")).unwrap();
+        let idx_sha = hex::encode(Sha256::digest(&idx_bytes));
+
+        let kp = CuratorKeypair::generate().unwrap();
+        let sibling_kp = CuratorKeypair::generate().unwrap();
+        let payload = RootManifestPayload {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            curator_pubkey: kp.pkarr_uri(),
+            curator_name: "Public-Domain Starter".into(),
+            sequence: 1,
+            timestamp: 1_797_724_800,
+            base_index_bt2: format!("btmh:1220{}", "1".repeat(64)),
+            base_manifest_sha256: idx_sha.clone(),
+            delta_segments: vec![],
+            offline_sqlite_bt2: None,
+            bootstrap_relays: vec![format!("http://{addr}/catalog")],
+            key_rotation: None,
+            recommended_curators: vec![RecommendedCurator {
+                alias: "Open Physics Preprints".into(),
+                governance: GovernancePolicy::single_key(&sibling_kp.public_key_bytes()),
+                description: Some("Vouched open-access STEM preprints".into()),
+                suggested_priority: 80,
+                nostr_relays: vec![],
+                mirror_urls: vec![],
+                local_shard_dir: None,
+            }],
+        };
+        let signed = SignedRootManifest::sign_new(payload, &kp).unwrap();
+        signed.save_json(&catalog_dir.join("root_manifest.json")).unwrap();
+
+        // Spawn tiny static file server serving mirror_root
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let root_clone = mirror_root.clone();
+        let server = thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/")
+                                .trim_start_matches('/');
+                            let target = root_clone.join(path);
+                            if target.is_file() {
+                                let body = fs::read(&target).unwrap_or_default();
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(&body);
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Subscribe with ONLY public key + remote mirror URL (no local_shard_dir!)
+        let engine = ReaderEngine::open(&app_dir, true).unwrap();
+        engine
+            .upsert_curator(
+                "Public-Domain Starter".into(),
+                GovernancePolicy::single_key(&kp.public_key_bytes()),
+                75,
+                None,
+                vec![],
+                vec![format!("http://{addr}/catalog")],
+                None,
+            )
+            .unwrap();
+
+        // 1. Remote search auto-syncs signed manifest, verifies SHA-256, and fetches chunks over HTTP
+        let first = engine
+            .search(ReaderSearchRequest {
+                text: "Pride Prejudice".into(),
+                format: Some("epub".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(first.curators_queried, 1);
+        assert_eq!(first.hits.len(), 1);
+        assert_eq!(first.hits[0].doc.work_cluster_id, "pg:1342");
+        assert!(first.telemetry.remote_fetches > 0);
+
+        // 2. Web-of-Trust recommendation from verified remote manifest is now populated!
+        let recs = engine.list_recommended_curators();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].alias, "Open Physics Preprints");
+
+        // 3. Repeat search served 100% from in-memory LRU cache (0 extra remote fetches)
+        let second = engine
+            .search(ReaderSearchRequest {
+                text: "Austen".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(second.hits.len(), 1);
+        assert_eq!(
+            second.telemetry.remote_fetches,
+            first.telemetry.remote_fetches
+        );
+
+        // 4. 1-click download fetches open-access EPUB and promotes to Hot BT v2!
+        let hit_doc = first.hits[0].doc.clone();
+        let dl = engine
+            .download_book_blocking(DownloadRequest {
+                doc: hit_doc.clone(),
+                hot_v2_torrent_path: None,
+                hot_peers: vec![],
+                cold_peers: vec![],
+                cold_torrent_path: None,
+            })
+            .unwrap();
+        assert_eq!(dl.state, DownloadState::Completed);
+        assert_eq!(dl.source_tier.as_deref(), Some("open-access-promoted"));
+        let book = dl.completed_book.unwrap();
+        assert_eq!(book.file_sha256, expected_sha);
+        assert!(book.v2_infohash.is_some());
+
+        // 5. Re-clicking download hits local rolling cache immediately by work_cluster_id!
+        let cached_dl = engine
+            .download_book_blocking(DownloadRequest {
+                doc: hit_doc,
+                hot_v2_torrent_path: None,
+                hot_peers: vec![],
+                cold_peers: vec![],
+                cold_torrent_path: None,
+            })
+            .unwrap();
+        assert_eq!(cached_dl.source_tier.as_deref(), Some("local-cache"));
+
+        // 6. Native EPUB reader parses the promoted open-access EPUB cleanly
+        let parsed = engine.open_epub_book(&expected_sha).unwrap();
+        assert_eq!(parsed.title, "Pride and Prejudice");
+        assert!(parsed.chapters[0].body_html.contains("universally acknowledged"));
+
+        // 7. Stop HTTP mirror completely and restart ReaderEngine -> persistent disk chunk cache works offline!
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        drop(engine);
+
+        let offline_engine = ReaderEngine::open(&app_dir, true).unwrap();
+        let offline_resp = offline_engine
+            .search(ReaderSearchRequest {
+                text: "Pride Prejudice".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(offline_resp.hits.len(), 1);
+        assert_eq!(offline_resp.telemetry.remote_fetches, 0);
+        assert!(offline_resp.telemetry.disk_cache_hits > 0);
+    }
+
+    /// Proves connecting an existing legacy BitTorrent v1 torrent purely via its 40-char `v1_infohash`
+    /// magnet link (no `.torrent` file, no `retrieval_json`, no HTTPS URL) and auto-promoting it into
+    /// a standalone Hot BitTorrent v2 swarm!
+    #[test]
+    fn existing_legacy_v1_magnet_download_and_hot_v2_promotion() {
+        let tmp = tempdir().unwrap();
+        let origin_dir = tmp.path().join("legacy_v1_seed");
+        let app_dir = tmp.path().join("reader_magnet_app");
+        fs::create_dir_all(&origin_dir).unwrap();
+
+        let epub_bytes = build_minimal_epub_bytes(
+            "On the Origin of Species",
+            "Charles Darwin",
+            &[("Chapter 1", "<p>Variation under domestication.</p>")],
+        );
+        let epub_sha = hex::encode(Sha256::digest(&epub_bytes));
+        let epub_path = origin_dir.join("origin.epub");
+        fs::write(&epub_path, &epub_bytes).unwrap();
+
+        // Create a hybrid (v1+v2) torrent so libtorrent serves an authentic 40-hex v1_infohash!
+        let created = create_torrent(&epub_path, 16_384, false, vec![], "legacy-v1-book").unwrap();
+        assert_eq!(created.v1_infohash.len(), 40);
+
+        let seeder = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        let sh = seeder
+            .add_torrent_bytes(&created.torrent_bytes, &origin_dir, true, false, false)
+            .unwrap();
+        seeder.wait_for_seeding(sh, Duration::from_secs(5)).unwrap();
+
+        let doc = CatalogDocument {
+            work_cluster_id: "legacy:darwin-1859".into(),
+            title: "On the Origin of Species".into(),
+            author: Some("Charles Darwin".into()),
+            isbn13: None,
+            doi: None,
+            language: Some("en".into()),
+            format: "epub".into(),
+            year: Some(1859),
+            is_stem: false,
+            filesize: epub_bytes.len() as u64,
+            demand_score: 99.0,
+            file_sha256: Some(epub_sha.clone()),
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: Some(created.v1_infohash.clone()),
+            v2_infohash: None,
+            collection_name: Some("legacy-community-torrents".into()),
+            oa_pdf_url: None,
+            retrieval_json: None,
+        };
+
+        let engine = ReaderEngine::open(&app_dir, true).unwrap();
+        let dl = engine
+            .download_book_blocking(DownloadRequest {
+                doc,
+                hot_v2_torrent_path: None,
+                hot_peers: vec![],
+                cold_peers: vec![format!("127.0.0.1:{}", seeder.listen_port())],
+                cold_torrent_path: None,
+            })
+            .unwrap();
+
+        assert_eq!(dl.state, DownloadState::Completed);
+        assert_eq!(dl.source_tier.as_deref(), Some("legacy-v1-magnet"));
+        let book = dl.completed_book.unwrap();
+        assert_eq!(book.file_sha256, epub_sha);
+        assert!(book.v2_infohash.is_some());
+        assert!(book.v2_torrent_path.as_ref().is_some_and(|p| p.is_file()));
+    }
 }
+

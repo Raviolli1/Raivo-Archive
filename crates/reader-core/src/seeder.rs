@@ -328,6 +328,25 @@ impl RollingCacheManager {
         Ok(cloned)
     }
 
+    /// Touches and returns a cached book matching `work_cluster_id` (used when an open-access
+    /// or magnet catalog entry did not pre-populate `file_sha256` before first download).
+    pub fn touch_by_work_cluster_id(
+        &mut self,
+        work_cluster_id: &str,
+    ) -> Result<CachedBookEntry, ReaderCoreError> {
+        let target = work_cluster_id.trim();
+        if target.is_empty() {
+            return Err(ReaderCoreError::BookNotFound(String::new()));
+        }
+        let sha_key = self
+            .books
+            .iter()
+            .find(|(_, b)| b.work_cluster_id.as_deref() == Some(target))
+            .map(|(k, _)| k.clone())
+            .ok_or_else(|| ReaderCoreError::BookNotFound(target.to_owned()))?;
+        self.touch(&sha_key)
+    }
+
     pub fn set_pinned(
         &mut self,
         file_sha256: &str,

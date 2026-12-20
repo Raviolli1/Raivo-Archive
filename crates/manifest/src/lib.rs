@@ -42,9 +42,9 @@ pub use model::{
     VerifiedManifestReport, MANIFEST_SCHEMA_VERSION,
 };
 pub use transport::{
-    fetch_http_bytes, AntiRollbackWatermarkStore, Bep44PublishReport, LibtorrentBep44Transport,
-    LocalFileMirrorTransport, MultiTransportResolution, MultiTransportResolver,
-    NostrEnvelopeTransport, NostrManifestEvent, TorOnionHttpTransport, TransportOutcome,
-    NOSTR_MANIFEST_KIND,
+    fetch_http_bytes, fetch_url_bytes, AntiRollbackWatermarkStore, Bep44PublishReport,
+    LibtorrentBep44Transport, LocalFileMirrorTransport, MultiTransportResolution,
+    MultiTransportResolver, NostrEnvelopeTransport, NostrManifestEvent, TorOnionHttpTransport,
+    TransportOutcome, NOSTR_MANIFEST_KIND,
 };
 pub use zbase32::{decode_zbase32, encode_zbase32, format_pkarr_uri, parse_ed25519_pubkey};

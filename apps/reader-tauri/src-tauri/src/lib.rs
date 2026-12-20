@@ -13,12 +13,13 @@ use index_compiler::{compile_tantivy_shard, ShardCompileOptions};
 use manifest::{
     parse_ed25519_pubkey, parse_raivo_uri, CuratorInvite, CuratorKeypair, CuratorPack,
     CuratorSubscription, DiscoveredCurator, FederatedSearchResponse, GovernancePolicy, RaivoLink,
-    RecommendedCurator, RootManifestPayload, SignedRootManifest, MANIFEST_SCHEMA_VERSION,
+    RecommendedCurator, RootManifestPayload, SignedRootManifest, BEP44_DEFAULT_SALT,
+    MANIFEST_SCHEMA_VERSION,
 };
 use reader_core::{
-    build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, DownloadJob, DownloadRequest,
-    PackImportReport, ParsedEpubBook, ReaderEngine, ReaderSearchRequest, ReaderSettings,
-    ReadingProgress, WifiSyncStatus,
+    build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, CuratorSyncSummary, DownloadJob,
+    DownloadRequest, PackImportReport, ParsedEpubBook, ReaderEngine, ReaderSearchRequest,
+    ReaderSettings, ReadingProgress, WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,10 +27,46 @@ use tantivy_p2p_vfs::CatalogDocument;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_deep_link::DeepLinkExt;
 
+/// Opt-in, 1-click removable Public-Domain Starter Catalog (Project Gutenberg + arXiv STEM).
+pub const STARTER_CATALOG_ALIAS: &str = "Raivo Public-Domain Starter";
+pub const STARTER_CATALOG_PUBKEY: &str =
+    "pk:u1cpjn9r74oij38hfxq4jgqq8t6uumfmnp1qunrcormpax7imw5o";
+pub const STARTER_CATALOG_MIRROR_URL: &str =
+    "https://raviolli1.github.io/Raivo-Archive/catalog";
+pub const STARTER_CATALOG_PACK_URL: &str =
+    "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json";
+
 /// Shared application state managed by Tauri v2 across all IPC commands.
 pub struct AppState {
     pub engine: Arc<ReaderEngine>,
     pub pending_deep_links: Mutex<Vec<String>>,
+}
+
+/// Metadata exposed to the UI for the opt-in, 1-click removable Public-Domain Starter Catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StarterCatalogInfo {
+    pub invite: CuratorInvite,
+    pub canonical_id: String,
+    pub pack_url: String,
+    pub already_subscribed: bool,
+}
+
+/// Builds the verified opt-in [`CuratorInvite`] for the Raivo Public-Domain Starter Catalog.
+pub fn build_starter_catalog_invite() -> Result<CuratorInvite, String> {
+    let pk = parse_ed25519_pubkey(STARTER_CATALOG_PUBKEY).map_err(|e| e.to_string())?;
+    Ok(CuratorInvite {
+        alias: STARTER_CATALOG_ALIAS.to_owned(),
+        governance: GovernancePolicy::single_key(&pk),
+        description: Some(
+            "Opt-in public-domain starter catalog (~78k Project Gutenberg EPUBs + ~3k arXiv open-access STEM PDFs). Hosted as static 128 KiB verified chunks — 1-click removable anytime."
+                .to_owned(),
+        ),
+        trust_priority: 75,
+        dht_salt: BEP44_DEFAULT_SALT.to_owned(),
+        nostr_relays: Vec::new(),
+        mirror_urls: vec![STARTER_CATALOG_MIRROR_URL.to_owned()],
+        local_shard_dir: None,
+    })
 }
 
 /// Preview payload returned to the UI confirmation modal before subscribing to an invite or pack.
@@ -78,6 +115,66 @@ pub struct SampleBootstrapResult {
 #[tauri::command]
 fn get_app_status(state: State<'_, AppState>) -> Result<AppStatusSnapshot, String> {
     Ok(state.engine.status_snapshot())
+}
+
+#[tauri::command]
+fn get_starter_catalog_info(state: State<'_, AppState>) -> Result<StarterCatalogInfo, String> {
+    let invite = build_starter_catalog_invite()?;
+    let canonical_id = invite.canonical_id().map_err(|e| e.to_string())?;
+    let already_subscribed = state.engine.list_curators().iter().any(|c| {
+        c.alias == STARTER_CATALOG_ALIAS
+            || c.curator_id()
+                .map(|id| id == canonical_id)
+                .unwrap_or(false)
+    });
+    Ok(StarterCatalogInfo {
+        invite,
+        canonical_id,
+        pack_url: STARTER_CATALOG_PACK_URL.to_owned(),
+        already_subscribed,
+    })
+}
+
+#[tauri::command]
+async fn enable_starter_catalog(
+    state: State<'_, AppState>,
+) -> Result<CuratorSyncSummary, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let invite = build_starter_catalog_invite()?;
+        let alias = invite.alias.clone();
+        engine.subscribe_invite(invite).map_err(|e| e.to_string())?;
+        match engine.sync_curator(&alias) {
+            Ok(st) => Ok(CuratorSyncSummary {
+                synced_count: 1,
+                failed_count: 0,
+                results: vec![st],
+            }),
+            Err(err) => Ok(CuratorSyncSummary {
+                synced_count: 0,
+                failed_count: 1,
+                results: vec![reader_core::CuratorSyncStatus {
+                    alias,
+                    curator_id: STARTER_CATALOG_PUBKEY.to_owned(),
+                    synced: false,
+                    sequence: 0,
+                    winning_transport: None,
+                    manifest_sha256: None,
+                    error: Some(err.to_string()),
+                }],
+            }),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sync_curators(state: State<'_, AppState>) -> Result<CuratorSyncSummary, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.sync_curators())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -884,6 +981,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_status,
+            get_starter_catalog_info,
+            enable_starter_catalog,
+            sync_curators,
             search_catalog,
             list_curators,
             add_curator_subscription,
@@ -919,6 +1019,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starter_catalog_invite_validates_with_pinned_pkarr_key() {
+        let invite = build_starter_catalog_invite().unwrap();
+        assert_eq!(invite.alias, STARTER_CATALOG_ALIAS);
+        assert_eq!(invite.canonical_id().unwrap(), STARTER_CATALOG_PUBKEY);
+        assert_eq!(invite.mirror_urls, vec![STARTER_CATALOG_MIRROR_URL.to_owned()]);
+        let uri = invite.to_uri().unwrap();
+        assert!(uri.starts_with("raivo://subscribe?"));
+        let parsed = parse_raivo_uri(&uri).unwrap();
+        assert!(matches!(parsed, RaivoLink::Subscribe(_)));
+    }
 
     #[test]
     fn sample_bootstrap_creates_valid_pdf_federated_catalog_and_web_of_trust_recs() {

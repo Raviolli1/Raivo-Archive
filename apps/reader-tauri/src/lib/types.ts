@@ -174,7 +174,15 @@ export interface DownloadJob {
   author: string | null;
   format: string;
   target_sha256: string | null;
-  state: 'queued' | 'fetching_hot' | 'slicing_cold' | 'verifying' | 'completed' | 'failed';
+  state:
+    | 'queued'
+    | 'fetching_hot'
+    | 'fetching_magnet'
+    | 'slicing_cold'
+    | 'fetching_open_access'
+    | 'verifying'
+    | 'completed'
+    | 'failed';
   progress_percent: number;
   source_tier: string | null;
   error: string | null;
@@ -272,3 +280,27 @@ export interface DiscoveredCurator {
   recommended_by: string[];
   already_subscribed: boolean;
 }
+
+export interface CuratorSyncStatus {
+  alias: string;
+  curator_id: string;
+  synced: boolean;
+  sequence: number;
+  winning_transport: string | null;
+  manifest_sha256: string | null;
+  error: string | null;
+}
+
+export interface CuratorSyncSummary {
+  synced_count: number;
+  failed_count: number;
+  results: CuratorSyncStatus[];
+}
+
+export interface StarterCatalogInfo {
+  invite: CuratorInvite;
+  canonical_id: string;
+  pack_url: string;
+  already_subscribed: boolean;
+}
+

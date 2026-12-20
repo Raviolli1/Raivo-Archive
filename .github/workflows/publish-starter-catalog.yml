@@ -1,0 +1,151 @@
+name: Publish Public-Domain Starter Catalog
+
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC automatic catalog refresh (Project Gutenberg + arXiv STEM)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      arxiv_per_category:
+        description: "arXiv STEM papers per category (10 categories)"
+        required: false
+        default: "350"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-starter-catalog
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: Build, Sign & Publish Static Starter Shard to gh-pages
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate signing key secret is configured
+        env:
+          KEY_JSON: ${{ secrets.RAIVO_STARTER_CURATOR_KEY_JSON }}
+        run: |
+          if [ -z "$KEY_JSON" ]; then
+            echo "::error::Missing repository secret RAIVO_STARTER_CURATOR_KEY_JSON. Generate a key with curator-cli keygen and store it as a GitHub Actions secret."
+            exit 1
+          fi
+
+      - name: Install Ubuntu dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libtorrent-rasterbar-dev libssl-dev python3-venv
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release search-index and curator-cli
+        run: cargo build --release -p search-index -p curator-cli
+
+      - name: Setup Python pipeline environment
+        run: |
+          python3 -m venv pipeline/.venv
+          pipeline/.venv/bin/pip install --upgrade pip
+          pipeline/.venv/bin/pip install -e pipeline
+
+      - name: Build Public-Domain Starter Catalog Parquet (Project Gutenberg + arXiv STEM)
+        env:
+          ARXIV_PER_CAT: ${{ inputs.arxiv_per_category || '350' }}
+        run: |
+          mkdir -p /tmp/starter_build
+          pipeline/.venv/bin/build-starter-catalog \
+            --output /tmp/starter_build/core_manifest.parquet \
+            --summary-json /tmp/starter_build/summary.json \
+            --arxiv-per-category "$ARXIV_PER_CAT"
+          cat /tmp/starter_build/summary.json
+
+      - name: Compile 128 KiB chunked Tantivy shard
+        run: |
+          ./target/release/search-index compile \
+            --manifest /tmp/starter_build/core_manifest.parquet \
+            --output-dir /tmp/starter_build/shard \
+            --shard-id "starter-pd-$(date -u +%Y%m%d)"
+
+      - name: Determine next monotonic manifest sequence number
+        id: seq
+        run: |
+          NEXT_SEQ=1
+          LIVE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/catalog/root_manifest.json"
+          if curl -fsSL --max-time 15 "$LIVE_URL" -o /tmp/starter_build/prev_manifest.json 2>/dev/null; then
+            PREV_SEQ=$(python3 -c 'import json; d=json.load(open("/tmp/starter_build/prev_manifest.json")); print(int(d["payload"]["sequence"]))' 2>/dev/null || echo 0)
+            if [ "$PREV_SEQ" -ge 1 ]; then
+              NEXT_SEQ=$((PREV_SEQ + 1))
+            fi
+          fi
+          echo "next_sequence=$NEXT_SEQ" >> "$GITHUB_OUTPUT"
+          echo "Publishing monotonic manifest sequence #$NEXT_SEQ"
+
+      - name: Sign root_manifest.json and assemble static GitHub Pages bundle
+        env:
+          KEY_JSON: ${{ secrets.RAIVO_STARTER_CURATOR_KEY_JSON }}
+        run: |
+          set -euo pipefail
+          KEY_FILE=$(mktemp /tmp/raivo_curator_key.XXXXXX.json)
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s' "$KEY_JSON" > "$KEY_FILE"
+
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          MIRROR_BASE="https://${OWNER_LOWER}.github.io/${{ github.event.repository.name }}/catalog"
+
+          PKARR_URI=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["pkarr_uri"])' "$KEY_FILE")
+
+          ./target/release/curator-cli init-manifest \
+            --key "$KEY_FILE" \
+            --curator-name "Raivo Public-Domain Starter" \
+            --sequence "${{ steps.seq.outputs.next_sequence }}" \
+            --base-shard-manifest /tmp/starter_build/shard/index_manifest.json \
+            --relay "$MIRROR_BASE" \
+            --output /tmp/starter_build/root_manifest.json
+
+          ./target/release/curator-cli verify \
+            --manifest /tmp/starter_build/root_manifest.json \
+            --pubkey "$PKARR_URI"
+
+          INVITE_URI=$(./target/release/curator-cli invite \
+            --alias "Raivo Public-Domain Starter" \
+            --pubkey "$PKARR_URI" \
+            --description "Opt-in public-domain starter catalog (~78k Project Gutenberg EPUBs + ~3k arXiv open-access STEM PDFs). 1-click removable." \
+            --trust-priority 75 \
+            --mirror-url "$MIRROR_BASE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["invite_uri"])')
+
+          ./target/release/curator-cli export-pack \
+            --pack-name "Raivo Public-Domain Starter Pack" \
+            --description "Verified public-domain books (Project Gutenberg) and open-access STEM papers (arXiv)." \
+            --maintainer "Raivo Archive" \
+            --invite "$INVITE_URI" \
+            --output /tmp/starter_build/starter-pack.json
+
+          python3 scripts/publish_starter_pages.py \
+            --catalog-dir /tmp/starter_build/shard \
+            --root-manifest /tmp/starter_build/root_manifest.json \
+            --starter-pack /tmp/starter_build/starter-pack.json \
+            --invite-uri "$INVITE_URI" \
+            --summary-json /tmp/starter_build/summary.json \
+            --mirror-base-url "$MIRROR_BASE" \
+            --out-site-dir /tmp/starter_build/site
+
+      - name: Publish static site to gh-pages branch
+        run: |
+          cd /tmp/starter_build/site
+          git init -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Publish Public-Domain Starter Catalog seq #${{ steps.seq.outputs.next_sequence }}"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin gh-pages

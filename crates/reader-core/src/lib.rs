@@ -19,8 +19,8 @@ pub mod wifi_sync;
 
 pub use config::{ReaderSettings, DEFAULT_ROLLING_CACHE_BYTES, DEFAULT_UPLOAD_LIMIT_KBPS};
 pub use engine::{
-    AppStatusSnapshot, DownloadJob, DownloadRequest, DownloadState, PackImportReport, ReaderEngine,
-    ReaderSearchRequest,
+    AppStatusSnapshot, CuratorSyncStatus, CuratorSyncSummary, DownloadJob, DownloadRequest,
+    DownloadState, PackImportReport, ReaderEngine, ReaderSearchRequest,
 };
 pub use epub::{
     build_minimal_epub_bytes, parse_epub_bytes, parse_epub_file, sanitize_reader_html, EpubChapter,

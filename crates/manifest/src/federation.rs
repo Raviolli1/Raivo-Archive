@@ -341,7 +341,7 @@ pub struct FederatedSearchResponse {
 struct AttachedCurator {
     alias: String,
     trust_priority: u32,
-    searcher: MultiShardSearcher,
+    searcher: std::sync::Arc<MultiShardSearcher>,
 }
 
 /// Executes a single search locally across multiple independent curators' Phase 3
@@ -361,6 +361,15 @@ impl FederatedCatalogSearcher {
         alias: impl Into<String>,
         trust_priority: u32,
         searcher: MultiShardSearcher,
+    ) {
+        self.add_shared_curator(alias, trust_priority, std::sync::Arc::new(searcher));
+    }
+
+    pub fn add_shared_curator(
+        &mut self,
+        alias: impl Into<String>,
+        trust_priority: u32,
+        searcher: std::sync::Arc<MultiShardSearcher>,
     ) {
         self.curators.push(AttachedCurator {
             alias: alias.into(),

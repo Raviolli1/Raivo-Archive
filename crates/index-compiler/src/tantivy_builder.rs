@@ -87,6 +87,7 @@ pub fn compile_tantivy_shard(
 
     {
         let mut writer = index.writer(opts.writer_memory_bytes.max(15 * 1024 * 1024))?;
+        writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
         for doc in docs {
             let mut tdoc = TantivyDocument::new();
             tdoc.add_text(fields.work_cluster_id, &doc.work_cluster_id);
@@ -138,11 +139,13 @@ pub fn compile_tantivy_shard(
         }
         writer.commit()?;
 
-        // Merge into 1 immutable segment so range-fetches touch the minimum number of files/chunks.
+        // Merge into 1 immutable segment deterministically (NoMergePolicy prevents background
+        // LogMergePolicy races), then garbage-collect pre-merge segment files before chunking.
         let segment_ids = index.searchable_segment_ids()?;
         if segment_ids.len() > 1 {
             writer.merge(&segment_ids).wait()?;
         }
+        writer.garbage_collect_files().wait()?;
         writer.wait_merging_threads()?;
     }
 

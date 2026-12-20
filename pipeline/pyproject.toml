@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "curation-pipeline"
-version = "0.2.0"
+version = "0.3.0"
 description = "Out-of-core DuckDB metadata ingestion, identifier canonicalization, work deduplication, and Core Library distillation pipeline."
 license = "LicenseRef-MITNC-1.0"
 requires-python = ">=3.11"
@@ -20,6 +20,7 @@ dev = [
 
 [project.scripts]
 distill-catalog = "curation_pipeline.cli:main"
+build-starter-catalog = "curation_pipeline.starter_catalog:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/curation_pipeline"]

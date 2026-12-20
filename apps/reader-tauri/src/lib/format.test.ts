@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { formatBytes, governanceLabel, shortHash, sourceTierLabel } from './format';
 import {
+  enableStarterCatalog,
   getAppStatus,
+  getStarterCatalogInfo,
   listLocalLibrary,
   openEpubBook,
   searchCatalog,
   startDownload,
   startWifiSync,
   stopWifiSync,
+  syncCurators,
   togglePinBook,
 } from './backend';
 
@@ -24,14 +27,24 @@ describe('format utilities', () => {
       governanceLabel({ mode: 'threshold_quorum', threshold: 2, signers: ['a', 'b', 'c'] })
     ).toBe('2-of-3 Quorum');
     expect(sourceTierLabel('cold-v1-promoted')).toBe('Cold v1 Sliced → Hot');
+    expect(sourceTierLabel('legacy-v1-magnet')).toBe('Legacy v1 Magnet → Hot');
+    expect(sourceTierLabel('open-access-promoted')).toBe('Open-Access → Hot v2');
+    expect(sourceTierLabel('hot-v2-magnet')).toBe('Hot BT v2 Magnet');
   });
 });
 
 describe('dual-mode reader backend contract', () => {
-  it('supports faceted search, download, EPUB open, pinning, and Wi-Fi Sync lifecycle', async () => {
+  it('supports faceted search, download, EPUB open, pinning, starter catalog, and Wi-Fi Sync lifecycle', async () => {
     const status = await getAppStatus();
     expect(status.settings.rolling_cache_budget_bytes).toBe(10 * 1024 * 1024 * 1024);
     expect(status.settings.upload_rate_limit_kbps).toBe(256);
+
+    const starter = await getStarterCatalogInfo();
+    expect(starter.already_subscribed).toBe(false);
+    const enabled = await enableStarterCatalog();
+    expect(enabled.synced_count).toBe(1);
+    const synced = await syncCurators();
+    expect(synced.failed_count).toBe(0);
 
     const stemPdf = await searchCatalog({
       text: 'Communication',
@@ -66,3 +79,4 @@ describe('dual-mode reader backend contract', () => {
     expect(await stopWifiSync()).toBe(true);
   });
 });
+

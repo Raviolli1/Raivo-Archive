@@ -28,3 +28,6 @@ apps/reader-tauri/src-tauri/gen/schemas/
 /out/
 library_pin_data/
 alexandria_reader_data/
+raivo_archive_data/
+*.key.json
+

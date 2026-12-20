@@ -8,6 +8,7 @@ import type {
   CuratorInvite,
   CuratorPack,
   CuratorSubscription,
+  CuratorSyncSummary,
   DiscoveredCurator,
   DownloadJob,
   FederatedSearchResponse,
@@ -17,6 +18,7 @@ import type {
   ReaderSettings,
   ReadingProgress,
   SampleBootstrapResult,
+  StarterCatalogInfo,
   WifiSyncStatus,
 } from './types';
 
@@ -637,3 +639,69 @@ export async function subscribeRecommendedCurator(
     local_shard_dir: rec.local_shard_dir ?? null,
   });
 }
+
+export async function getStarterCatalogInfo(): Promise<StarterCatalogInfo> {
+  if (isTauriRuntime()) {
+    return invoke<StarterCatalogInfo>('get_starter_catalog_info');
+  }
+  const already = previewCurators.some((c) => c.alias === 'Raivo Public-Domain Starter');
+  return {
+    canonical_id: 'pk:previewstartercatalog',
+    pack_url: 'https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json',
+    already_subscribed: already,
+    invite: {
+      alias: 'Raivo Public-Domain Starter',
+      governance: { mode: 'single_key', public_key: 'pk:previewstartercatalog' },
+      description:
+        'Opt-in public-domain starter catalog (~78k Project Gutenberg EPUBs + ~3k arXiv open-access STEM PDFs). 1-click removable.',
+      trust_priority: 75,
+      dht_salt: 'dlib:v1',
+      nostr_relays: [],
+      mirror_urls: ['https://raviolli1.github.io/Raivo-Archive/catalog'],
+      local_shard_dir: null,
+    },
+  };
+}
+
+export async function enableStarterCatalog(): Promise<CuratorSyncSummary> {
+  if (isTauriRuntime()) {
+    return invoke<CuratorSyncSummary>('enable_starter_catalog');
+  }
+  const info = await getStarterCatalogInfo();
+  await confirmSubscribeInvite(info.invite);
+  return {
+    synced_count: 1,
+    failed_count: 0,
+    results: [
+      {
+        alias: info.invite.alias,
+        curator_id: info.canonical_id,
+        synced: true,
+        sequence: 1,
+        winning_transport: 'https-mirror',
+        manifest_sha256: 'preview',
+        error: null,
+      },
+    ],
+  };
+}
+
+export async function syncCurators(): Promise<CuratorSyncSummary> {
+  if (isTauriRuntime()) {
+    return invoke<CuratorSyncSummary>('sync_curators');
+  }
+  return {
+    synced_count: previewCurators.length,
+    failed_count: 0,
+    results: previewCurators.map((c) => ({
+      alias: c.alias,
+      curator_id: c.alias,
+      synced: true,
+      sequence: c.last_seen_sequence,
+      winning_transport: c.local_shard_dir ? 'local-shard' : 'https-mirror',
+      manifest_sha256: null,
+      error: null,
+    })),
+  };
+}
+

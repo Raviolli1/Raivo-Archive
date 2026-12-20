@@ -15,8 +15,14 @@ export function sourceTierLabel(tier: string | null | undefined): string {
   switch (tier) {
     case 'hot-v2':
       return 'Hot BT v2';
+    case 'hot-v2-magnet':
+      return 'Hot BT v2 Magnet';
     case 'cold-v1-promoted':
       return 'Cold v1 Sliced → Hot';
+    case 'legacy-v1-magnet':
+      return 'Legacy v1 Magnet → Hot';
+    case 'open-access-promoted':
+      return 'Open-Access → Hot v2';
     case 'local-cache':
       return 'Local Cache';
     case 'local-import':

@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::{self, Read};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,9 +18,13 @@ use archive_schema::compute_piece_span;
 use container_index::TorrentMeta;
 use libtorrent_bridge::{priority, BridgeError, LibtorrentSession};
 use thiserror::Error;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::manifest::{chunk_disk_path, chunk_rel_path};
+
+/// Hard safety cap on a single downloaded search index chunk (`16 MiB`) to prevent OOM DoS
+/// from untrusted mirrors. Normal Tantivy VFS chunks are `128 KiB`.
+pub const MAX_CHUNK_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum FetchError {
@@ -82,130 +86,202 @@ impl ChunkFetcher for LocalChunkFetcher {
     }
 }
 
-/// Lightweight HTTP/1.1 fetcher pulling static content-addressed chunks from any
-/// dumb static HTTP server, object storage bucket, or local IPFS HTTP gateway
+/// Pooled HTTP/HTTPS/Tor-`.onion` fetcher pulling static content-addressed chunks from one or
+/// more dumb static mirrors, GitHub Pages, object storage buckets, or IPFS HTTP gateways
 /// (`GET <base_url>/chunks/<ab>/<cd>/<sha256>`).
-#[derive(Debug, Clone)]
+///
+/// Safety invariant: `.onion` hosts are strictly rejected unless a `SOCKS5h` proxy is configured,
+/// preventing any accidental clearnet DNS resolution.
+#[derive(Clone)]
 pub struct HttpChunkFetcher {
-    host: String,
-    port: u16,
-    base_path: String,
-    timeout: Duration,
+    base_urls: Vec<String>,
+    socks5_proxy: Option<String>,
+    client: reqwest::blocking::Client,
+    max_chunk_bytes: usize,
+}
+
+impl fmt::Debug for HttpChunkFetcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpChunkFetcher")
+            .field("base_urls", &self.base_urls)
+            .field("socks5_proxy", &self.socks5_proxy)
+            .field("max_chunk_bytes", &self.max_chunk_bytes)
+            .finish()
+    }
 }
 
 impl HttpChunkFetcher {
-    /// Creates a new HTTP/1.1 fetcher for `http://host[:port][/prefix]`.
+    /// Creates a pooled HTTP/HTTPS chunk fetcher for `http://...` or `https://...`.
     pub fn new(base_url: &str, timeout: Duration) -> Result<Self, FetchError> {
-        let stripped = base_url
-            .strip_prefix("http://")
-            .ok_or_else(|| FetchError::InvalidUrl(base_url.into(), "expected http:// scheme"))?;
-        let (authority, path_part) = match stripped.find('/') {
-            Some(idx) => (&stripped[..idx], &stripped[idx..]),
-            None => (stripped, ""),
-        };
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => {
-                let port: u16 = p
-                    .parse()
-                    .map_err(|_| FetchError::InvalidUrl(base_url.into(), "invalid port"))?;
-                (h.to_string(), port)
-            }
-            None => (authority.to_string(), 80),
-        };
-        if host.is_empty() {
-            return Err(FetchError::InvalidUrl(base_url.into(), "empty host"));
+        Self::with_proxy(base_url, None, timeout)
+    }
+
+    /// Creates a pooled HTTP/HTTPS chunk fetcher with an optional `SOCKS5h` proxy (`host:port`
+    /// or `socks5h://host:port`) required for Tor `.onion` mirrors.
+    pub fn with_proxy(
+        base_url: &str,
+        socks5_proxy: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, FetchError> {
+        Self::with_mirrors(vec![base_url.to_owned()], socks5_proxy, timeout)
+    }
+
+    /// Creates a pooled HTTP/HTTPS chunk fetcher that tries multiple mirrors in order on failure.
+    pub fn with_mirrors(
+        base_urls: Vec<String>,
+        socks5_proxy: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, FetchError> {
+        if base_urls.is_empty() {
+            return Err(FetchError::InvalidUrl(
+                String::new(),
+                "at least one mirror base URL is required",
+            ));
         }
-        let base_path = path_part.trim_end_matches('/').to_string();
+
+        let normalized_proxy = socks5_proxy
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| {
+                if p.contains("://") {
+                    p.to_owned()
+                } else {
+                    format!("socks5h://{p}")
+                }
+            });
+
+        let mut normalized_urls = Vec::with_capacity(base_urls.len());
+        for raw in base_urls {
+            let trimmed = raw.trim();
+            let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+                r
+            } else if let Some(r) = trimmed.strip_prefix("http://") {
+                r
+            } else {
+                return Err(FetchError::InvalidUrl(
+                    trimmed.to_owned(),
+                    "expected http:// or https:// scheme",
+                ));
+            };
+
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let host = extract_authority_host(authority, trimmed)?;
+            if host.is_empty() {
+                return Err(FetchError::InvalidUrl(trimmed.to_owned(), "empty host"));
+            }
+            if host.to_ascii_lowercase().ends_with(".onion") && normalized_proxy.is_none() {
+                return Err(FetchError::InvalidUrl(
+                    trimmed.to_owned(),
+                    "refusing .onion mirror without a SOCKS5h proxy (DNS leak protection)",
+                ));
+            }
+            normalized_urls.push(trimmed.trim_end_matches('/').to_owned());
+        }
+
+        let mut builder = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .user_agent("raivo-archive-vfs/0.3");
+        if let Some(ref proxy_url) = normalized_proxy {
+            let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| {
+                FetchError::InvalidUrl(proxy_url.clone(), "invalid SOCKS5h proxy address")
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        let client = builder.build().map_err(|e| FetchError::Io {
+            chunk: "<init>".into(),
+            source: io::Error::other(format!("failed building HTTP chunk client: {e}")),
+        })?;
+
         Ok(Self {
-            host,
-            port,
-            base_path,
-            timeout,
+            base_urls: normalized_urls,
+            socks5_proxy: normalized_proxy,
+            client,
+            max_chunk_bytes: MAX_CHUNK_DOWNLOAD_BYTES,
         })
+    }
+
+    pub fn base_urls(&self) -> &[String] {
+        &self.base_urls
+    }
+}
+
+fn extract_authority_host<'a>(authority: &'a str, full_url: &str) -> Result<&'a str, FetchError> {
+    if authority.starts_with('[') {
+        let end = authority
+            .find(']')
+            .ok_or_else(|| FetchError::InvalidUrl(full_url.to_owned(), "unclosed IPv6 host"))?;
+        if let Some(port_part) = authority[end + 1..].strip_prefix(':') {
+            port_part
+                .parse::<u16>()
+                .map_err(|_| FetchError::InvalidUrl(full_url.to_owned(), "invalid port"))?;
+        }
+        Ok(&authority[1..end])
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        p.parse::<u16>()
+            .map_err(|_| FetchError::InvalidUrl(full_url.to_owned(), "invalid port"))?;
+        Ok(h)
+    } else {
+        Ok(authority)
     }
 }
 
 impl ChunkFetcher for HttpChunkFetcher {
     fn fetch_chunk(&self, chunk_sha256: &str) -> Result<Vec<u8>, FetchError> {
         let rel = chunk_rel_path(chunk_sha256);
-        let req_path = if self.base_path.is_empty() {
-            format!("/{rel}")
-        } else {
-            format!("{}/{rel}", self.base_path)
-        };
-        let addr_str = format!("{}:{}", self.host, self.port);
-        let mut addrs = addr_str.to_socket_addrs().map_err(|source| FetchError::Io {
-            chunk: chunk_sha256.to_string(),
-            source,
-        })?;
-        let addr = addrs.next().ok_or_else(|| FetchError::Io {
-            chunk: chunk_sha256.to_string(),
-            source: io::Error::new(io::ErrorKind::NotFound, "could not resolve HTTP host"),
-        })?;
+        let mut last_err: Option<FetchError> = None;
 
-        let mut stream = TcpStream::connect_timeout(&addr, self.timeout).map_err(|source| {
-            FetchError::Io {
-                chunk: chunk_sha256.to_string(),
-                source,
+        for base in &self.base_urls {
+            let url = format!("{base}/{rel}");
+            match self.client.get(&url).send() {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if status == 404 {
+                        last_err = Some(FetchError::NotFound(chunk_sha256.to_string()));
+                        continue;
+                    }
+                    if !resp.status().is_success() {
+                        last_err = Some(FetchError::HttpStatus {
+                            chunk: chunk_sha256.to_string(),
+                            url,
+                            status,
+                        });
+                        continue;
+                    }
+                    let mut buf = Vec::new();
+                    let mut limited = resp.take((self.max_chunk_bytes + 1) as u64);
+                    match limited.read_to_end(&mut buf) {
+                        Ok(_) if buf.len() > self.max_chunk_bytes => {
+                            last_err = Some(FetchError::Io {
+                                chunk: chunk_sha256.to_string(),
+                                source: io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "chunk exceeded maximum allowed size of {} bytes",
+                                        self.max_chunk_bytes
+                                    ),
+                                ),
+                            });
+                        }
+                        Ok(_) => return Ok(buf),
+                        Err(source) => {
+                            last_err = Some(FetchError::Io {
+                                chunk: chunk_sha256.to_string(),
+                                source,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(chunk = %chunk_sha256, url = %url, %err, "mirror chunk fetch failed");
+                    last_err = Some(FetchError::Io {
+                        chunk: chunk_sha256.to_string(),
+                        source: io::Error::other(err.to_string()),
+                    });
+                }
             }
-        })?;
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(|source| FetchError::Io {
-                chunk: chunk_sha256.to_string(),
-                source,
-            })?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .map_err(|source| FetchError::Io {
-                chunk: chunk_sha256.to_string(),
-                source,
-            })?;
-
-        let request = format!(
-            "GET {req_path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nUser-Agent: decentralized-library-vfs/0.1\r\n\r\n",
-            self.host, self.port
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|source| FetchError::Io {
-                chunk: chunk_sha256.to_string(),
-                source,
-            })?;
-
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|source| FetchError::Io {
-                chunk: chunk_sha256.to_string(),
-                source,
-            })?;
-
-        let header_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| FetchError::Io {
-                chunk: chunk_sha256.to_string(),
-                source: io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"),
-            })?;
-        let header_text = String::from_utf8_lossy(&raw[..header_end]);
-        let status_line = header_text.lines().next().unwrap_or("");
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        if status == 404 {
-            return Err(FetchError::NotFound(chunk_sha256.to_string()));
         }
-        if status != 200 {
-            return Err(FetchError::HttpStatus {
-                chunk: chunk_sha256.to_string(),
-                url: format!("http://{}:{}{}", self.host, self.port, req_path),
-                status,
-            });
-        }
-        Ok(raw[header_end + 4..].to_vec())
+
+        Err(last_err.unwrap_or_else(|| FetchError::NotFound(chunk_sha256.to_string())))
     }
 }
 
@@ -375,3 +451,88 @@ impl ChunkFetcher for LibtorrentChunkFetcher {
         Ok(combined[start..end].to_vec())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn http_chunk_fetcher_validates_https_and_guards_onion_dns() {
+        let https = HttpChunkFetcher::new(
+            "https://raviolli1.github.io/Raivo-Archive/catalog/",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            https.base_urls(),
+            &["https://raviolli1.github.io/Raivo-Archive/catalog"]
+        );
+
+        let err_onion = HttpChunkFetcher::new(
+            "http://examplelibraryonionaddressv3.onion/catalog",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(matches!(err_onion, FetchError::InvalidUrl(_, _)));
+
+        let ok_onion = HttpChunkFetcher::with_proxy(
+            "http://examplelibraryonionaddressv3.onion/catalog",
+            Some("127.0.0.1:9050"),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            ok_onion.base_urls(),
+            &["http://examplelibraryonionaddressv3.onion/catalog"]
+        );
+
+        assert!(HttpChunkFetcher::new("ftp://example.org/catalog", Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn http_chunk_fetcher_falls_over_across_mirrors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_hash = "a".repeat(64);
+        let payload = b"verified-chunk-bytes-over-failover".to_vec();
+        let payload_clone = payload.clone();
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).unwrap();
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.starts_with("GET /bad/") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_clone.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(&payload_clone).unwrap();
+                }
+            }
+        });
+
+        let fetcher = HttpChunkFetcher::with_mirrors(
+            vec![
+                format!("http://{addr}/bad"),
+                format!("http://{addr}/good"),
+            ],
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let got = fetcher.fetch_chunk(&expected_hash).unwrap();
+        assert_eq!(got, payload);
+        server.join().unwrap();
+    }
+}
+

@@ -28,22 +28,26 @@ You do **not** need a terminal, Docker, or any technical knowledge to use Raivo 
    - Required WebView2 components are installed automatically if missing, and future `.msi` releases upgrade cleanly in place.
 3. Launch **Raivo Archive** from your Start Menu.
 
-### 2. Try It Right Away
-When you open Raivo Archive for the first time, click **Load Public-Domain Sample Catalog** in the **Discover** tab. This loads sample public-domain EPUB and PDF books across two demo sample curators—plus a third sibling sample curator under **Recommended by Your Curators**—so you can test search, Web-of-Trust 1-click subscriptions, offline reading, and eReader Wi-Fi Sync immediately.
+### 2. Try It Right Away (Live Public-Domain Starter Catalog)
+When you open Raivo Archive for the first time, click **Connect Public-Domain Starter Catalog** in the **Discover** tab:
+- This subscribes (opt-in, **1-click removable** anytime in **Curators**) to our cryptographically signed static shard hosted on GitHub Pages ([`https://raviolli1.github.io/Raivo-Archive/`](https://raviolli1.github.io/Raivo-Archive/)) indexing **~78,500 Project Gutenberg public-domain EPUBs** and **~3,300 curated arXiv open-access STEM PDFs**.
+- Every search verifies the curator's Ed25519 signature (`pk:u1cpjn9r74oij38hfxq4jgqq8t6uumfmnp1qunrcormpax7imw5o`) and fetches only the needed `128 KiB` SHA-256-verified index chunks—cached permanently on disk so repeat searches work offline.
+- When you click **1-Click Download** on any Gutenberg book or arXiv paper, Raivo downloads the verified EPUB/PDF and **automatically promotes it into a live BitTorrent v2 swarm** for everyone else.
+- Completely offline? Click **Load Offline 3-Book Demo** instead to test local federated search, Web-of-Trust recommendations, reading, and KOReader Wi-Fi Sync with zero internet access.
 
 ### 3. Subscribe to Community Catalogs with 1 Click (`raivo://` Links, Packs & Web of Trust)
-Because Raivo Archive has **no central website to take down**, catalogs are published by independent volunteer groups called **Curators**. You **never** need to contact anyone privately or copy-paste JSON files:
+Because Raivo Archive has **no central website to take down**, catalogs are published by independent volunteer groups called **Curators**. Upstream publishers (like Project Gutenberg, arXiv, or legacy torrent archives) never need to publish keys—anyone can index public sources or existing torrents and sign their own catalog with Ed25519 or an `M-of-N` quorum:
 
 - **1-Click `raivo://` Invite Links (Easiest)**: Whenever a community posts a `raivo://subscribe?...` or `raivo://pack?...` link on a website, forum, blog, or chat, just **click the link** (the Windows `.msi` installer registers `raivo://` automatically) or paste it into **Curators → Add Curator by Invite Link or Pack** and click **Preview & Subscribe**. Review the confirmation popup and click **Subscribe to Curator**.
-- **OPML-Style Curator Packs (`.json` or URL)**: Paste a community Curator Pack URL (`https://.../starter-pack.json`) or click **Import Pack (.json)** to subscribe to an entire bundle of vetted curators at once (with checkboxes so you choose which ones to follow).
+- **OPML-Style Curator Packs (`.json` or URL)**: Paste a community Curator Pack URL (such as [`https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json`](https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json)) or click **Import Pack (.json)** to subscribe to an entire bundle of vetted curators at once (with checkboxes so you choose which ones to follow).
 - **Web-of-Trust In-App Discovery**: Once you follow even *one* curator, open the **Curators** tab and check **Recommended by Your Curators**. Sibling curators cryptographically vouched for inside your curators' signed manifests appear automatically with a **1-Click Subscribe** button.
-- **Share with Friends**: Click **Copy Invite Link** on any curator card (or **Export My Pack (.json)**) to share your favorite catalogs with a single link or file.
+- **Sync & Share**: Click **Sync Curators** anytime to pull newly signed weekly catalog updates, or click **Copy Invite Link** / **Export My Pack (.json)** to share your curator list with friends.
 
-> **Note:** Curators shown in the built-in sample catalog (*Sample Science & Math*, *Sample Public-Domain Classics*, *Sample Reference & Errata*) are local offline demos—not external organizations. Manual raw `pk:` / `M-of-N` quorum entry remains available under **Curators → Advanced** for power users.
+> **Note:** Manual raw `pk:` / `M-of-N` quorum entry remains available under **Curators → Advanced** for power users.
 
 ### 4. Search, Download & Read Offline
 1. Open the **Discover** tab and type in the search bar (or press `/` anywhere in the app). You can search by title, author, ISBN, or DOI and narrow results by **Format** (`EPUB` / `PDF`), **Language**, **Years**, or **STEM / Vector PDF**.
-2. Click **1-Click Download** on any book. Raivo Archive automatically finds the fastest available copy from the peer-to-peer network or open-access web mirrors and verifies the file's SHA-256 fingerprint before saving it.
+2. Click **1-Click Download** on any book. Raivo Archive automatically resolves the fastest available tier: **Local Cache → Hot BitTorrent v2 Swarm/Magnet → Cold Legacy v1 Surgical Piece Slice → Legacy BitTorrent v1 Magnet → Direct Open-Access HTTPS WebSeed**, verifying SHA-256 integrity and promoting every downloaded book into your local rolling Hot v2 seeder.
 3. Once downloaded, click **Read EPUB** or **Read PDF** to read right inside the app—complete with a table-of-contents drawer, **Light Paper / Warm Sepia / Night Ink** themes, adjustable font size, and saved reading bookmarks.
 4. Open the **Library** tab to browse your downloaded books:
    - Click **Pin** on favorites so they are never evicted when your cache fills up.
@@ -255,35 +259,38 @@ Raivo-Archive/
 ├── LICENSE                                # MITNC-1.0 (LicenseRef-MITNC-1.0)
 ├── .github/workflows/
 │   ├── ci.yml                             # Automated Linux lint, frontend, Rust & DuckDB CI
+│   ├── publish-starter-catalog.yml        # Weekly automated Public-Domain Starter Catalog signer & gh-pages publisher
 │   └── release-windows-msi.yml            # Automated Windows x64 MSVC + vcpkg + WiX `.msi` release build
+├── scripts/
+│   └── publish_starter_pages.py           # Static GitHub Pages bundle & landing page assembler
 ├── apps/
 │   └── reader-tauri/                      # Native Desktop & Mobile reader (Tauri v2 + Svelte 5 + pdfjs-dist)
 │       ├── src/                           # Faceted search UI, built-in EPUB/PDF reader, KOReader QR Wi-Fi Sync
-│       └── src-tauri/                     # Desktop/mobile Rust shell, WiX MSI config, 20 typed IPC commands
+│       └── src-tauri/                     # Desktop/mobile Rust shell, WiX MSI config, typed IPC commands
 ├── crates/
 │   ├── archive-schema/                    # Canonical ContainerOffsetRecord, MultiHasher, streaming O(log N) BEP 52 Merkle roots
 │   ├── container-index/                   # Zero-copy bencode, BitTorrent v1/v2/hybrid parser, TAR & ZIP/ZIP64 scanners, Parquet I/O
 │   ├── libtorrent-bridge/                 # Safe cxx C++17/Rust FFI over libtorrent-rasterbar 2.0 (Unix pkg-config & Windows MSVC/vcpkg)
 │   ├── bt-slicer/                         # Crash-consistent CasStore, zero-metadata BEP 3 wire piece slicer, Cold-to-Hot client
-│   ├── tantivy-p2p-vfs/                   # 128 KiB chunked Tantivy VFS Directory (LRU + disk cache), P2P/HTTP fetchers, SQLite FTS5 searcher
+│   ├── tantivy-p2p-vfs/                   # 128 KiB chunked Tantivy VFS Directory (LRU + disk cache), HTTPS/Tor/P2P fetchers, SQLite FTS5
 │   ├── index-compiler/                    # Parquet -> chunked Tantivy base/delta compiler + trained zstd dictionary SQLite FTS5 builder
 │   ├── manifest/                          # Ed25519 & M-of-N manifests, PKARR z-base-32, BEP 44 DHT, Nostr WS, Tor SOCKS5h, federated search
 │   ├── pin-daemon/                        # Library@Home auto-pinning engine, BEP 33 estimator, weighted balancer, I2P SAM/SOCKS5/WG kill-switch
-│   └── reader-core/                       # Pure-native application backend, 10 GiB rolling seeder, EPUB parser/sanitizer, OPDS Wi-Fi Sync
+│   └── reader-core/                       # Pure-native application backend, remote curator sync, 5-tier download, 10 GiB seeder, EPUB/OPDS
 ├── tools/
 │   ├── container-indexer/                 # Legacy archive offset scanner CLI (`index`, `inspect-torrent`, `verify-slice`)
 │   ├── core-distiller/                    # Rolling BitTorrent v2 core packager & Cold-to-Hot CLI (`distill-v2`, `fetch`, `seed`)
 │   ├── search-index/                      # Search shard compiler & query CLI (`compile`, `compile-delta`, `build-offline-sqlite`, `query`)
-│   ├── curator-cli/                       # Governance & publishing CLI (`keygen`, `init-policy`, `init-manifest`, `co-sign`, `publish`, `resolve`, `search-federated`)
-│   └── library-pin/                       # Headless volunteer auto-pinning CLI (`library-pin --disk-budget 500GB --transport i2p`)
+│   ├── curator-cli/                       # Governance & publishing CLI (`keygen`, `init-policy`, `init-manifest`, `co-sign`, `invite`, `export-pack`, `publish`, `resolve`)
+│   └── library-pin/                       # Headless volunteer auto-pinning CLI (`library-pin --disk-budget 500GB --transport i2p --curator ...`)
 ├── deploy/
 │   ├── Dockerfile.library-pin             # Multi-stage non-root container image for `library-pin`
 │   └── docker-compose.library-pin.yml     # Volunteer stack pairing `i2pd` SAM v3.1 sidecar with `library-pin`
 └── pipeline/
     ├── config/default_curation.toml       # Tunable scoring weights, collection filters, and Core Library byte budget
     ├── sql/                               # Pure DuckDB SQL macros, normalization, work clustering, prose/STEM ranking
-    ├── src/curation_pipeline/             # Out-of-core DuckDB orchestrator (`distill-catalog` CLI)
-    └── tests/                             # Macro unit tests and full end-to-end cross-tool integration suite
+    ├── src/curation_pipeline/             # DuckDB orchestrator (`distill-catalog`) + Public-Domain & Torrent Importer (`build-starter-catalog`)
+    └── tests/                             # Macro unit tests, starter/torrent importer tests, and cross-tool E2E suite
 ```
 
 ---
@@ -303,7 +310,7 @@ $env:VCPKG_DEFAULT_TRIPLET = "x64-windows-static-md-rel"
 cd apps\reader-tauri
 npm ci
 npx @tauri-apps/cli@2 build --bundles msi
-# Output: target\release\bundle\msi\Raivo Archive_0.1.0_x64_en-US.msi
+# Output: target\release\bundle\msi\Raivo Archive_0.3.0_x64_en-US.msi
 ```
 
 Automated Windows `.msi` releases are also built directly on GitHub Actions via [`.github/workflows/release-windows-msi.yml`](.github/workflows/release-windows-msi.yml) on any `v*` tag push or manual workflow dispatch.
@@ -326,6 +333,34 @@ cargo run --release -p reader-tauri
 ---
 
 ## Operator & Curator CLI Workflows
+
+### 0. Build a Public-Domain Catalog & Connect Existing Torrents (1 Command)
+Upstream archives (Project Gutenberg, arXiv) and existing BitTorrent collections do **not** need to publish Ed25519 keys. Any curator can combine open-access catalogs and existing torrents into a signed Raivo Archive shard in minutes:
+
+```bash
+# Combine Project Gutenberg (~78.5k books), curated arXiv STEM papers, AND any existing torrents:
+#  - --torrents-dir: walks existing v1/v2 .torrent files (computes exact v1/v2 infohashes automatically)
+#  - --magnets-csv: imports a CSV of existing magnet:? links / infohashes / open-access URLs
+#  - --container-offsets: merges Cold-tier TAR/ZIP surgical piece slices from `container-indexer`
+pipeline/.venv/bin/build-starter-catalog \
+  --output /data/starter_manifest.parquet \
+  --arxiv-per-category 350 \
+  --torrents-dir /path/to/existing_torrents/ \
+  --magnets-csv /path/to/community_magnets.csv \
+  --container-offsets /data/container_offsets.parquet
+
+# Compile to 128 KiB content-addressed static chunks (hostable at $0/mo on GitHub Pages, R2, IPFS, or Tor)
+cargo run --release -p search-index -- compile \
+  --manifest /data/starter_manifest.parquet \
+  --shard-id starter-2026 --output-dir /data/starter_shard
+
+# Sign with your Ed25519 curator key and generate a clickable 1-click raivo:// invite link
+cargo run --release -p curator-cli -- init-manifest \
+  --key /keys/curator.json --curator-name "My Open Library" --sequence 1 \
+  --base-shard-manifest /data/starter_shard/index_manifest.json \
+  --relay https://your-static-mirror.example/catalog \
+  --output /data/starter_shard/root_manifest.json
+```
 
 ### 1. Index Legacy Containers & Distill Core Manifest
 ```bash
