@@ -2,7 +2,7 @@
 name = "bt-slicer"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Zero-metadata BEP 3 surgical v1 piece-range slicer, Content-Addressed Store, and Cold-to-Hot BitTorrent v2 promotion client backed by libtorrent-rasterbar."
 
 [dependencies]

@@ -2,7 +2,7 @@
 name = "curator-cli"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "CLI for serverless Ed25519 / M-of-N curator manifest signing, BEP 44 DHT / Nostr / Tor publishing & resolution, and federated multi-curator search"
 
 [dependencies]

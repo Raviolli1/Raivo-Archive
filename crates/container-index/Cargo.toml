@@ -2,7 +2,7 @@
 name = "container-index"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Streaming BitTorrent v1/v2/hybrid, TAR (ustar/GNU/PAX), and ZIP/ZIP64 byte-offset indexer with Parquet I/O and piece-slice verification."
 
 [dependencies]

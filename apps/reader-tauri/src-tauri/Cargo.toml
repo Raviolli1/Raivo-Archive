@@ -2,7 +2,7 @@
 name = "reader-tauri"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Pure native Desktop & Mobile Tauri v2 reader client for the Decentralized Digital Library"
 
 [lib]

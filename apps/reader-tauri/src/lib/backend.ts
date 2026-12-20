@@ -167,7 +167,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
   const used = previewBooks.reduce((a, b) => a + b.size_bytes, 0);
   const uploaded = previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
   return {
-    data_dir: '~/.local/share/org.decentralizedlibrary.reader',
+    data_dir: '~/.local/share/org.raivoarchive.reader',
     libtorrent_version: '2.0.10.0',
     listen_port: 48291,
     settings: previewSettings,

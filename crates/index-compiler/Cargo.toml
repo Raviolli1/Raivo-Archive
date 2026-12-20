@@ -2,7 +2,7 @@
 name = "index-compiler"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Compiles Phase 1/2 Parquet manifests into immutable 128 KiB content-addressed Tantivy base/delta shards (with optional BitTorrent v2/hybrid torrents) and zstd dictionary-compressed offline SQLite FTS5 catalogs."
 
 [dependencies]

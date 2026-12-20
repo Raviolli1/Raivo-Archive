@@ -2,7 +2,7 @@
 name = "library-pin"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Headless Library@Home volunteer auto-pinning CLI daemon (`library-pin --disk-budget 500GB --transport i2p`)"
 
 [dependencies]

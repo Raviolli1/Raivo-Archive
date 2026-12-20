@@ -2,7 +2,7 @@
 name = "search-index"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Phase 3 CLI for compiling 128 KiB content-addressed Tantivy shards, incremental delta segments, zstd dictionary-compressed offline SQLite FTS5 bundles, and querying over local/HTTP/live P2P libtorrent-rasterbar VFS."
 
 [dependencies]

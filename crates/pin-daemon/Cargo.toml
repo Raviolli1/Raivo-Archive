@@ -2,7 +2,7 @@
 name = "pin-daemon"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Library@Home headless auto-pinning daemon with BEP 33 DHT rarity balancing and fail-closed I2P SAM v3 / SOCKS5 / WireGuard privacy transports"
 
 [dependencies]

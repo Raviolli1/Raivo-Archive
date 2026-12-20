@@ -442,8 +442,35 @@ pub fn probe_socks5(
 /// Crucially, WireGuard (`wg0`) and loopback (`lo`) report `operstate = "unknown"` when UP,
 /// so this probe validates BOTH `operstate == "up"` AND `operstate == "unknown"` with `IFF_UP` (`0x1`)
 /// set in `/sys/class/net/<iface>/flags` — while rejecting `"down"`, `"notpresent"`, or missing interfaces.
+#[cfg(not(windows))]
 pub fn probe_network_interface(interface: &str) -> Result<String, PinDaemonError> {
     probe_network_interface_in_sysfs(Path::new("/sys/class/net"), interface)
+}
+
+#[cfg(windows)]
+pub fn probe_network_interface(interface: &str) -> Result<String, PinDaemonError> {
+    if interface.trim().is_empty() {
+        return Err(PinDaemonError::InvalidConfig(
+            "invalid empty network interface name".into(),
+        ));
+    }
+    let output = std::process::Command::new("netsh")
+        .args(["interface", "show", "interface", &format!("name={interface}")])
+        .output()
+        .map_err(|e| {
+            PinDaemonError::PrivacyPreflightFailed(format!(
+                "failed to query Windows interface '{interface}' via netsh: {e}"
+            ))
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lower = stdout.to_ascii_lowercase();
+    if output.status.success() && lower.contains("connected") {
+        Ok(format!("Windows interface '{interface}' connected"))
+    } else {
+        Err(PinDaemonError::PrivacyPreflightFailed(format!(
+            "Windows network interface '{interface}' is not connected"
+        )))
+    }
 }
 
 pub(crate) fn probe_network_interface_in_sysfs(
@@ -592,7 +619,11 @@ impl KillSwitchSupervisor {
                 self.probe_timeout,
             )?,
             PrivacyTransport::WireGuardInterface { interface, .. } => {
-                probe_network_interface_in_sysfs(&self.sysfs_net_root, interface)?
+                if self.sysfs_net_root == Path::new("/sys/class/net") {
+                    probe_network_interface(interface)?
+                } else {
+                    probe_network_interface_in_sysfs(&self.sysfs_net_root, interface)?
+                }
             }
             PrivacyTransport::Clearnet {
                 listen_interfaces, ..

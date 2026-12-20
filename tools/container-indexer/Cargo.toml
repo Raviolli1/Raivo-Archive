@@ -2,7 +2,7 @@
 name = "container-indexer"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "CLI for streaming BitTorrent v1/v2/hybrid + TAR/ZIP byte-offset indexing into Parquet for Phase 1 metadata distillation."
 
 [dependencies]

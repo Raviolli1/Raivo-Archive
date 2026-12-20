@@ -588,7 +588,7 @@ pub fn run() {
             let data_dir = app
                 .path()
                 .app_data_dir()
-                .unwrap_or_else(|_| PathBuf::from("./alexandria_reader_data"));
+                .unwrap_or_else(|_| PathBuf::from("./raivo_archive_data"));
             let engine = ReaderEngine::open(&data_dir, false)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
             app.manage(AppState {
@@ -619,7 +619,7 @@ pub fn run() {
             seed_sample_catalog,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Alexandria Reader Tauri v2 application");
+        .expect("error while running Raivo Archive Tauri v2 application");
 }
 
 #[cfg(test)]
@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn sample_bootstrap_creates_valid_pdf_and_federated_epub_catalog() {
         let dir = std::env::temp_dir().join(format!(
-            "alexandria_tauri_test_{}",
+            "raivo_archive_tauri_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

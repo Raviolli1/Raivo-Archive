@@ -349,8 +349,8 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">A</div>
-        <h1>Alexandria</h1>
+        <div class="brand-mark" aria-hidden="true">R</div>
+        <h1>Raivo Archive</h1>
       </div>
 
       <form

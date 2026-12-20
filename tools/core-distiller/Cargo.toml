@@ -2,7 +2,7 @@
 name = "core-distiller"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Phase 2 rolling Core Library extractor, thematic BitTorrent v2/hybrid collection packager, and Cold-to-Hot fetch/seed CLI backed by libtorrent-rasterbar 2.0."
 
 [dependencies]

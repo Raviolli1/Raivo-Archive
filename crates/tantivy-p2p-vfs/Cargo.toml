@@ -2,7 +2,7 @@
 name = "tantivy-p2p-vfs"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Zero-backend range-fetching Tantivy Directory over content-addressed 128 KiB chunks (local, static HTTP, and live libtorrent-rasterbar P2P), multi-shard delta search, and offline SQLite FTS5 search."
 
 [dependencies]

@@ -2,7 +2,7 @@
 name = "archive-schema"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Canonical schemas, hash utilities, and BEP 52 Merkle root primitives for the decentralized library architecture."
 
 [dependencies]

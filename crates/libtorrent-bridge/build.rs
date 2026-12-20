@@ -1,4 +1,27 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
 fn main() {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        build_windows();
+    } else {
+        build_unix();
+    }
+
+    println!("cargo:rerun-if-changed=src/ffi.rs");
+    println!("cargo:rerun-if-changed=cpp/bridge.hpp");
+    println!("cargo:rerun-if-changed=cpp/bridge.cpp");
+    println!("cargo:rerun-if-env-changed=LIBTORRENT_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=LIBTORRENT_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=LIBTORRENT_SHARED");
+    println!("cargo:rerun-if-env-changed=VCPKG_ROOT");
+    println!("cargo:rerun-if-env-changed=VCPKG_DEFAULT_TRIPLET");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn build_unix() {
     let lt = pkg_config::Config::new()
         .atleast_version("2.0")
         .probe("libtorrent-rasterbar")
@@ -25,8 +48,179 @@ fn main() {
     }
 
     build.compile("libtorrent_bridge_cpp");
+}
 
-    println!("cargo:rerun-if-changed=src/ffi.rs");
-    println!("cargo:rerun-if-changed=cpp/bridge.hpp");
-    println!("cargo:rerun-if-changed=cpp/bridge.cpp");
+#[cfg(target_os = "windows")]
+fn build_unix() {
+    unreachable!("build_unix should not run on Windows hosts targeting Windows");
+}
+
+fn build_windows() {
+    let (include_dir, lib_dir) = resolve_windows_libtorrent_dirs();
+
+    let mut build = cxx_build::bridge("src/ffi.rs");
+    build
+        .file("cpp/bridge.cpp")
+        .include("cpp")
+        .include(&include_dir)
+        .flag_if_supported("/std:c++17")
+        .flag_if_supported("/EHsc")
+        .flag_if_supported("/bigobj")
+        .flag_if_supported("/wd4996")
+        .define("WIN32_LEAN_AND_MEAN", None)
+        .define("NOMINMAX", None)
+        .define("_WIN32_WINNT", "0x0A00")
+        .define("BOOST_ALL_NO_LIB", None);
+
+    // Parse exact ABI defines emitted by vcpkg's libtorrent-rasterbar.pc when present so
+    // struct layouts (e.g. TORRENT_USE_OPENSSL, TORRENT_USE_I2P, TORRENT_LINKING_SHARED)
+    // match the prebuilt static/shared library 100% identically.
+    let pc_defines = parse_pc_defines(&lib_dir.join("pkgconfig").join("libtorrent-rasterbar.pc"));
+    if pc_defines.is_empty() {
+        build
+            .define("TORRENT_USE_OPENSSL", None)
+            .define("TORRENT_USE_LIBCRYPTO", None)
+            .define("TORRENT_SSL_PEERS", None)
+            .define("TORRENT_USE_I2P", "1");
+        if env::var("LIBTORRENT_SHARED").as_deref() == Ok("1") {
+            build.define("TORRENT_LINKING_SHARED", None);
+        }
+    } else {
+        for (key, val) in &pc_defines {
+            match val {
+                Some(v) => build.define(key, v.as_str()),
+                None => build.define(key, None),
+            };
+        }
+    }
+
+    build.compile("libtorrent_bridge_cpp");
+
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+
+    // Auto-detect libtorrent static/import library name in lib_dir
+    let lt_lib_name = if lib_dir.join("torrent-rasterbar.lib").is_file() {
+        "torrent-rasterbar"
+    } else if lib_dir.join("libtorrent-rasterbar.lib").is_file() {
+        "libtorrent-rasterbar"
+    } else if lib_dir.join("libtorrent.lib").is_file() {
+        "libtorrent"
+    } else {
+        "torrent-rasterbar"
+    };
+    println!("cargo:rustc-link-lib={lt_lib_name}");
+
+    if lib_dir.join("libssl.lib").is_file() {
+        println!("cargo:rustc-link-lib=libssl");
+    } else if lib_dir.join("ssl.lib").is_file() {
+        println!("cargo:rustc-link-lib=ssl");
+    }
+    if lib_dir.join("libcrypto.lib").is_file() {
+        println!("cargo:rustc-link-lib=libcrypto");
+    } else if lib_dir.join("crypto.lib").is_file() {
+        println!("cargo:rustc-link-lib=crypto");
+    }
+
+    // Link any compiled Boost static/import libraries present in vcpkg's lib dir
+    // (handles both `boost_*` and static `libboost_*` naming conventions).
+    if let Ok(entries) = fs::read_dir(&lib_dir) {
+        let mut boost_libs = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("lib") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let low = stem.to_ascii_lowercase();
+                    let trimmed = low.strip_prefix("lib").unwrap_or(&low);
+                    if trimmed.starts_with("boost_system")
+                        || trimmed.starts_with("boost_random")
+                        || trimmed.starts_with("boost_chrono")
+                        || trimmed.starts_with("boost_thread")
+                        || trimmed.starts_with("boost_date_time")
+                    {
+                        boost_libs.push(stem.to_owned());
+                    }
+                }
+            }
+        }
+        boost_libs.sort();
+        for lib in boost_libs {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
+
+    // Standard Windows networking, crypto, and runtime libraries needed by Boost.Asio + OpenSSL + libtorrent
+    for sys_lib in [
+        "ws2_32",
+        "iphlpapi",
+        "crypt32",
+        "ncrypt",
+        "mswsock",
+        "bcrypt",
+        "advapi32",
+        "user32",
+        "dbghelp",
+        "powrprof",
+        "secur32",
+        "gdi32",
+        "ole32",
+    ] {
+        println!("cargo:rustc-link-lib={sys_lib}");
+    }
+}
+
+fn parse_pc_defines(pc_path: &Path) -> Vec<(String, Option<String>)> {
+    let Ok(content) = fs::read_to_string(pc_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Cflags:") {
+            for token in rest.split_whitespace() {
+                if let Some(def) = token.strip_prefix("-D").or_else(|| token.strip_prefix("/D")) {
+                    if let Some((k, v)) = def.split_once('=') {
+                        out.push((k.to_owned(), Some(v.to_owned())));
+                    } else if !def.is_empty() {
+                        out.push((def.to_owned(), None));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_windows_libtorrent_dirs() -> (PathBuf, PathBuf) {
+    if let (Ok(inc), Ok(lib)) = (
+        env::var("LIBTORRENT_INCLUDE_DIR"),
+        env::var("LIBTORRENT_LIB_DIR"),
+    ) {
+        return (PathBuf::from(inc), PathBuf::from(lib));
+    }
+
+    let vcpkg_root = env::var("VCPKG_ROOT")
+        .or_else(|_| env::var("VCPKG_INSTALLATION_ROOT"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\vcpkg"));
+
+    let mut candidate_triplets = Vec::new();
+    if let Ok(t) = env::var("VCPKG_DEFAULT_TRIPLET") {
+        candidate_triplets.push(t);
+    }
+    candidate_triplets.push("x64-windows-static-md".to_owned());
+    candidate_triplets.push("x64-windows".to_owned());
+
+    for triplet in &candidate_triplets {
+        let base = vcpkg_root.join("installed").join(triplet);
+        let inc = base.join("include");
+        let lib = base.join("lib");
+        if inc.join("libtorrent").join("session.hpp").is_file() && lib.is_dir() {
+            return (inc, lib);
+        }
+    }
+
+    panic!(
+        "libtorrent-rasterbar >= 2.0 headers/libs not found for Windows. \
+         Install via `vcpkg install libtorrent:x64-windows-static-md` and set \
+         VCPKG_ROOT or LIBTORRENT_INCLUDE_DIR + LIBTORRENT_LIB_DIR."
+    );
 }

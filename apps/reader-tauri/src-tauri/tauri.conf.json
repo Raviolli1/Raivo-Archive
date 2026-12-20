@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Alexandria Reader",
+  "productName": "Raivo Archive",
   "version": "0.1.0",
-  "identifier": "org.decentralizedlibrary.reader",
+  "identifier": "org.raivoarchive.reader",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:5173",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Alexandria — Decentralized Library",
+        "title": "Raivo Archive",
         "width": 1280,
         "height": 840,
         "minWidth": 880,
@@ -27,12 +27,26 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "copyright": "Copyright (c) 2026 Raivo-Archive Contributors (MITNC-1.0)",
+    "licenseFile": "LICENSE.rtf",
+    "shortDescription": "Zero-chokepoint decentralized digital library reader",
+    "longDescription": "Local-first desktop and mobile reader with federated zero-backend search, BitTorrent v2 and legacy piece-range transport, built-in EPUB/PDF reader, and KOReader local Wi-Fi Sync.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
-      "icons/icon.png"
+      "icons/icon.png",
+      "icons/icon.ico"
     ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "wix": {
+        "language": "en-US",
+        "upgradeCode": "9f7c4a2e-6d18-4b93-a5e1-3c8f2b7104d9"
+      }
+    },
     "android": {
       "minSdkVersion": 24
     },

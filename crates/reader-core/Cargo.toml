@@ -2,7 +2,7 @@
 name = "reader-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Pure native desktop/mobile library engine uniting federated search, 1-click Cold-to-Hot downloads, 10 GB rolling Hot-tier seeding, native EPUB reading, and KOReader/OPDS local Wi-Fi sync"
 
 [dependencies]
