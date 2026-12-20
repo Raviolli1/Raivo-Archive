@@ -580,6 +580,20 @@ pub fn fetch_url_bytes(
     max_bytes: usize,
     accept: Option<&str>,
 ) -> Result<Vec<u8>, ManifestError> {
+    fetch_url_bytes_with_auth(url, socks5_proxy, timeout, max_bytes, accept, None)
+}
+
+/// Downloads arbitrary binary, JSON, or XML bytes over `http://` or `https://` with optional
+/// HTTP Basic Auth credentials (for authenticated OPDS 1.2/2.0 catalogs such as Calibre-Web,
+/// Kavita, Komga, or Standard Ebooks Patrons), optional `SOCKS5h` proxy, and `.onion` DNS-leak guard.
+pub fn fetch_url_bytes_with_auth(
+    url: &str,
+    socks5_proxy: Option<&str>,
+    timeout: Duration,
+    max_bytes: usize,
+    accept: Option<&str>,
+    basic_auth: Option<(&str, Option<&str>)>,
+) -> Result<Vec<u8>, ManifestError> {
     let trimmed = url.trim();
     let rest = if let Some(r) = trimmed.strip_prefix("https://") {
         r
@@ -616,7 +630,7 @@ pub fn fetch_url_bytes(
 
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
-        .user_agent("raivo-archive/0.3");
+        .user_agent("raivo-archive/0.5");
     if let Some(proxy_addr) = socks5_proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy_url = if proxy_addr.contains("://") {
             proxy_addr.to_owned()
@@ -637,6 +651,9 @@ pub fn fetch_url_bytes(
     let mut req = client.get(trimmed);
     if let Some(acc) = accept {
         req = req.header(reqwest::header::ACCEPT, acc);
+    }
+    if let Some((user, pass)) = basic_auth {
+        req = req.basic_auth(user, pass);
     }
     let resp = req.send().map_err(|e| ManifestError::Transport {
         transport: trimmed.to_owned(),

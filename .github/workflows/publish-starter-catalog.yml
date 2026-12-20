@@ -10,6 +10,14 @@ on:
         description: "arXiv STEM papers per category (10 categories)"
         required: false
         default: "350"
+      ia_limit:
+        description: "Internet Archive Public-Domain works with live BitTorrent infohashes"
+        required: false
+        default: "15000"
+      oapen_limit:
+        description: "OAPEN peer-reviewed open-access academic books (0 = all)"
+        required: false
+        default: "25000"
 
 permissions:
   contents: write
@@ -57,15 +65,19 @@ jobs:
           pipeline/.venv/bin/pip install --upgrade pip
           pipeline/.venv/bin/pip install -e pipeline
 
-      - name: Build Public-Domain Starter Catalog Parquet (Project Gutenberg + arXiv STEM)
+      - name: Build Expanded Public-Domain & Open-Access Starter Catalog Parquet
         env:
           ARXIV_PER_CAT: ${{ inputs.arxiv_per_category || '350' }}
+          IA_LIMIT: ${{ inputs.ia_limit || '15000' }}
+          OAPEN_LIMIT: ${{ inputs.oapen_limit || '25000' }}
         run: |
           mkdir -p /tmp/starter_build
           pipeline/.venv/bin/build-starter-catalog \
             --output /tmp/starter_build/core_manifest.parquet \
             --summary-json /tmp/starter_build/summary.json \
-            --arxiv-per-category "$ARXIV_PER_CAT"
+            --arxiv-per-category "$ARXIV_PER_CAT" \
+            --ia-limit "$IA_LIMIT" \
+            --oapen-limit "$OAPEN_LIMIT"
           cat /tmp/starter_build/summary.json
 
       - name: Compile 128 KiB chunked Tantivy shard
@@ -119,13 +131,13 @@ jobs:
           INVITE_URI=$(./target/release/curator-cli invite \
             --alias "Raivo Public-Domain Starter" \
             --pubkey "$PKARR_URI" \
-            --description "Opt-in public-domain starter catalog (~78k Project Gutenberg EPUBs + ~3k arXiv open-access STEM PDFs). 1-click removable." \
+            --description "Opt-in public-domain & open-access starter catalog (Project Gutenberg EPUBs, Internet Archive BitTorrent swarms, OAPEN academic OA books, arXiv STEM PDFs, and Standard Ebooks). 1-click removable." \
             --trust-priority 75 \
             --mirror-url "$MIRROR_BASE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["invite_uri"])')
 
           ./target/release/curator-cli export-pack \
             --pack-name "Raivo Public-Domain Starter Pack" \
-            --description "Verified public-domain books (Project Gutenberg) and open-access STEM papers (arXiv)." \
+            --description "Verified public-domain & open-access catalog: Project Gutenberg, Internet Archive BitTorrent swarms, OAPEN academic books, arXiv STEM, and Standard Ebooks." \
             --maintainer "Raivo Archive" \
             --invite "$INVITE_URI" \
             --output /tmp/starter_build/starter-pack.json

@@ -1,20 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import { formatBytes, governanceLabel, shortHash, sourceTierLabel } from './format';
 import {
+  addOpdsCatalog,
   checkForUpdates,
   enableStarterCatalog,
   getAppStatus,
   getStarterCatalogInfo,
   installLatestUpdate,
   listLocalLibrary,
+  listOpdsCatalogs,
+  listOpdsPresets,
   openEpubBook,
   pickBooksStorageFolder,
+  removeOpdsCatalog,
   searchCatalog,
   setBooksStorageDir,
   startDownload,
   startWifiSync,
   stopWifiSync,
   syncCurators,
+  toggleOpdsCatalog,
   togglePinBook,
 } from './backend';
 
@@ -33,12 +38,13 @@ describe('format utilities', () => {
     expect(sourceTierLabel('cold-v1-promoted')).toBe('Cold v1 Sliced → Hot');
     expect(sourceTierLabel('legacy-v1-magnet')).toBe('Legacy v1 Magnet → Hot');
     expect(sourceTierLabel('open-access-promoted')).toBe('Open-Access → Hot v2');
+    expect(sourceTierLabel('opds-promoted')).toBe('OPDS Library → Hot v2');
     expect(sourceTierLabel('hot-v2-magnet')).toBe('Hot BT v2 Magnet');
   });
 });
 
 describe('dual-mode reader backend contract', () => {
-  it('supports faceted search, download, EPUB open, pinning, starter catalog, and Wi-Fi Sync lifecycle', async () => {
+  it('supports faceted search, download, EPUB open, pinning, starter catalog, OPDS feeds, and Wi-Fi Sync lifecycle', async () => {
     const status = await getAppStatus();
     expect(status.settings.rolling_cache_budget_bytes).toBe(10 * 1024 * 1024 * 1024);
     expect(status.settings.upload_rate_limit_kbps).toBe(256);
@@ -51,6 +57,18 @@ describe('dual-mode reader backend contract', () => {
     expect(enabled.synced_count).toBe(1);
     const synced = await syncCurators();
     expect(synced.failed_count).toBe(0);
+
+    const presets = await listOpdsPresets();
+    expect(presets.length).toBeGreaterThanOrEqual(3);
+    const addedOpds = await addOpdsCatalog({
+      id: presets[0].id,
+      alias: presets[0].alias,
+      url: presets[0].url,
+      search_template: presets[0].search_template,
+      feed_format: presets[0].feed_format,
+    });
+    expect(addedOpds).toHaveLength(1);
+    expect((await listOpdsCatalogs())[0].enabled).toBe(true);
 
     const stemPdf = await searchCatalog({
       text: 'Communication',
@@ -67,8 +85,13 @@ describe('dual-mode reader backend contract', () => {
     });
     expect(stemPdf.hits).toHaveLength(1);
     expect(stemPdf.hits[0].doc.title).toContain('Mathematical Theory');
+    expect((stemPdf.hits[0].sources ?? []).length).toBeGreaterThanOrEqual(2);
 
-    const dl = await startDownload(stemPdf.hits[0].doc);
+    const toggled = await toggleOpdsCatalog(presets[0].id, false);
+    expect(toggled[0].enabled).toBe(false);
+    expect(await removeOpdsCatalog(presets[0].id)).toHaveLength(0);
+
+    const dl = await startDownload(stemPdf.hits[0].doc, stemPdf.hits[0].sources ?? []);
     expect(dl.state).toBe('completed');
     const shelf = await listLocalLibrary();
     expect(shelf.some((b) => b.file_sha256 === stemPdf.hits[0].doc.file_sha256)).toBe(true);

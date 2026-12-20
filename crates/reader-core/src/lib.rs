@@ -14,6 +14,7 @@ pub mod config;
 pub mod engine;
 pub mod epub;
 pub mod error;
+pub mod opds;
 pub mod seeder;
 pub mod updater;
 pub mod wifi_sync;
@@ -28,6 +29,11 @@ pub use epub::{
     ParsedEpubBook,
 };
 pub use error::ReaderCoreError;
+pub use manifest::WorkMirrorSource;
+pub use opds::{
+    builtin_opds_presets, merge_multi_source_hits, OpdsCatalogPreset, OpdsCatalogStore,
+    OpdsCatalogSubscription, OpdsCatalogView,
+};
 pub use seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
 pub use updater::{
     check_latest_github_release, download_and_verify_update, is_newer_version, parse_semver,

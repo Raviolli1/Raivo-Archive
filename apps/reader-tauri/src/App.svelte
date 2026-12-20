@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import {
     addCuratorSubscription,
+    addOpdsCatalog,
     checkForUpdates,
     confirmImportCuratorPack,
     confirmSubscribeInvite,
@@ -16,6 +17,8 @@
     isTauriRuntime,
     listCurators,
     listLocalLibrary,
+    listOpdsCatalogs,
+    listOpdsPresets,
     listRecommendedCurators,
     listenDeepLinks,
     openBooksFolder,
@@ -23,6 +26,7 @@
     pickBooksStorageFolder,
     previewCuratorInput,
     removeCuratorSubscription,
+    removeOpdsCatalog,
     searchCatalog,
     seedSampleCatalog,
     setBooksStorageDir,
@@ -30,6 +34,7 @@
     subscribeRecommendedCurator,
     syncCurators,
     takePendingDeepLinks,
+    toggleOpdsCatalog,
     togglePinBook,
     updateSettings,
   } from './lib/backend';
@@ -47,11 +52,14 @@
     CuratorSubscription,
     DiscoveredCurator,
     FederatedSearchResponse,
+    OpdsCatalogPreset,
+    OpdsCatalogView,
     PrivacyTransport,
     ReaderSettings,
     StarterCatalogInfo,
     UpdateCheckResult,
     WifiSyncStatus,
+    WorkMirrorSource,
   } from './lib/types';
 
   type ActiveTab = 'discover' | 'library' | 'curators' | 'settings';
@@ -62,6 +70,8 @@
   let localBooks = $state<CachedBookEntry[]>([]);
   let curators = $state<CuratorSubscription[]>([]);
   let recommendedCurators = $state<DiscoveredCurator[]>([]);
+  let opdsCatalogs = $state<OpdsCatalogView[]>([]);
+  let opdsPresets = $state<OpdsCatalogPreset[]>([]);
   let starterInfo = $state<StarterCatalogInfo | null>(null);
   let wifiSync = $state<WifiSyncStatus | null>(null);
 
@@ -69,6 +79,7 @@
   let searching = $state<boolean>(false);
   let enablingStarter = $state<boolean>(false);
   let syncingCurators = $state<boolean>(false);
+  let addingOpds = $state<boolean>(false);
   let downloadingSha = $state<Record<string, boolean>>({});
   let openReaderBook = $state<CachedBookEntry | null>(null);
   let showWifiModal = $state<boolean>(false);
@@ -92,6 +103,12 @@
   let importModalError = $state<string | null>(null);
   let copiedInviteAlias = $state<string | null>(null);
   let unlistenDeepLinks: (() => void) | null = null;
+
+  // Custom OPDS library form
+  let newOpdsAlias = $state<string>('');
+  let newOpdsUrl = $state<string>('');
+  let newOpdsUsername = $state<string>('');
+  let newOpdsPassword = $state<string>('');
 
   // Faceted search filters
   let queryText = $state<string>('');
@@ -129,7 +146,7 @@
   let offlineSqlitePath = $state<string>('');
 
   const versionTooltip = $derived.by(() => {
-    const cur = status?.app_version ?? '0.4.0';
+    const cur = status?.app_version ?? '0.5.0';
     if (checkingUpdates) return `Raivo Archive v${cur} — Checking GitHub Releases…`;
     if (updateInfo?.update_available) {
       return `Raivo Archive v${cur} — Update available: ${updateInfo.latest_tag} (click to update)`;
@@ -139,6 +156,9 @@
     }
     return `Raivo Archive v${cur} — Click for version info & GitHub updates`;
   });
+
+  const enabledOpdsCount = $derived(opdsCatalogs.filter((c) => c.enabled).length);
+  const totalSourceCount = $derived(curators.length + enabledOpdsCount);
 
   const localBySha = $derived(
     new Map(localBooks.map((b) => [b.file_sha256.toLowerCase(), b]))
@@ -164,12 +184,33 @@
     })
   );
 
-  function transportHint(doc: CatalogDocument): string {
-    if (doc.v2_infohash || doc.bt2_merkle_root) return 'Hot BT v2 Swarm';
-    if (doc.retrieval_json) return 'Cold v1 Piece Slice';
-    if (doc.v1_infohash) return 'Legacy BT v1 Magnet → Hot v2';
-    if (doc.oa_pdf_url) return 'Open-Access WebSeed → Hot v2';
-    return 'Swarm';
+  function transportHint(doc: CatalogDocument, sources?: WorkMirrorSource[]): string {
+    const extra = sources && sources.length > 1 ? ` · ${sources.length} mirrors` : '';
+    if (doc.v2_infohash || doc.bt2_merkle_root) return `Hot BT v2 Swarm${extra}`;
+    if (doc.retrieval_json) return `Cold v1 Piece Slice${extra}`;
+    if (doc.v1_infohash) return `BitTorrent Swarm → Hot v2${extra}`;
+    if (sources?.some((s) => s.source_kind === 'opds')) return `OPDS Library → Hot v2${extra}`;
+    if (doc.oa_pdf_url) return `Open-Access WebSeed → Hot v2${extra}`;
+    return `Swarm${extra}`;
+  }
+
+  function mirrorChipKind(m: WorkMirrorSource): 'bt' | 'opds' | 'oa' {
+    if (m.v2_infohash || m.v1_infohash || m.retrieval_json) return 'bt';
+    if (m.source_kind === 'opds') return 'opds';
+    return 'oa';
+  }
+
+  function mirrorChipLabel(m: WorkMirrorSource): string {
+    const tag = m.v2_infohash
+      ? '⚡ BT v2'
+      : m.v1_infohash
+        ? '⚡ BT Swarm'
+        : m.retrieval_json
+          ? '⚡ Cold Slice'
+          : m.source_kind === 'opds'
+            ? 'OPDS'
+            : 'WebSeed';
+    return `${m.source_label} · ${tag} (${m.format.toUpperCase()})`;
   }
 
   const cachePercent = $derived(
@@ -198,11 +239,13 @@
 
   async function refreshAll() {
     try {
-      const [st, books, curs, recs, starter] = await Promise.all([
+      const [st, books, curs, recs, opdsList, presets, starter] = await Promise.all([
         getAppStatus(),
         listLocalLibrary(),
         listCurators(),
         listRecommendedCurators(),
+        listOpdsCatalogs(),
+        listOpdsPresets(),
         getStarterCatalogInfo(),
       ]);
       status = st;
@@ -210,6 +253,8 @@
       localBooks = books;
       curators = curs;
       recommendedCurators = recs;
+      opdsCatalogs = opdsList;
+      opdsPresets = presets;
       starterInfo = starter;
       syncSettingsForm(st.settings);
     } catch (err) {
@@ -249,12 +294,12 @@
     }
   }
 
-  async function handleDownload(doc: CatalogDocument) {
+  async function handleDownload(doc: CatalogDocument, fallbackSources: WorkMirrorSource[] = []) {
     const key = (doc.file_sha256 ?? doc.work_cluster_id).toLowerCase();
     downloadingSha = { ...downloadingSha, [key]: true };
     notice = null;
     try {
-      const job = await startDownload(doc);
+      const job = await startDownload(doc, fallbackSources);
       await refreshAll();
       if (job.completed_book) {
         notice = {
@@ -266,6 +311,105 @@
       notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
     } finally {
       downloadingSha = { ...downloadingSha, [key]: false };
+    }
+  }
+
+  async function handleDownloadPreferredMirror(
+    doc: CatalogDocument,
+    chosen: WorkMirrorSource,
+    allSources: WorkMirrorSource[]
+  ) {
+    const focusedDoc: CatalogDocument = {
+      ...doc,
+      format: chosen.format || doc.format,
+      file_sha256: chosen.file_sha256 ?? doc.file_sha256,
+      v2_infohash: chosen.v2_infohash,
+      v1_infohash: chosen.v1_infohash,
+      retrieval_json: chosen.retrieval_json,
+      oa_pdf_url: chosen.oa_pdf_url,
+    };
+    const orderedFallbacks = [chosen, ...allSources.filter((s) => s !== chosen)];
+    await handleDownload(focusedDoc, orderedFallbacks);
+  }
+
+  async function handleAddOpdsPreset(preset: OpdsCatalogPreset) {
+    if (preset.requires_auth) {
+      newOpdsAlias = preset.alias;
+      newOpdsUrl = preset.url;
+      notice = {
+        kind: 'info',
+        text: `Pre-filled "${preset.alias}" below — enter your Username/Email (and Password if needed) and click Connect OPDS Library.`,
+      };
+      return;
+    }
+    addingOpds = true;
+    notice = null;
+    try {
+      opdsCatalogs = await addOpdsCatalog({
+        id: preset.id,
+        alias: preset.alias,
+        url: preset.url,
+        search_template: preset.search_template,
+        feed_format: preset.feed_format,
+      });
+      await refreshAll();
+      await runSearch();
+      notice = {
+        kind: 'info',
+        text: `Connected "${preset.alias}" (${preset.feed_format.toUpperCase()}). Search Discover to merge results across all sources.`,
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      addingOpds = false;
+    }
+  }
+
+  async function handleAddCustomOpds(ev: SubmitEvent) {
+    ev.preventDefault();
+    if (!newOpdsUrl.trim() || addingOpds) return;
+    addingOpds = true;
+    notice = null;
+    try {
+      opdsCatalogs = await addOpdsCatalog({
+        alias: newOpdsAlias.trim() || null,
+        url: newOpdsUrl.trim(),
+        username: newOpdsUsername.trim() || null,
+        password: newOpdsPassword || null,
+      });
+      const addedName = newOpdsAlias.trim() || newOpdsUrl.trim();
+      newOpdsAlias = '';
+      newOpdsUrl = '';
+      newOpdsUsername = '';
+      newOpdsPassword = '';
+      await refreshAll();
+      await runSearch();
+      notice = { kind: 'info', text: `Connected OPDS library "${addedName}".` };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      addingOpds = false;
+    }
+  }
+
+  async function handleToggleOpds(cat: OpdsCatalogView) {
+    try {
+      opdsCatalogs = await toggleOpdsCatalog(cat.id, !cat.enabled);
+      await refreshAll();
+      await runSearch();
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function handleRemoveOpds(cat: OpdsCatalogView) {
+    try {
+      opdsCatalogs = await removeOpdsCatalog(cat.id);
+      await refreshAll();
+      await runSearch();
+      notice = { kind: 'info', text: `Removed OPDS library "${cat.alias}".` };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
     }
   }
 
@@ -800,14 +944,14 @@
             {:else if updateInfo?.update_available}
               Update {updateInfo.latest_tag}
             {:else}
-              v{status?.app_version ?? '0.4.0'}
+              v{status?.app_version ?? '0.5.0'}
             {/if}
           </button>
 
           {#if showUpdatePopover}
             <div class="version-popover" role="dialog" aria-label="Raivo Archive Version and Updates">
               <div class="version-popover-head">
-                <strong>Raivo Archive v{status?.app_version ?? '0.4.0'}</strong>
+                <strong>Raivo Archive v{status?.app_version ?? '0.5.0'}</strong>
                 {#if updateInfo?.update_available}
                   <span class="tag tag-accent">{updateInfo.latest_tag} ready</span>
                 {:else if updateInfo}
@@ -921,7 +1065,7 @@
           class={`nav-tab ${activeTab === 'curators' ? 'active' : ''}`}
           onclick={() => (activeTab = 'curators')}
         >
-          Curators ({curators.length})
+          Sources ({totalSourceCount})
         </button>
         <button
           id="tab-settings"
@@ -1000,13 +1144,16 @@
           STEM / Vector PDF
         </label>
 
-        {#if curators.length > 1}
+        {#if totalSourceCount > 1}
           <div class="facet-group">
-            <label for="facet-curator">Curator</label>
+            <label for="facet-curator">Source</label>
             <select id="facet-curator" bind:value={filterCurator} onchange={() => void runSearch()}>
-              <option value="">All ({curators.length})</option>
+              <option value="">All ({totalSourceCount})</option>
               {#each curators as c (c.alias)}
-                <option value={c.alias}>{c.alias}</option>
+                <option value={c.alias}>✓ {c.alias}</option>
+              {/each}
+              {#each opdsCatalogs.filter((c) => c.enabled) as cat (cat.id)}
+                <option value={cat.alias}>OPDS: {cat.alias}</option>
               {/each}
             </select>
           </div>
@@ -1014,22 +1161,23 @@
 
         <div class="facet-meta">
           {#if searching}
-            Querying shards…
+            Querying sources…
           {:else if searchResult}
             {searchResult.hits.length} result{searchResult.hits.length === 1 ? '' : 's'} ·
-            {searchResult.curators_queried} curator{searchResult.curators_queried === 1 ? '' : 's'} ·
+            {searchResult.curators_queried} source{searchResult.curators_queried === 1 ? '' : 's'} ·
             {formatBytes(searchResult.telemetry.remote_bytes_fetched)} fetched
           {/if}
         </div>
       </section>
 
-      {#if curators.length === 0 && !status?.settings.offline_sqlite_path}
+      {#if totalSourceCount === 0 && !status?.settings.offline_sqlite_path}
         <div class="empty-state">
           <h2>Zero-Backend Local Search Ready</h2>
           <p>
-            Connect the opt-in signed <strong>Public-Domain Starter Catalog</strong> (~78,000 Project
-            Gutenberg EPUBs + ~3,000 arXiv open-access STEM PDFs, 1-click removable anytime), paste a
-            community <code>raivo://</code> invite link, or load the offline 3-book demo.
+            Connect the opt-in signed <strong>Public-Domain &amp; Open-Access Starter Catalog</strong>
+            (Project Gutenberg EPUBs, Internet Archive BitTorrent swarms, OAPEN academic books, arXiv STEM PDFs,
+            and Standard Ebooks — 1-click removable anytime), connect live <strong>OPDS 1.2 / 2.0</strong> libraries,
+            or load the offline 3-book demo.
           </p>
           <div class="action-row" style="justify-content: center; flex-wrap: wrap;">
             <button
@@ -1040,11 +1188,11 @@
             >
               {enablingStarter ? 'Verifying & Syncing…' : 'Connect Public-Domain Starter Catalog'}
             </button>
+            <button class="btn btn-secondary" onclick={() => (activeTab = 'curators')}>
+              Connect OPDS Libraries &amp; Curators
+            </button>
             <button id="bootstrap-sample-btn" class="btn btn-secondary" onclick={handleBootstrapSample}>
               Load Offline 3-Book Demo
-            </button>
-            <button class="btn btn-secondary" onclick={() => (activeTab = 'curators')}>
-              Add Community Curator
             </button>
           </div>
         </div>
@@ -1081,9 +1229,14 @@
                   {#if hit.doc.language}
                     <span>{hit.doc.language.toUpperCase()}</span>
                   {/if}
-                  <span>{formatBytes(hit.doc.filesize)}</span>
+                  {#if hit.doc.filesize > 0}
+                    <span>{formatBytes(hit.doc.filesize)}</span>
+                  {/if}
                   {#if hit.doc.is_stem}
                     <span class="tag tag-amber">STEM</span>
+                  {/if}
+                  {#if (hit.sources?.length ?? 0) > 1}
+                    <span class="tag tag-accent">{hit.sources?.length} sources merged</span>
                   {/if}
                   {#each hit.curators_vouching as voucher}
                     <span class="tag tag-sage">✓ {voucher}</span>
@@ -1092,6 +1245,22 @@
                     <span class="mono" title={hit.doc.file_sha256}>sha256:{shortHash(hit.doc.file_sha256)}</span>
                   {/if}
                 </div>
+
+                {#if !cached && hit.sources && (hit.sources.length > 1 || hit.sources[0]?.source_kind === 'opds' || hit.sources[0]?.v1_infohash || hit.sources[0]?.v2_infohash)}
+                  <div class="mirror-strip" aria-label="Available Mirrors">
+                    {#each hit.sources as mirror, mIdx (`${mirror.source_label}-${mirror.format}-${mIdx}`)}
+                      <button
+                        type="button"
+                        class={`mirror-chip ${mirrorChipKind(mirror)}`}
+                        disabled={busy}
+                        title={`Download from ${mirror.source_label} (with automatic fallback to remaining sources)`}
+                        onclick={() => void handleDownloadPreferredMirror(hit.doc, mirror, hit.sources ?? [])}
+                      >
+                        {mirrorChipLabel(mirror)}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
               </div>
 
               <div class="book-actions">
@@ -1111,12 +1280,12 @@
                   <button
                     class="btn btn-primary"
                     disabled={busy}
-                    onclick={() => void handleDownload(hit.doc)}
+                    onclick={() => void handleDownload(hit.doc, hit.sources ?? [])}
                   >
                     {busy ? 'Fetching…' : '1-Click Download'}
                   </button>
                   <span style="font-size: 0.78rem; color: var(--ink-muted);">
-                    {transportHint(hit.doc)}
+                    {transportHint(hit.doc, hit.sources)}
                   </span>
                 {/if}
               </div>
@@ -1360,6 +1529,135 @@
       </div>
 
       <section class="panel" style="margin-top: 16px;">
+        <h2>External OPDS 1.2 / 2.0 Libraries</h2>
+        <p class="panel-sub">
+          Connect open digital libraries or any self-hosted <strong>Calibre-Web</strong>, <strong>Kavita</strong>,
+          <strong>Komga</strong>, or Tor <code>.onion</code> OPDS catalog. Search results merge automatically with your
+          Raivo Curators into unified multi-source book cards, and downloaded books promote into your Hot BitTorrent v2 swarm.
+        </p>
+
+        {#if opdsPresets.length > 0}
+          <div class="preset-grid">
+            {#each opdsPresets as preset (preset.id)}
+              <div class="preset-card">
+                <div>
+                  <div class="meta-line" style="margin-bottom: 6px;">
+                    <span class="tag">{preset.feed_format.toUpperCase()}</span>
+                    {#if preset.requires_auth}
+                      <span class="tag tag-amber">Basic Auth</span>
+                    {:else}
+                      <span class="tag tag-sage">Open Access</span>
+                    {/if}
+                  </div>
+                  <h3>{preset.alias}</h3>
+                  <p>{preset.description}</p>
+                </div>
+                <div class="action-row">
+                  {#if preset.already_added}
+                    <span class="tag tag-sage">✓ Connected</span>
+                  {:else}
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      disabled={addingOpds}
+                      onclick={() => void handleAddOpdsPreset(preset)}
+                    >
+                      {preset.requires_auth ? 'Configure Auth…' : '1-Click Connect'}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if opdsCatalogs.length > 0}
+          <div class="book-list" style="margin-bottom: 16px;">
+            {#each opdsCatalogs as cat (cat.id)}
+              <article class="book-row">
+                <div class="book-info">
+                  <h3 class="book-title" style="font-size: 1rem;">{cat.alias}</h3>
+                  <div class="meta-line" style="margin-top: 6px;">
+                    <span class={`tag ${cat.enabled ? 'tag-sage' : ''}`}>
+                      {cat.enabled ? 'Active' : 'Paused'}
+                    </span>
+                    <span class="tag">{cat.feed_format.toUpperCase()}</span>
+                    {#if cat.search_template}
+                      <span class="tag tag-sage">Live Search</span>
+                    {:else}
+                      <span class="tag">Static Feed</span>
+                    {/if}
+                    {#if cat.has_credentials}
+                      <span class="tag tag-amber">Auth: {cat.username}</span>
+                    {/if}
+                    <span class="mono">{cat.url}</span>
+                  </div>
+                  {#if cat.last_error}
+                    <p style="margin: 6px 0 0; font-size: 0.8rem; color: var(--danger);">
+                      Last query note: {cat.last_error}
+                    </p>
+                  {/if}
+                </div>
+                <div class="book-actions">
+                  <div class="action-row">
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      onclick={() => void handleToggleOpds(cat)}
+                    >
+                      {cat.enabled ? 'Pause' : 'Enable'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-danger"
+                      onclick={() => void handleRemoveOpds(cat)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              </article>
+            {/each}
+          </div>
+        {/if}
+
+        <form onsubmit={handleAddCustomOpds}>
+          <div class="form-grid">
+            <div class="field" style="grid-column: 1 / -1;">
+              <label for="opds-url">Custom OPDS 1.2 / 2.0 Feed URL (http://, https://, or .onion over SOCKS5)</label>
+              <input
+                id="opds-url"
+                type="url"
+                required
+                placeholder="https://books.example.org/opds or https://manybooks.net/opds/index.php"
+                bind:value={newOpdsUrl}
+              />
+            </div>
+            <div class="field">
+              <label for="opds-alias">Display Name (optional — auto-detected)</label>
+              <input id="opds-alias" type="text" placeholder="e.g. Home Calibre-Web" bind:value={newOpdsAlias} />
+            </div>
+            <div class="field">
+              <label for="opds-user">Username / Email (optional Basic Auth)</label>
+              <input id="opds-user" type="text" placeholder="Optional" bind:value={newOpdsUsername} />
+            </div>
+            <div class="field">
+              <label for="opds-pass">Password (optional — kept strictly local)</label>
+              <input id="opds-pass" type="password" placeholder="Optional" bind:value={newOpdsPassword} />
+            </div>
+          </div>
+          <button
+            id="add-opds-btn"
+            type="submit"
+            class="btn btn-primary"
+            disabled={addingOpds || !newOpdsUrl.trim()}
+          >
+            {addingOpds ? 'Probing OPDS Feed…' : 'Connect OPDS Library'}
+          </button>
+        </form>
+      </section>
+
+      <section class="panel" style="margin-top: 16px;">
         <details>
           <summary style="cursor: pointer; font-weight: 600;">
             Advanced: Add Manually by Raw Ed25519 Key or M-of-N Quorum JSON
@@ -1557,7 +1855,7 @@
             <h2 style="margin: 0;">App Version &amp; Updates</h2>
           </div>
           <div class="meta-line">
-            <span class="mono">v{status?.app_version ?? '0.4.0'}</span>
+            <span class="mono">v{status?.app_version ?? '0.5.0'}</span>
             {#if updateInfo?.update_available}
               <span class="tag tag-accent">Update {updateInfo.latest_tag} available</span>
             {:else if updateInfo}
@@ -1618,7 +1916,7 @@
   <footer class="footer-bar">
     <div class="footer-inner">
       <span>
-        Raivo Archive v{status?.app_version ?? '0.4.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
+        Raivo Archive v{status?.app_version ?? '0.5.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
       </span>
       <span>
         Zero central servers · Zero DNS dependency · Peer port {status?.listen_port ?? '—'}

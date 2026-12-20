@@ -18,8 +18,9 @@ use manifest::{
 };
 use reader_core::{
     build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, CuratorSyncSummary, DownloadJob,
-    DownloadRequest, PackImportReport, ParsedEpubBook, ReaderEngine, ReaderSearchRequest,
-    ReaderSettings, ReadingProgress, StorageLocationUpdate, UpdateCheckResult, WifiSyncStatus,
+    DownloadRequest, OpdsCatalogPreset, OpdsCatalogView, PackImportReport, ParsedEpubBook,
+    ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress, StorageLocationUpdate,
+    UpdateCheckResult, WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,7 +30,8 @@ use tauri_plugin_deep_link::DeepLinkExt;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_dialog::DialogExt;
 
-/// Opt-in, 1-click removable Public-Domain Starter Catalog (Project Gutenberg + arXiv STEM).
+/// Opt-in, 1-click removable Public-Domain & Open-Access Starter Catalog
+/// (Project Gutenberg + Internet Archive BitTorrent Swarms + OAPEN Academic OA + arXiv STEM + Standard Ebooks).
 pub const STARTER_CATALOG_ALIAS: &str = "Raivo Public-Domain Starter";
 pub const STARTER_CATALOG_PUBKEY: &str =
     "pk:u1cpjn9r74oij38hfxq4jgqq8t6uumfmnp1qunrcormpax7imw5o";
@@ -60,7 +62,7 @@ pub fn build_starter_catalog_invite() -> Result<CuratorInvite, String> {
         alias: STARTER_CATALOG_ALIAS.to_owned(),
         governance: GovernancePolicy::single_key(&pk),
         description: Some(
-            "Opt-in public-domain starter catalog (~78k Project Gutenberg EPUBs + ~3k arXiv open-access STEM PDFs). Hosted as static 128 KiB verified chunks — 1-click removable anytime."
+            "Opt-in public-domain & open-access starter catalog (Project Gutenberg EPUBs, Internet Archive BitTorrent swarms, OAPEN open-access academic books, arXiv STEM PDFs, and Standard Ebooks). Hosted as static 128 KiB verified chunks — 1-click removable anytime."
                 .to_owned(),
         ),
         trust_priority: 75,
@@ -723,6 +725,73 @@ fn open_local_directory(dir: &Path) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddOpdsCatalogRequest {
+    pub id: Option<String>,
+    pub alias: Option<String>,
+    pub url: String,
+    pub search_template: Option<String>,
+    pub feed_format: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+#[tauri::command]
+fn list_opds_catalogs(state: State<'_, AppState>) -> Result<Vec<OpdsCatalogView>, String> {
+    Ok(state.engine.list_opds_catalogs())
+}
+
+#[tauri::command]
+fn list_opds_presets(state: State<'_, AppState>) -> Result<Vec<OpdsCatalogPreset>, String> {
+    Ok(state.engine.list_opds_presets())
+}
+
+#[tauri::command]
+async fn add_opds_catalog(
+    state: State<'_, AppState>,
+    req: AddOpdsCatalogRequest,
+) -> Result<Vec<OpdsCatalogView>, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .add_opds_catalog(
+                req.id,
+                req.alias,
+                req.url,
+                req.search_template,
+                req.feed_format,
+                req.username,
+                req.password,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn toggle_opds_catalog(
+    state: State<'_, AppState>,
+    id_or_alias: String,
+    enabled: bool,
+) -> Result<Vec<OpdsCatalogView>, String> {
+    state
+        .engine
+        .toggle_opds_catalog(&id_or_alias, enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_opds_catalog(
+    state: State<'_, AppState>,
+    id_or_alias: String,
+) -> Result<Vec<OpdsCatalogView>, String> {
+    state
+        .engine
+        .remove_opds_catalog(&id_or_alias)
+        .map_err(|e| e.to_string())
+}
+
 /// First-run convenience command compiling a small local public-domain Phase 3 Tantivy shard
 /// + genuine `.epub` and `.pdf` fixtures so new users can test search, reading, and KOReader
 /// Wi-Fi Sync immediately without any CLI setup.
@@ -1208,6 +1277,11 @@ pub fn run() {
             export_curator_pack,
             list_recommended_curators,
             subscribe_recommended_curator,
+            list_opds_catalogs,
+            list_opds_presets,
+            add_opds_catalog,
+            toggle_opds_catalog,
+            remove_opds_catalog,
             start_download,
             list_downloads,
             list_local_library,

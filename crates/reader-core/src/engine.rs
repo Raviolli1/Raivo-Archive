@@ -19,11 +19,11 @@ use base64::Engine as _;
 use bt_slicer::{FetchRequest, FetchTier, HybridArchiveClient};
 use libtorrent_bridge::{LibtorrentSession, SessionConfig};
 use manifest::{
-    fetch_curator_pack_from_url, fetch_url_bytes, parse_raivo_uri, CuratorInvite, CuratorPack,
-    CuratorSubscription, CuratorSubscriptionStore, DiscoveredCurator, FederatedCatalogSearcher,
-    FederatedSearchHit, FederatedSearchResponse, GovernancePolicy, LibtorrentBep44Transport,
-    MultiTransportResolver, NostrEnvelopeTransport, RaivoLink, SignedRootManifest,
-    TorOnionHttpTransport, BEP44_DEFAULT_SALT,
+    fetch_curator_pack_from_url, fetch_url_bytes, fetch_url_bytes_with_auth, parse_raivo_uri,
+    CuratorInvite, CuratorPack, CuratorSubscription, CuratorSubscriptionStore, DiscoveredCurator,
+    FederatedCatalogSearcher, FederatedSearchHit, FederatedSearchResponse, GovernancePolicy,
+    LibtorrentBep44Transport, MultiTransportResolver, NostrEnvelopeTransport, RaivoLink,
+    SignedRootManifest, TorOnionHttpTransport, WorkMirrorSource, BEP44_DEFAULT_SALT,
 };
 use pin_daemon::PrivacyTransport;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,11 @@ use tracing::{info, warn};
 use crate::config::ReaderSettings;
 use crate::epub::{parse_epub_file, ParsedEpubBook};
 use crate::error::ReaderCoreError;
+use crate::opds::{
+    builtin_opds_presets, make_opds_subscription, merge_multi_source_hits, probe_opds_catalog,
+    resolve_opds_acquisition_url, search_opds_catalog, OpdsCatalogPreset, OpdsCatalogStore,
+    OpdsCatalogView,
+};
 use crate::seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
 use crate::wifi_sync::{WifiSyncServer, WifiSyncStatus};
 
@@ -100,6 +105,8 @@ pub struct AppStatusSnapshot {
     pub settings: ReaderSettings,
     pub cache: CacheSummary,
     pub subscribed_curators: usize,
+    #[serde(default)]
+    pub subscribed_opds_catalogs: usize,
     pub active_downloads: usize,
     pub wifi_sync: Option<WifiSyncStatus>,
 }
@@ -116,7 +123,7 @@ pub struct ReaderSearchRequest {
     pub is_stem: Option<bool>,
     pub year_min: Option<i64>,
     pub year_max: Option<i64>,
-    /// Optional alias filter to restrict search to one subscribed curator.
+    /// Optional alias filter to restrict search to one subscribed curator or OPDS library.
     pub curator_alias: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -174,6 +181,9 @@ pub struct DownloadRequest {
     /// Optional local path to a legacy v1 `.torrent` for Cold-tier piece slicing.
     #[serde(default)]
     pub cold_torrent_path: Option<PathBuf>,
+    /// Optional additional merged mirrors (curators & external OPDS feeds) tried automatically if primary tiers fail.
+    #[serde(default)]
+    pub fallback_sources: Vec<WorkMirrorSource>,
 }
 
 /// Thread-safe native library engine managing search, downloads, rolling Hot-tier seeding,
@@ -182,11 +192,13 @@ pub struct ReaderEngine {
     data_dir: PathBuf,
     settings_path: PathBuf,
     subs_path: PathBuf,
+    opds_path: PathBuf,
     watermarks_path: PathBuf,
     settings: Mutex<ReaderSettings>,
     session: Mutex<Arc<LibtorrentSession>>,
     cache: Mutex<RollingCacheManager>,
     subscriptions: Mutex<CuratorSubscriptionStore>,
+    opds_catalogs: Mutex<OpdsCatalogStore>,
     shard_cache: Mutex<HashMap<String, CachedCuratorSearcher>>,
     wifi_sync: Mutex<Option<WifiSyncServer>>,
     downloads: Arc<Mutex<HashMap<String, DownloadJob>>>,
@@ -199,6 +211,7 @@ impl ReaderEngine {
         fs::create_dir_all(data_dir)?;
         let settings_path = data_dir.join("reader_settings.json");
         let subs_path = data_dir.join("subscriptions.json");
+        let opds_path = data_dir.join("opds_catalogs.json");
         let watermarks_path = data_dir.join("watermarks.json");
 
         let fallback = if loopback_mode {
@@ -219,16 +232,19 @@ impl ReaderEngine {
         cache.restore_background_seeds(&session);
 
         let subscriptions = CuratorSubscriptionStore::load_or_default(&subs_path)?;
+        let opds_catalogs = OpdsCatalogStore::load_or_default(&opds_path)?;
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             settings_path,
             subs_path,
+            opds_path,
             watermarks_path,
             settings: Mutex::new(settings),
             session: Mutex::new(session),
             cache: Mutex::new(cache),
             subscriptions: Mutex::new(subscriptions),
+            opds_catalogs: Mutex::new(opds_catalogs),
             shard_cache: Mutex::new(HashMap::new()),
             wifi_sync: Mutex::new(None),
             downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -265,6 +281,14 @@ impl ReaderEngine {
             .iter()
             .filter(|s| s.enabled)
             .count();
+        let subscribed_opds_catalogs = self
+            .opds_catalogs
+            .lock()
+            .unwrap()
+            .catalogs
+            .iter()
+            .filter(|c| c.enabled)
+            .count();
         let active_downloads = self
             .downloads
             .lock()
@@ -298,9 +322,124 @@ impl ReaderEngine {
             settings,
             cache: cache_summary,
             subscribed_curators,
+            subscribed_opds_catalogs,
             active_downloads,
             wifi_sync,
         }
+    }
+
+    pub fn list_opds_catalogs(&self) -> Vec<OpdsCatalogView> {
+        self.opds_catalogs.lock().unwrap().views()
+    }
+
+    pub fn list_opds_presets(&self) -> Vec<OpdsCatalogPreset> {
+        let store = self.opds_catalogs.lock().unwrap();
+        builtin_opds_presets(&store)
+    }
+
+    /// Probes (discovering OPDS 1.2 OpenSearch or OPDS 2.0 search templates) and subscribes
+    /// to an external OPDS 1.2/2.0 library catalog.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_opds_catalog(
+        &self,
+        id: Option<String>,
+        alias: Option<String>,
+        url: String,
+        search_template_hint: Option<String>,
+        feed_format_hint: Option<String>,
+        username: Option<String>,
+        password: Option<String>,
+    ) -> Result<Vec<OpdsCatalogView>, ReaderCoreError> {
+        let trimmed_url = url.trim().to_owned();
+        if !trimmed_url.starts_with("http://") && !trimmed_url.starts_with("https://") {
+            return Err(ReaderCoreError::InvalidRequest(
+                "OPDS catalog URL must start with http:// or https://".into(),
+            ));
+        }
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+
+        let (resolved_title, resolved_format, resolved_template) = match probe_opds_catalog(
+            &trimmed_url,
+            username.as_deref(),
+            password.as_deref(),
+            socks5_proxy.as_deref(),
+            Duration::from_secs(12),
+        ) {
+            Ok(probed) => (
+                probed.detected_title,
+                probed.feed_format,
+                probed.search_template.or(search_template_hint),
+            ),
+            Err(err) => {
+                // Allow pre-configured presets with a known search template only when no auth error
+                let is_auth_err = err.to_string().contains("401") || err.to_string().contains("403");
+                if !is_auth_err && search_template_hint.is_some() && id.is_some() {
+                    warn!(url = %trimmed_url, %err, "OPDS probe failed for preset; saving with known search template");
+                    (
+                        None,
+                        feed_format_hint.unwrap_or_else(|| "opds-1.2".to_owned()),
+                        search_template_hint,
+                    )
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        let final_alias = alias
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty())
+            .or(resolved_title)
+            .unwrap_or_else(|| {
+                trimmed_url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("OPDS Library")
+                    .to_owned()
+            });
+
+        let sub = make_opds_subscription(
+            id,
+            final_alias,
+            trimmed_url,
+            resolved_template,
+            resolved_format,
+            username,
+            password,
+        );
+
+        let mut store = self.opds_catalogs.lock().unwrap();
+        store.upsert(sub);
+        store.save_atomic(&self.opds_path)?;
+        Ok(store.views())
+    }
+
+    pub fn toggle_opds_catalog(
+        &self,
+        id_or_alias: &str,
+        enabled: bool,
+    ) -> Result<Vec<OpdsCatalogView>, ReaderCoreError> {
+        let mut store = self.opds_catalogs.lock().unwrap();
+        let Some(cat) = store.find_mut(id_or_alias) else {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "OPDS catalog '{id_or_alias}' not found"
+            )));
+        };
+        cat.enabled = enabled;
+        store.save_atomic(&self.opds_path)?;
+        Ok(store.views())
+    }
+
+    pub fn remove_opds_catalog(
+        &self,
+        id_or_alias: &str,
+    ) -> Result<Vec<OpdsCatalogView>, ReaderCoreError> {
+        let mut store = self.opds_catalogs.lock().unwrap();
+        store.remove(id_or_alias);
+        store.save_atomic(&self.opds_path)?;
+        Ok(store.views())
     }
 
     /// Updates rolling cache budget, upload rate cap, background seeding toggle, storage dir, or privacy mode.
@@ -821,9 +960,9 @@ impl ReaderEngine {
         })
     }
 
-    /// Executes a faceted search across all subscribed curators' Tantivy shards
-    /// (both local shards and remote HTTPS/HTTP/Tor mirrors with persistent disk + LRU caching,
-    /// deduplicating by `file_sha256`), or falls back to the configured offline SQLite FTS5 DB.
+    /// Executes a faceted search across all subscribed curators' Tantivy shards AND enabled
+    /// external OPDS 1.2/2.0 catalogs, merging matching works across sources into unified
+    /// multi-source work cards, or falling back to the configured offline SQLite FTS5 DB.
     pub fn search(&self, req: ReaderSearchRequest) -> Result<FederatedSearchResponse, ReaderCoreError> {
         let query = SearchQuery {
             text: req.text,
@@ -884,8 +1023,106 @@ impl ReaderEngine {
             }
         }
 
+        // Collect enabled external OPDS 1.2 / 2.0 catalogs matching the optional source filter
+        let enabled_opds: Vec<_> = self
+            .opds_catalogs
+            .lock()
+            .unwrap()
+            .catalogs
+            .iter()
+            .filter(|c| c.enabled)
+            .filter(|c| match req.curator_alias.as_deref() {
+                Some(only) if !only.is_empty() => c.alias == only || c.id == only,
+                _ => true,
+            })
+            .cloned()
+            .collect();
+
+        let has_active_query = !query.text.trim().is_empty()
+            || query.isbn13.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || query.doi.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+        let mut combined_hits: Vec<FederatedSearchHit> = Vec::new();
+        let mut total_candidates = 0usize;
+        let mut sources_queried = 0usize;
+        let mut telemetry = TelemetrySnapshot::default();
+
         if fed.curator_count() > 0 {
-            return Ok(fed.search(&query)?);
+            let mut curator_query = query.clone();
+            curator_query.offset = 0;
+            curator_query.limit = (query.limit + query.offset).saturating_mul(2).min(200);
+            let resp = fed.search(&curator_query)?;
+            sources_queried += resp.curators_queried;
+            total_candidates += resp.total_candidates_matched;
+            telemetry = resp.telemetry;
+            combined_hits.extend(resp.hits);
+        }
+
+        // Query external OPDS catalogs in parallel (honoring SOCKS5h; skipped fail-closed under I2P SAM)
+        if !enabled_opds.is_empty() && (has_active_query || fed.curator_count() == 0) {
+            if let Ok(socks5_proxy) = self.resolve_http_proxy_policy() {
+                let opds_results: Vec<(String, Result<Vec<FederatedSearchHit>, ReaderCoreError>)> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = enabled_opds
+                            .iter()
+                            .map(|cat| {
+                                let q = query.clone();
+                                let proxy = socks5_proxy.clone();
+                                scope.spawn(move || {
+                                    let res = search_opds_catalog(
+                                        cat,
+                                        &q,
+                                        proxy.as_deref(),
+                                        Duration::from_secs(6),
+                                    );
+                                    (cat.id.clone(), res)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect()
+                    });
+
+                let mut store = self.opds_catalogs.lock().unwrap();
+                let mut store_dirty = false;
+                for (cat_id, res) in opds_results {
+                    sources_queried += 1;
+                    match res {
+                        Ok(hits) => {
+                            total_candidates += hits.len();
+                            combined_hits.extend(hits);
+                            if let Some(c) = store.find_mut(&cat_id) {
+                                if c.last_error.is_some() {
+                                    c.last_error = None;
+                                    store_dirty = true;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(opds_id = %cat_id, %err, "OPDS catalog query failed; continuing");
+                            if let Some(c) = store.find_mut(&cat_id) {
+                                c.last_error = Some(err.to_string());
+                                store_dirty = true;
+                            }
+                        }
+                    }
+                }
+                if store_dirty {
+                    let _ = store.save_atomic(&self.opds_path);
+                }
+            }
+        }
+
+        if sources_queried > 0 {
+            let merged = merge_multi_source_hits(combined_hits, query.limit, query.offset);
+            return Ok(FederatedSearchResponse {
+                hits: merged,
+                curators_queried: sources_queried,
+                total_candidates_matched: total_candidates,
+                telemetry,
+            });
         }
 
         // Air-gapped offline SQLite FTS5 fallback if configured
@@ -897,13 +1134,18 @@ impl ReaderEngine {
                 let converted: Vec<FederatedSearchHit> = resp
                     .hits
                     .into_iter()
-                    .map(|h| FederatedSearchHit {
-                        score: h.score,
-                        primary_curator: "offline-core-catalog".to_owned(),
-                        primary_shard_id: h.shard_id,
-                        primary_trust_priority: 50,
-                        curators_vouching: vec!["offline-core-catalog".to_owned()],
-                        doc: h.doc,
+                    .map(|h| {
+                        let mirror =
+                            WorkMirrorSource::from_doc("offline-core-catalog", "offline", &h.doc);
+                        FederatedSearchHit {
+                            score: h.score,
+                            primary_curator: "offline-core-catalog".to_owned(),
+                            primary_shard_id: h.shard_id,
+                            primary_trust_priority: 50,
+                            curators_vouching: vec!["offline-core-catalog".to_owned()],
+                            doc: h.doc,
+                            sources: vec![mirror],
+                        }
                     })
                     .collect();
                 let count = converted.len();
@@ -1346,8 +1588,8 @@ impl ReaderEngine {
                 job.updated_at = now_unix_secs();
                 self.record_job(job);
 
-                let mut magnet_peers = cold_peers;
-                magnet_peers.extend(hot_peers);
+                let mut magnet_peers = cold_peers.clone();
+                magnet_peers.extend_from_slice(&hot_peers);
                 match self.download_via_magnet_uri(
                     &magnet,
                     &magnet_peers,
@@ -1365,7 +1607,7 @@ impl ReaderEngine {
             }
         }
 
-        // Tier 5: Direct Open-Access HTTPS / WebSeed download (e.g. Project Gutenberg EPUB, arXiv PDF)
+        // Tier 5: Direct Open-Access HTTPS / WebSeed / OPDS download
         // Automatically promoted to a standalone BitTorrent v2 Hot swarm on completion!
         if let Some(ref oa_url) = req.doc.oa_pdf_url {
             let trimmed = oa_url.trim();
@@ -1375,15 +1617,163 @@ impl ReaderEngine {
                 job.updated_at = now_unix_secs();
                 self.record_job(job);
 
-                match self.download_via_open_access_url(
+                let matching_opds_id = req
+                    .fallback_sources
+                    .iter()
+                    .find(|m| m.oa_pdf_url.as_deref().map(str::trim) == Some(trimmed))
+                    .and_then(|m| m.opds_catalog_id.as_deref());
+                let (u, p) = self.opds_credentials_for(matching_opds_id);
+
+                match self.download_via_open_access_url_with_auth(
                     trimmed,
                     req.doc.file_sha256.as_deref(),
                     &req.doc.format,
+                    u.as_deref(),
+                    p.as_deref(),
                 ) {
-                    Ok(bytes) => return Ok((bytes, "open-access-promoted".to_owned())),
+                    Ok(bytes) => {
+                        let tier = if matching_opds_id.is_some() {
+                            "opds-promoted"
+                        } else {
+                            "open-access-promoted"
+                        };
+                        return Ok((bytes, tier.to_owned()));
+                    }
                     Err(err) => {
                         warn!(url = %trimmed, %err, "Open-access HTTPS download failed");
                         errors.push(format!("open-access: {err}"));
+                    }
+                }
+            }
+        }
+
+        // Tier 6: Multi-Source Mirror Cascade (alternate curators & external OPDS 1.2/2.0 mirrors,
+        // including 1-hop OPDS entry link resolution such as Project Gutenberg `/ebooks/<id>.opds`).
+        let mut all_peers = hot_peers;
+        all_peers.extend(cold_peers);
+        for (idx, mirror) in req.fallback_sources.iter().enumerate() {
+            let expected_fmt = if mirror.format.trim().is_empty() {
+                req.doc.format.as_str()
+            } else {
+                mirror.format.as_str()
+            };
+            let expected_sha = mirror
+                .file_sha256
+                .as_deref()
+                .or(req.doc.file_sha256.as_deref());
+
+            // 6a. Alternate BitTorrent v2 magnet
+            if let Some(ref v2h) = mirror.v2_infohash {
+                if req.doc.v2_infohash.as_deref() != Some(v2h.as_str()) {
+                    if let Some(magnet) = build_v2_magnet_uri(v2h, mirror.oa_pdf_url.as_deref()) {
+                        job.state = DownloadState::FetchingMagnet;
+                        job.progress_percent = 70.0;
+                        job.updated_at = now_unix_secs();
+                        self.record_job(job);
+                        match self.download_via_magnet_uri(
+                            &magnet,
+                            &all_peers,
+                            expected_sha,
+                            expected_fmt,
+                            &format!("{}-fb-v2-{idx}", job.job_id),
+                            Duration::from_secs(12),
+                        ) {
+                            Ok(bytes) => return Ok((bytes, "hot-v2-magnet".to_owned())),
+                            Err(err) => errors.push(format!("mirror({})-v2: {err}", mirror.source_label)),
+                        }
+                    }
+                }
+            }
+
+            // 6b. Alternate Legacy BitTorrent v1 magnet
+            if let Some(ref v1h) = mirror.v1_infohash {
+                if req.doc.v1_infohash.as_deref() != Some(v1h.as_str()) {
+                    if let Some(magnet) = build_v1_magnet_uri(v1h, mirror.oa_pdf_url.as_deref()) {
+                        job.state = DownloadState::FetchingMagnet;
+                        job.progress_percent = 74.0;
+                        job.updated_at = now_unix_secs();
+                        self.record_job(job);
+                        match self.download_via_magnet_uri(
+                            &magnet,
+                            &all_peers,
+                            expected_sha,
+                            expected_fmt,
+                            &format!("{}-fb-v1-{idx}", job.job_id),
+                            Duration::from_secs(12),
+                        ) {
+                            Ok(bytes) => return Ok((bytes, "legacy-v1-magnet".to_owned())),
+                            Err(err) => errors.push(format!("mirror({})-v1: {err}", mirror.source_label)),
+                        }
+                    }
+                }
+            }
+
+            let (auth_user, auth_pass) =
+                self.opds_credentials_for(mirror.opds_catalog_id.as_deref());
+
+            // 6c. Alternate direct open-access / OPDS acquisition URL
+            if let Some(ref alt_url) = mirror.oa_pdf_url {
+                let trimmed = alt_url.trim();
+                if !trimmed.is_empty() && req.doc.oa_pdf_url.as_deref().map(str::trim) != Some(trimmed) {
+                    job.state = DownloadState::FetchingOpenAccess;
+                    job.progress_percent = 78.0;
+                    job.updated_at = now_unix_secs();
+                    self.record_job(job);
+                    match self.download_via_open_access_url_with_auth(
+                        trimmed,
+                        expected_sha,
+                        expected_fmt,
+                        auth_user.as_deref(),
+                        auth_pass.as_deref(),
+                    ) {
+                        Ok(bytes) => {
+                            let tier = if mirror.source_kind == "opds" {
+                                "opds-promoted"
+                            } else {
+                                "open-access-promoted"
+                            };
+                            return Ok((bytes, tier.to_owned()));
+                        }
+                        Err(err) => errors.push(format!("mirror({})-url: {err}", mirror.source_label)),
+                    }
+                }
+            }
+
+            // 6d. 1-hop OPDS entry acquisition resolution (e.g. Gutenberg `/ebooks/84.opds`)
+            if let Some(ref entry_url) = mirror.opds_entry_url {
+                let trimmed_entry = entry_url.trim();
+                if !trimmed_entry.is_empty() {
+                    job.state = DownloadState::FetchingOpenAccess;
+                    job.progress_percent = 80.0;
+                    job.updated_at = now_unix_secs();
+                    self.record_job(job);
+                    match self.resolve_http_proxy_policy().and_then(|proxy| {
+                        resolve_opds_acquisition_url(
+                            trimmed_entry,
+                            expected_fmt,
+                            auth_user.as_deref(),
+                            auth_pass.as_deref(),
+                            proxy.as_deref(),
+                            Duration::from_secs(12),
+                        )
+                    }) {
+                        Ok((resolved_url, resolved_fmt)) => {
+                            match self.download_via_open_access_url_with_auth(
+                                &resolved_url,
+                                expected_sha,
+                                &resolved_fmt,
+                                auth_user.as_deref(),
+                                auth_pass.as_deref(),
+                            ) {
+                                Ok(bytes) => return Ok((bytes, "opds-promoted".to_owned())),
+                                Err(err) => {
+                                    errors.push(format!("mirror({})-opds-dl: {err}", mirror.source_label))
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            errors.push(format!("mirror({})-opds-resolve: {err}", mirror.source_label))
+                        }
                     }
                 }
             }
@@ -1395,6 +1785,17 @@ impl ReaderEngine {
             format!("all download tiers failed ({})", errors.join("; "))
         };
         Err(ReaderCoreError::DownloadFailed(detail))
+    }
+
+    fn opds_credentials_for(&self, catalog_id: Option<&str>) -> (Option<String>, Option<String>) {
+        let Some(cid) = catalog_id else {
+            return (None, None);
+        };
+        let store = self.opds_catalogs.lock().unwrap();
+        match store.find(cid) {
+            Some(c) => (c.username.clone(), c.password.clone()),
+            None => (None, None),
+        }
     }
 
     fn download_via_local_torrent(
@@ -1474,19 +1875,26 @@ impl ReaderEngine {
         Ok(bytes)
     }
 
-    fn download_via_open_access_url(
+    fn download_via_open_access_url_with_auth(
         &self,
         url: &str,
         expected_sha256: Option<&str>,
         expected_format: &str,
+        username: Option<&str>,
+        password: Option<&str>,
     ) -> Result<Vec<u8>, ReaderCoreError> {
         let socks5_proxy = self.resolve_http_proxy_policy()?;
-        let bytes = fetch_url_bytes(
+        let auth = username
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| (u, password.filter(|s| !s.is_empty())));
+        let bytes = fetch_url_bytes_with_auth(
             url,
             socks5_proxy.as_deref(),
             Duration::from_secs(45),
             MAX_OPEN_ACCESS_BOOK_BYTES,
             Some("*/*"),
+            auth,
         )?;
         if bytes.is_empty() {
             return Err(ReaderCoreError::DownloadFailed(format!(
@@ -2062,6 +2470,7 @@ mod tests {
                 hot_peers: vec![format!("127.0.0.1:{}", seeder.listen_port())],
                 cold_peers: vec![],
                 cold_torrent_path: None,
+                fallback_sources: vec![],
             })
             .unwrap();
         assert_eq!(job.state, DownloadState::Completed);
@@ -2296,6 +2705,7 @@ mod tests {
                 hot_peers: vec![],
                 cold_peers: vec![],
                 cold_torrent_path: None,
+                fallback_sources: vec![],
             })
             .unwrap();
         assert_eq!(dl.state, DownloadState::Completed);
@@ -2312,6 +2722,7 @@ mod tests {
                 hot_peers: vec![],
                 cold_peers: vec![],
                 cold_torrent_path: None,
+                fallback_sources: vec![],
             })
             .unwrap();
         assert_eq!(cached_dl.source_tier.as_deref(), Some("local-cache"));
@@ -2397,6 +2808,7 @@ mod tests {
                 hot_peers: vec![],
                 cold_peers: vec![format!("127.0.0.1:{}", seeder.listen_port())],
                 cold_torrent_path: None,
+                fallback_sources: vec![],
             })
             .unwrap();
 
@@ -2406,6 +2818,191 @@ mod tests {
         assert_eq!(book.file_sha256, epub_sha);
         assert!(book.v2_infohash.is_some());
         assert!(book.v2_torrent_path.as_ref().is_some_and(|p| p.is_file()));
+    }
+
+    /// Proves end-to-end external OPDS 1.2 subscription + multi-source work merging across a
+    /// signed local Curator shard and an external OPDS library, plus automatic Tier 6 fallback
+    /// (including 1-hop OPDS entry link resolution + Basic Auth) promoting into Hot BT v2!
+    #[test]
+    fn opds_and_curator_multi_source_merge_and_fallback_download_promotes_to_hot_v2() {
+        let tmp = tempdir().unwrap();
+        let shard_dir = tmp.path().join("curator_shard");
+        let app_dir = tmp.path().join("reader_opds_app");
+        fs::create_dir_all(&shard_dir).unwrap();
+
+        let epub_bytes = build_minimal_epub_bytes(
+            "Frankenstein",
+            "Mary Wollstonecraft Shelley",
+            &[("Letter 1", "<p>You will rejoice to hear that no disaster has accompanied the commencement of an enterprise.</p>")],
+        );
+        let expected_sha = hex::encode(Sha256::digest(&epub_bytes));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        // Curator record intentionally points at a dead 404 primary URL so download MUST cascade to the OPDS mirror!
+        let curator_doc = CatalogDocument {
+            work_cluster_id: "pg:84".into(),
+            title: "Frankenstein; or, The Modern Prometheus".into(),
+            author: Some("Shelley, Mary Wollstonecraft, 1797-1851".into()),
+            isbn13: None,
+            doi: None,
+            language: Some("en".into()),
+            format: "epub".into(),
+            year: Some(1818),
+            is_stem: false,
+            filesize: epub_bytes.len() as u64,
+            demand_score: 110.0,
+            file_sha256: None,
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: None,
+            v2_infohash: None,
+            collection_name: Some("project-gutenberg".into()),
+            oa_pdf_url: Some(format!("http://{addr}/dead-mirror-404.epub")),
+            retrieval_json: None,
+        };
+        compile_tantivy_shard(
+            &[curator_doc],
+            &shard_dir,
+            &ShardCompileOptions {
+                shard_id: "curator-pd".into(),
+                build_torrent: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let epub_clone = epub_bytes.clone();
+        let server = thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let authed = req.lines().any(|l| {
+                                l.split_once(':')
+                                    .map(|(k, v)| {
+                                        k.eq_ignore_ascii_case("authorization")
+                                            && v.trim() == "Basic cGF0cm9uOnBhc3M="
+                                    })
+                                    .unwrap_or(false)
+                            });
+                            let (status, ct, body): (&str, &str, Vec<u8>) = match path {
+                                "/opds" if authed => (
+                                    "200 OK",
+                                    "application/atom+xml",
+                                    br#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Community OPDS Mirror</title><link rel="search" type="application/atom+xml" href="/opds/search?q={searchTerms}"/></feed>"#.to_vec(),
+                                ),
+                                p if p.starts_with("/opds/search") && authed => (
+                                    "200 OK",
+                                    "application/atom+xml",
+                                    br#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms/"><entry><id>opds:frankenstein</id><title>Frankenstein</title><author><name>Mary Shelley</name></author><dc:language>en</dc:language><dc:issued>1818</dc:issued><link rel="subsection" type="application/atom+xml;profile=opds-catalog" href="/ebooks/84.opds"/></entry></feed>"#.to_vec(),
+                                ),
+                                "/ebooks/84.opds" if authed => (
+                                    "200 OK",
+                                    "application/atom+xml",
+                                    br#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><link rel="http://opds-spec.org/acquisition/open-access" type="application/epub+zip" href="/files/frankenstein.epub"/></feed>"#.to_vec(),
+                                ),
+                                "/files/frankenstein.epub" if authed => (
+                                    "200 OK",
+                                    "application/epub+zip",
+                                    epub_clone.clone(),
+                                ),
+                                "/dead-mirror-404.epub" => (
+                                    "404 Not Found",
+                                    "text/plain",
+                                    b"gone".to_vec(),
+                                ),
+                                _ => ("401 Unauthorized", "text/plain", b"auth required".to_vec()),
+                            };
+                            let hdr = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&body);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let engine = ReaderEngine::open(&app_dir, true).unwrap();
+        let kp = CuratorKeypair::generate().unwrap();
+        engine
+            .upsert_curator(
+                "Raivo Starter".into(),
+                GovernancePolicy::single_key(&kp.public_key_bytes()),
+                75,
+                Some(shard_dir),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap();
+
+        let catalogs = engine
+            .add_opds_catalog(
+                None,
+                None,
+                format!("http://{addr}/opds"),
+                None,
+                None,
+                Some("patron".into()),
+                Some("pass".into()),
+            )
+            .unwrap();
+        assert_eq!(catalogs.len(), 1);
+        assert_eq!(catalogs[0].alias, "Community OPDS Mirror");
+        assert!(catalogs[0].has_credentials);
+
+        let search = engine
+            .search(ReaderSearchRequest {
+                text: "Frankenstein".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search.curators_queried, 2);
+        assert_eq!(search.hits.len(), 1, "Curator + OPDS must merge into 1 work card");
+        let merged_hit = &search.hits[0];
+        assert_eq!(merged_hit.sources.len(), 2);
+        assert!(merged_hit.curators_vouching.contains(&"Raivo Starter".to_owned()));
+        assert!(merged_hit.curators_vouching.contains(&"Community OPDS Mirror".to_owned()));
+
+        // Primary URL is 404 -> cascades to Tier 6d (1-hop OPDS + Basic Auth) and promotes to Hot BT v2!
+        let dl = engine
+            .download_book_blocking(DownloadRequest {
+                doc: merged_hit.doc.clone(),
+                hot_v2_torrent_path: None,
+                hot_peers: vec![],
+                cold_peers: vec![],
+                cold_torrent_path: None,
+                fallback_sources: merged_hit.sources.clone(),
+            })
+            .unwrap();
+        assert_eq!(dl.state, DownloadState::Completed);
+        assert_eq!(dl.source_tier.as_deref(), Some("opds-promoted"));
+        let book = dl.completed_book.unwrap();
+        assert_eq!(book.file_sha256, expected_sha);
+        assert!(book.v2_infohash.is_some());
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
     }
 }
 

@@ -12,6 +12,8 @@ import type {
   DiscoveredCurator,
   DownloadJob,
   FederatedSearchResponse,
+  OpdsCatalogPreset,
+  OpdsCatalogView,
   PackImportReport,
   ParsedEpubBook,
   ReaderSearchRequest,
@@ -23,6 +25,7 @@ import type {
   UpdateCheckResult,
   UpdateInstallOutcome,
   WifiSyncStatus,
+  WorkMirrorSource,
 } from './types';
 
 export function isTauriRuntime(): boolean {
@@ -187,6 +190,8 @@ const previewCatalog: CatalogDocument[] = [
   },
 ];
 
+let previewOpdsCatalogs: OpdsCatalogView[] = [];
+
 export async function getAppStatus(): Promise<AppStatusSnapshot> {
   if (isTauriRuntime()) {
     return invoke<AppStatusSnapshot>('get_app_status');
@@ -194,7 +199,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
   const used = previewBooks.reduce((a, b) => a + b.size_bytes, 0);
   const uploaded = previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
   return {
-    app_version: '0.4.0',
+    app_version: '0.5.0',
     data_dir: '~/.local/share/org.raivoarchive.reader',
     effective_books_dir:
       previewSettings.books_storage_dir ?? '~/.local/share/org.raivoarchive.reader/books',
@@ -210,6 +215,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
       total_uploaded_bytes: uploaded,
     },
     subscribed_curators: previewCurators.filter((c) => c.enabled).length,
+    subscribed_opds_catalogs: previewOpdsCatalogs.filter((c) => c.enabled).length,
     active_downloads: 0,
     wifi_sync: previewWifi,
   };
@@ -230,18 +236,52 @@ export async function searchCatalog(request: ReaderSearchRequest): Promise<Feder
     return true;
   });
   return {
-    hits: filtered.map((doc) => ({
-      score: doc.demand_score,
-      primary_curator: doc.work_cluster_id === 'W-EUCLID' ? 'Public Domain Classics' : 'Open Science Collective',
-      primary_shard_id: 'core-base-2026',
-      primary_trust_priority: doc.work_cluster_id === 'W-EUCLID' ? 100 : 80,
-      curators_vouching:
-        doc.work_cluster_id === 'W-EUCLID'
-          ? ['Public Domain Classics', 'Open Science Collective']
-          : ['Open Science Collective'],
-      doc,
-    })),
-    curators_queried: previewCurators.length,
+    hits: filtered.map((doc) => {
+      const primary =
+        doc.work_cluster_id === 'W-EUCLID' ? 'Public Domain Classics' : 'Open Science Collective';
+      const baseMirror: WorkMirrorSource = {
+        source_label: primary,
+        source_kind: 'curator',
+        format: doc.format,
+        filesize: doc.filesize,
+        file_sha256: doc.file_sha256,
+        v2_infohash: doc.v2_infohash,
+        v1_infohash: doc.v1_infohash,
+        retrieval_json: doc.retrieval_json,
+        oa_pdf_url: doc.oa_pdf_url,
+        opds_entry_url: null,
+        opds_catalog_id: null,
+      };
+      const sources: WorkMirrorSource[] = [baseMirror];
+      for (const cat of previewOpdsCatalogs.filter((c) => c.enabled)) {
+        sources.push({
+          source_label: cat.alias,
+          source_kind: 'opds',
+          format: doc.format,
+          filesize: doc.filesize,
+          file_sha256: null,
+          v2_infohash: null,
+          v1_infohash: null,
+          retrieval_json: null,
+          oa_pdf_url: `${cat.url}/download/${encodeURIComponent(doc.work_cluster_id)}.${doc.format}`,
+          opds_entry_url: null,
+          opds_catalog_id: cat.id,
+        });
+      }
+      return {
+        score: doc.demand_score,
+        primary_curator: primary,
+        primary_shard_id: 'core-base-2026',
+        primary_trust_priority: doc.work_cluster_id === 'W-EUCLID' ? 100 : 80,
+        curators_vouching:
+          doc.work_cluster_id === 'W-EUCLID'
+            ? ['Public Domain Classics', 'Open Science Collective']
+            : ['Open Science Collective'],
+        doc,
+        sources,
+      };
+    }),
+    curators_queried: previewCurators.length + previewOpdsCatalogs.filter((c) => c.enabled).length,
     total_candidates_matched: filtered.length,
     telemetry: {
       chunks_requested: 4,
@@ -297,7 +337,10 @@ export async function removeCuratorSubscription(aliasOrId: string): Promise<Cura
   return [...previewCurators];
 }
 
-export async function startDownload(doc: CatalogDocument): Promise<DownloadJob> {
+export async function startDownload(
+  doc: CatalogDocument,
+  fallbackSources: WorkMirrorSource[] = []
+): Promise<DownloadJob> {
   if (isTauriRuntime()) {
     return invoke<DownloadJob>('start_download', {
       request: {
@@ -306,6 +349,7 @@ export async function startDownload(doc: CatalogDocument): Promise<DownloadJob> 
         hot_peers: [],
         cold_peers: [],
         cold_torrent_path: null,
+        fallback_sources: fallbackSources,
       },
     });
   }
@@ -751,19 +795,19 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     return invoke<UpdateCheckResult>('check_for_updates');
   }
   return {
-    current_version: '0.4.0',
-    latest_version: '0.4.0',
-    latest_tag: 'v0.4.0',
+    current_version: '0.5.0',
+    latest_version: '0.5.0',
+    latest_tag: 'v0.5.0',
     update_available: false,
-    release_url: 'https://github.com/Raviolli1/Raivo-Archive/releases/tag/v0.4.0',
+    release_url: 'https://github.com/Raviolli1/Raivo-Archive/releases/tag/v0.5.0',
     release_notes: 'Preview mode — running the latest version.',
     published_at: new Date().toISOString(),
-    installer_asset_name: 'Raivo.Archive_0.4.0_x64_en-US.msi',
+    installer_asset_name: 'Raivo.Archive_0.5.0_x64_en-US.msi',
     installer_download_url:
-      'https://github.com/Raviolli1/Raivo-Archive/releases/download/v0.4.0/Raivo.Archive_0.4.0_x64_en-US.msi',
+      'https://github.com/Raviolli1/Raivo-Archive/releases/download/v0.5.0/Raivo.Archive_0.5.0_x64_en-US.msi',
     installer_size_bytes: 11_894_784,
     checksums_url:
-      'https://github.com/Raviolli1/Raivo-Archive/releases/download/v0.4.0/SHA256SUMS.txt',
+      'https://github.com/Raviolli1/Raivo-Archive/releases/download/v0.5.0/SHA256SUMS.txt',
     direct_install_supported: false,
     checked_at: Math.floor(Date.now() / 1000),
   };
@@ -788,6 +832,130 @@ export async function openReleasePage(url: string): Promise<void> {
     return invoke<void>('open_release_page', { url });
   }
   window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+export async function listOpdsCatalogs(): Promise<OpdsCatalogView[]> {
+  if (isTauriRuntime()) {
+    return invoke<OpdsCatalogView[]>('list_opds_catalogs');
+  }
+  return [...previewOpdsCatalogs];
+}
+
+export async function listOpdsPresets(): Promise<OpdsCatalogPreset[]> {
+  if (isTauriRuntime()) {
+    return invoke<OpdsCatalogPreset[]>('list_opds_presets');
+  }
+  const presets: Omit<OpdsCatalogPreset, 'already_added'>[] = [
+    {
+      id: 'manybooks-opds',
+      alias: 'ManyBooks Public Domain',
+      url: 'https://manybooks.net/opds/index.php',
+      search_template: 'https://manybooks.net/opds/search?q={searchTerms}',
+      feed_format: 'opds-1.2',
+      description:
+        '50,000+ free public-domain and Creative Commons EPUBs with instant live OPDS 1.2 search.',
+      requires_auth: false,
+    },
+    {
+      id: 'gutenberg-opds',
+      alias: 'Project Gutenberg Live OPDS',
+      url: 'https://www.gutenberg.org/ebooks/search.opds/?query={searchTerms}',
+      search_template: 'https://www.gutenberg.org/ebooks/search.opds/?query={searchTerms}',
+      feed_format: 'opds-1.2',
+      description:
+        'Live Project Gutenberg OPDS 1.2 search catalog with automatic 1-hop EPUB acquisition.',
+      requires_auth: false,
+    },
+    {
+      id: 'openlibrary-opds',
+      alias: 'Open Library (OPDS 2.0)',
+      url: 'https://openlibrary.org/opds',
+      search_template: 'https://openlibrary.org/opds/search{?query,language,mode,media_type,limit}',
+      feed_format: 'opds-2.0',
+      description: 'Internet Archive Open Library Readium OPDS 2.0 JSON catalog.',
+      requires_auth: false,
+    },
+    {
+      id: 'standard-ebooks-opds',
+      alias: 'Standard Ebooks (Patrons OPDS)',
+      url: 'https://standardebooks.org/feeds/opds',
+      search_template: null,
+      feed_format: 'opds-1.2',
+      description:
+        'Carefully typeset public-domain EPUBs. Requires a Standard Ebooks Patrons Circle email in Username.',
+      requires_auth: true,
+    },
+  ];
+  return presets.map((p) => ({
+    ...p,
+    already_added: previewOpdsCatalogs.some((c) => c.id === p.id || c.url === p.url),
+  }));
+}
+
+export async function addOpdsCatalog(req: {
+  id?: string | null;
+  alias?: string | null;
+  url: string;
+  search_template?: string | null;
+  feed_format?: string | null;
+  username?: string | null;
+  password?: string | null;
+}): Promise<OpdsCatalogView[]> {
+  if (isTauriRuntime()) {
+    return invoke<OpdsCatalogView[]>('add_opds_catalog', {
+      req: {
+        id: req.id ?? null,
+        alias: req.alias ?? null,
+        url: req.url,
+        search_template: req.search_template ?? null,
+        feed_format: req.feed_format ?? null,
+        username: req.username ?? null,
+        password: req.password ?? null,
+      },
+    });
+  }
+  const id = req.id ?? `opds-${previewOpdsCatalogs.length + 1}`;
+  const entry: OpdsCatalogView = {
+    id,
+    alias: req.alias?.trim() || req.url.replace(/^https?:\/\//, '').split('/')[0] || 'OPDS Library',
+    url: req.url.trim(),
+    search_template: req.search_template ?? null,
+    feed_format: req.feed_format ?? 'opds-1.2',
+    enabled: true,
+    trust_priority: 55,
+    username: req.username?.trim() || null,
+    has_credentials: Boolean(req.username?.trim()),
+    last_checked_at: Math.floor(Date.now() / 1000),
+    last_error: null,
+  };
+  previewOpdsCatalogs = [
+    ...previewOpdsCatalogs.filter((c) => c.id !== entry.id && c.url !== entry.url),
+    entry,
+  ];
+  return [...previewOpdsCatalogs];
+}
+
+export async function toggleOpdsCatalog(
+  idOrAlias: string,
+  enabled: boolean
+): Promise<OpdsCatalogView[]> {
+  if (isTauriRuntime()) {
+    return invoke<OpdsCatalogView[]>('toggle_opds_catalog', { idOrAlias, enabled });
+  }
+  previewOpdsCatalogs = previewOpdsCatalogs.map((c) =>
+    c.id === idOrAlias || c.alias === idOrAlias ? { ...c, enabled } : c
+  );
+  return [...previewOpdsCatalogs];
+}
+
+export async function removeOpdsCatalog(idOrAlias: string): Promise<OpdsCatalogView[]> {
+  if (isTauriRuntime()) {
+    return invoke<OpdsCatalogView[]>('remove_opds_catalog', { idOrAlias });
+  }
+  previewOpdsCatalogs = previewOpdsCatalogs.filter(
+    (c) => c.id !== idOrAlias && c.alias !== idOrAlias
+  );
+  return [...previewOpdsCatalogs];
 }
 
 

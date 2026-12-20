@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to create or update (e.g. v0.4.0)"
+        description: "Release tag to create or update (e.g. v0.5.0)"
         required: true
-        default: "v0.4.0"
+        default: "v0.5.0"
         type: string
       publish_release:
         description: "Publish MSI and SHA256SUMS.txt to GitHub Releases"
@@ -169,9 +169,10 @@ jobs:
               "3. Launch **Raivo Archive** from the Start Menu.",
               "",
               "### Highlights",
+              "- **OPDS 1.2 & OPDS 2.0 Client + Multi-Source Work Merging**: Connect external OPDS libraries (ManyBooks, Project Gutenberg Live OPDS, Open Library OPDS 2.0, Standard Ebooks Patrons, or self-hosted Calibre-Web / Kavita / Komga / Tor ``.onion`` OPDS) in **Sources** with auto-discovered OpenSearch / RFC 6570 search, optional Basic Auth, unified multi-source book cards with clickable mirror chips, and automatic fallback downloads promoting into Hot BitTorrent v2.",
+              "- **Expanded ~120k+ Multi-Source Public-Domain & Open-Access Starter Catalog**: Now combines Project Gutenberg (~78.5k EPUBs), Internet Archive Public-Domain works carrying **live BitTorrent ``btih`` swarms** (~15k), OAPEN peer-reviewed open-access academic books (~25k), arXiv STEM PDFs (~3.5k), and Standard Ebooks—signed with Ed25519 and published weekly as static 128 KiB chunks.",
               "- **In-App GitHub Release Updater & Version Tooltip**: Hover or click the topbar version pill (or visit **Settings -> App Version & Updates**) to check for new GitHub Releases, preview release notes, and click **Download & Install**—verifying the ``.msi`` SHA-256 hash against ``SHA256SUMS.txt`` before launching a clean in-place upgrade (honors ``SOCKS5h`` proxy and blocks clearnet checks fail-closed in ``I2P SAM`` mode).",
               "- **Configurable Downloaded Books Storage Location**: Pick any local folder or external drive in **Settings -> Downloaded Books Storage Location** via native OS folder picker (``Browse...``), open the folder in Explorer/Finder, reset to default anytime, or move existing books safely across drives while preserving Hot BitTorrent v2 seeds.",
-              "- **Opt-In Live Public-Domain Starter Catalog (1-Click Removable)**: Connect in 1 click to ~78,500 Project Gutenberg EPUBs + ~3,300 arXiv open-access STEM PDFs hosted as an Ed25519-signed static 128 KiB shard on GitHub Pages (``https://raviolli1.github.io/Raivo-Archive/``) with automated weekly updates.",
               "- **Remote Curator Sync & Persistent Chunk Cache**: Native HTTPS/HTTP/Tor ``SOCKS5h`` chunked Tantivy search with SHA-256 verification, in-memory LRU caching, and offline persistent disk caching.",
               "- **Existing Torrents & Open-Access Promotion**: Full 5-tier 1-click acquisition (Local Cache -> Hot BT v2 Swarm/Magnet -> Cold Legacy v1 Surgical Piece Slice -> Legacy BT v1 Magnet -> Open-Access HTTPS WebSeed), automatically promoting every fetched book into a live Hot BitTorrent v2 swarm.",
               "- **Curator Import Hooks**: ``build-starter-catalog`` connects existing ``.torrent`` directories (``--torrents-dir``), magnet lists (``--magnets-csv``), and legacy container slices (``--container-offsets``) into signed shards in one command.",

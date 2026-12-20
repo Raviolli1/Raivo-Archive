@@ -41,8 +41,25 @@ def render_index_html(
     torrent_url = f"{mirror_base_url.rstrip('/')}/shard.torrent"
 
     gutenberg = int(stats.get("gutenberg_books", 0))
+    ia_bt = int(stats.get("internet_archive_bt_books", 0))
+    oapen = int(stats.get("oapen_oa_books", 0))
     arxiv = int(stats.get("arxiv_papers", 0))
-    total_docs = int(stats.get("total_documents", gutenberg + arxiv))
+    se = int(stats.get("standard_ebooks", 0))
+    total_docs = int(stats.get("total_documents", gutenberg + ia_bt + oapen + arxiv + se))
+    extra_stat_cards: list[str] = []
+    if ia_bt > 0:
+        extra_stat_cards.append(
+            f'<div class="stat"><strong>{ia_bt:,}</strong><span>Internet Archive (BT Swarms)</span></div>'
+        )
+    if oapen > 0:
+        extra_stat_cards.append(
+            f'<div class="stat"><strong>{oapen:,}</strong><span>OAPEN Academic OA Books</span></div>'
+        )
+    if se > 0:
+        extra_stat_cards.append(
+            f'<div class="stat"><strong>{se:,}</strong><span>Standard Ebooks EPUBs</span></div>'
+        )
+    extra_stats_html = "\n        ".join(extra_stat_cards)
     torrent_link_html = (
         f'<li><a href="{html.escape(torrent_url)}"><code>catalog/shard.torrent</code></a> — BitTorrent v2/hybrid shard torrent for P2P chunk seeding</li>'
         if has_torrent
@@ -144,10 +161,11 @@ def render_index_html(
     <span class="badge">Zero-Backend Static Signed Shard · Ed25519 Verified</span>
     <h1>{html.escape(curator_name)}</h1>
     <p class="sub">
-      Opt-in, 1-click removable public-domain starter catalog for
+      Opt-in, 1-click removable public-domain &amp; open-access starter catalog for
       <a href="https://github.com/Raviolli1/Raivo-Archive">Raivo Archive</a>.
-      All search index chunks are content-addressed (128 KiB), verified locally by SHA-256,
-      and rooted in an Ed25519-signed manifest with monotonic anti-rollback protection.
+      Aggregates Project Gutenberg, Internet Archive Public-Domain BitTorrent swarms,
+      OAPEN open-access academic books, arXiv STEM PDFs, and Standard Ebooks into
+      content-addressed (128 KiB) SHA-256 search chunks rooted in an Ed25519-signed manifest.
     </p>
 
     <section class="card">
@@ -155,6 +173,7 @@ def render_index_html(
       <div class="stats">
         <div class="stat"><strong>{total_docs:,}</strong><span>Total Indexed Works</span></div>
         <div class="stat"><strong>{gutenberg:,}</strong><span>Project Gutenberg EPUBs</span></div>
+        {extra_stats_html}
         <div class="stat"><strong>{arxiv:,}</strong><span>arXiv STEM PDFs</span></div>
         <div class="stat"><strong>{format_bytes(total_index_bytes)}</strong><span>{chunk_count:,} Static Chunks</span></div>
       </div>

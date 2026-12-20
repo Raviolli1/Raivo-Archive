@@ -19,6 +19,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import re
 import sys
 import time
@@ -34,7 +35,10 @@ import pyarrow.parquet as pq
 
 GUTENBERG_CATALOG_URL = "https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv.gz"
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
-USER_AGENT = "raivo-archive-catalog-builder/0.3 (+https://github.com/Raviolli1/Raivo-Archive)"
+INTERNET_ARCHIVE_SEARCH_URL = "https://archive.org/advancedsearch.php"
+OAPEN_CSV_URL = "https://library.oapen.org/download-export?format=csv"
+STANDARD_EBOOKS_ATOM_URL = "https://standardebooks.org/feeds/atom/new-releases"
+USER_AGENT = "raivo-archive-catalog-builder/0.5 (+https://github.com/Raviolli1/Raivo-Archive)"
 
 DEFAULT_ARXIV_CATEGORIES: tuple[str, ...] = (
     "cs.AI",
@@ -52,12 +56,46 @@ DEFAULT_ARXIV_CATEGORIES: tuple[str, ...] = (
 STEM_LOCC_PREFIXES: tuple[str, ...] = ("Q", "R", "S", "T")
 BOOK_EXTENSIONS: set[str] = {"epub", "pdf", "djvu", "mobi", "azw3", "fb2", "cbz", "cbr", "txt"}
 
+_ISO_LANG_MAP: dict[str, str] = {
+    "eng": "en",
+    "english": "en",
+    "ger": "de",
+    "deu": "de",
+    "german": "de",
+    "fre": "fr",
+    "fra": "fr",
+    "french": "fr",
+    "spa": "es",
+    "spanish": "es",
+    "ita": "it",
+    "italian": "it",
+    "por": "pt",
+    "portuguese": "pt",
+    "dut": "nl",
+    "nld": "nl",
+    "dutch": "nl",
+    "rus": "ru",
+    "russian": "ru",
+    "lat": "la",
+    "latin": "la",
+    "grc": "el",
+    "gre": "el",
+    "ell": "el",
+    "zho": "zh",
+    "chi": "zh",
+    "jpn": "ja",
+}
+
 _DATE_SUFFIX_RE = re.compile(
     r",?\s*(?:(?:ca\.|c\.|fl\.|b\.|d\.)\s*)?\d{3,4}\??\s*-\s*(?:\d{0,4}\??)?\s*$"
 )
 _BARE_YEAR_RE = re.compile(r"\b(1[4-9]\d{2}|20[0-2]\d)\b")
 _BTIH_RE = re.compile(r"xt=urn:btih:([0-9a-fA-F]{40})", re.IGNORECASE)
 _BTMH_RE = re.compile(r"xt=urn:btmh:1220([0-9a-fA-F]{64})", re.IGNORECASE)
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_ISBN13_RE = re.compile(r"(97[89][\d\-]{10,16})")
+_DOI_RE = re.compile(r"(10\.\d{4,9}/[^\s;,\]]+)", re.IGNORECASE)
+_LOC_AUTH_SUFFIX_RE = re.compile(r"\.\s*[a-z]{1,3}\s+\d{6,10}\s*$", re.IGNORECASE)
 
 CATALOG_ARROW_SCHEMA = pa.schema(
     [
@@ -700,6 +738,484 @@ def import_container_offsets_parquet(parquet_path: Path) -> list[dict[str, Any]]
     return out
 
 
+# ----------------------------------------------------------------------------
+# Internet Archive Public-Domain Books with Live BitTorrent Swarms (`btih`)
+# ----------------------------------------------------------------------------
+
+
+def normalize_iso_language(raw: Any) -> str:
+    if isinstance(raw, list):
+        raw = raw[0] if raw else ""
+    text = str(raw or "").strip()
+    if not text:
+        return "en"
+    # Handle OAPEN "English[eng]" or "German[ger]"
+    if "[" in text and "]" in text:
+        bracketed = text.split("[", 1)[1].split("]", 1)[0].strip().lower()
+        if bracketed:
+            return _ISO_LANG_MAP.get(bracketed, bracketed[:8])
+    token = re.split(r"[\s;,_\-/]+", text.lower())[0]
+    if not token:
+        return "en"
+    return _ISO_LANG_MAP.get(token, token[:8])
+
+
+def normalize_ia_creator(raw: Any) -> str | None:
+    items = raw if isinstance(raw, list) else ([raw] if raw else [])
+    cleaned: list[str] = []
+    for item in items:
+        s = normalize_whitespace(str(item or ""))
+        if not s:
+            continue
+        s = _LOC_AUTH_SUFFIX_RE.sub("", s).strip(" ,.")
+        s = _DATE_SUFFIX_RE.sub("", s).strip(" ,.")
+        if s and s not in cleaned:
+            cleaned.append(s)
+    if not cleaned:
+        return None
+    if len(cleaned) > 3:
+        return ", ".join(cleaned[:3]) + " et al."
+    return ", ".join(cleaned)
+
+
+def parse_internet_archive_json(
+    payload_bytes: bytes,
+    default_format: str = "epub",
+) -> list[dict[str, Any]]:
+    """Parses Internet Archive `advancedsearch.php` JSON into canonical rows carrying BOTH
+    live BitTorrent v1 infohashes (`btih`) and direct `archive.org/download/` WebSeed URLs."""
+    data = json.loads(payload_bytes.decode("utf-8", errors="replace"))
+    docs = data.get("response", {}).get("docs", [])
+    rows: list[dict[str, Any]] = []
+    fmt = default_format.lower().strip() or "epub"
+
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        ident = str(doc.get("identifier") or "").strip()
+        if not ident or "/" in ident or " " in ident:
+            continue
+        raw_title = doc.get("title")
+        if isinstance(raw_title, list):
+            raw_title = raw_title[0] if raw_title else ""
+        title = normalize_whitespace(str(raw_title or ""))
+        if not title:
+            continue
+
+        btih_raw = doc.get("btih")
+        if isinstance(btih_raw, list):
+            btih_raw = btih_raw[0] if btih_raw else ""
+        btih_str = str(btih_raw or "").strip().lower()
+        v1_infohash = btih_str if _HEX40_RE.match(btih_str) else None
+        if not v1_infohash:
+            continue
+
+        author = normalize_ia_creator(doc.get("creator"))
+        lang = normalize_iso_language(doc.get("language"))
+
+        year: int | None = None
+        for yfield in ("year", "date"):
+            yval = doc.get(yfield)
+            if isinstance(yval, list):
+                yval = yval[0] if yval else None
+            if yval is not None:
+                m = _BARE_YEAR_RE.search(str(yval))
+                if m:
+                    year = int(m.group(1))
+                    break
+
+        try:
+            downloads = max(0, int(doc.get("downloads") or 0))
+        except (TypeError, ValueError):
+            downloads = 0
+        try:
+            item_size = max(0, int(doc.get("item_size") or 0))
+        except (TypeError, ValueError):
+            item_size = 0
+
+        subj = doc.get("subject")
+        subj_str = " ".join(subj) if isinstance(subj, list) else str(subj or "")
+        stem = is_gutenberg_stem(None, f"{subj_str} {title}", None)
+
+        # Download-popularity demand score (62..108) boosted by live BitTorrent availability
+        score = 62.0 + min(42.0, math.log10(downloads + 1.0) * 7.5)
+        if fmt == "epub":
+            score += 4.0
+
+        oa_url = f"https://archive.org/download/{ident}/{ident}.{fmt}"
+        rows.append(
+            _blank_row(
+                work_cluster_id=f"ia:{ident}",
+                title=title,
+                author=author,
+                language=lang,
+                format_name=fmt,
+                year=year,
+                is_stem=stem,
+                filesize=item_size,
+                demand_score=round(score, 2),
+                v1_infohash=v1_infohash,
+                collection="internet-archive-pd-bt",
+                oa_pdf_url=oa_url,
+            )
+        )
+    return rows
+
+
+def fetch_internet_archive_pd_rows(
+    limit: int = 15000,
+    local_json: Path | None = None,
+    timeout: int = 45,
+) -> list[dict[str, Any]]:
+    if local_json is not None:
+        rows = parse_internet_archive_json(local_json.read_bytes(), default_format="epub")
+        return rows[:limit] if limit > 0 else rows
+
+    if limit <= 0:
+        return []
+
+    dedup: dict[str, dict[str, Any]] = {}
+    epub_target = max(1, limit // 2)
+    pdf_target = max(0, limit - epub_target)
+
+    queries: list[tuple[str, str, int]] = [
+        (
+            'mediatype:texts AND rights:"Public Domain" AND -collection:gutenberg AND format:EPUB AND btih:*',
+            "epub",
+            epub_target,
+        ),
+        (
+            'mediatype:texts AND rights:"Public Domain" AND -collection:gutenberg AND format:"Text PDF" AND -format:EPUB AND btih:*',
+            "pdf",
+            pdf_target,
+        ),
+    ]
+
+    page_size = 1000
+    for q_str, fmt, target in queries:
+        if target <= 0:
+            continue
+        collected_for_fmt = 0
+        pages = (target + page_size - 1) // page_size
+        for page in range(1, pages + 1):
+            remaining = target - collected_for_fmt
+            if remaining <= 0:
+                break
+            rows_n = min(page_size, remaining)
+            params = urllib.parse.urlencode(
+                [
+                    ("q", q_str),
+                    ("fl[]", "identifier"),
+                    ("fl[]", "title"),
+                    ("fl[]", "creator"),
+                    ("fl[]", "year"),
+                    ("fl[]", "date"),
+                    ("fl[]", "language"),
+                    ("fl[]", "subject"),
+                    ("fl[]", "btih"),
+                    ("fl[]", "item_size"),
+                    ("fl[]", "downloads"),
+                    ("sort[]", "downloads desc"),
+                    ("rows", str(rows_n)),
+                    ("page", str(page)),
+                    ("output", "json"),
+                ]
+            )
+            url = f"{INTERNET_ARCHIVE_SEARCH_URL}?{params}"
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    batch = parse_internet_archive_json(resp.read(), default_format=fmt)
+                if not batch:
+                    break
+                for row in batch:
+                    wid = row["work_cluster_id"]
+                    if wid not in dedup:
+                        dedup[wid] = row
+                        collected_for_fmt += 1
+                print(
+                    f"[internet-archive:{fmt}] page {page}: +{len(batch)} (unique total={len(dedup)})",
+                    file=sys.stderr,
+                )
+            except Exception as exc:
+                print(
+                    f"[internet-archive:{fmt}] warning: page {page} failed ({exc}); continuing",
+                    file=sys.stderr,
+                )
+                break
+            time.sleep(0.4)
+
+    return list(dedup.values())
+
+
+# ----------------------------------------------------------------------------
+# OAPEN / DOAB Peer-Reviewed Open-Access Academic Books (Streaming CSV)
+# ----------------------------------------------------------------------------
+
+
+def normalize_oapen_authors(raw: str | None) -> str | None:
+    if not raw or not raw.strip():
+        return None
+    cleaned: list[str] = []
+    for entry in raw.split("||"):
+        # Strip DSpace ORCID / authority suffix: "Voigts, Gunda::0000-0002-5391-6683::600"
+        name = entry.split("::", 1)[0].strip()
+        if not name:
+            continue
+        parts = [p.strip() for p in name.split(",") if p.strip()]
+        if len(parts) == 2 and not any(tok in parts[1].lower() for tok in ("jr", "sr", "iii")):
+            name = f"{parts[1]} {parts[0]}"
+        name = normalize_whitespace(name)
+        if name and name not in cleaned:
+            cleaned.append(name)
+    if not cleaned:
+        return None
+    if len(cleaned) > 4:
+        return ", ".join(cleaned[:4]) + " et al."
+    return ", ".join(cleaned)
+
+
+def _pick_oapen_bitstream(rec: dict[str, Any]) -> tuple[str | None, str]:
+    """Picks the best direct `.epub` or `.pdf` bitstream URL from OAPEN/DOAB CSV columns,
+    strictly skipping image covers (`.jpg`, `.png`, `.tif`) and metadata XML files."""
+    candidates: list[tuple[int, str, str]] = []
+    for key, val in rec.items():
+        if not key or "BITSTREAM Download URL" not in key or not val:
+            continue
+        for raw_u in str(val).split("||"):
+            u = raw_u.strip()
+            if not u.startswith(("http://", "https://")):
+                continue
+            low = u.split("?", 1)[0].lower()
+            if low.endswith((".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".xml", ".txt", ".html")):
+                continue
+            if low.endswith(".epub"):
+                candidates.append((0, u, "epub"))
+            elif low.endswith(".pdf"):
+                candidates.append((1, u, "pdf"))
+            elif "/bitstream/" in low and ".jpg" not in low and ".png" not in low:
+                candidates.append((2, u, "pdf"))
+    if not candidates:
+        return None, "pdf"
+    candidates.sort(key=lambda item: item[0])
+    _, best_url, best_fmt = candidates[0]
+    return best_url, best_fmt
+
+
+def _extract_isbn13_from_fields(*values: Any) -> str | None:
+    for val in values:
+        if not val:
+            continue
+        for m in _ISBN13_RE.finditer(str(val)):
+            digits = "".join(ch for ch in m.group(1) if ch.isdigit())
+            if len(digits) == 13 and digits.startswith(("978", "979")):
+                return digits
+    return None
+
+
+def _extract_doi_from_fields(*values: Any) -> str | None:
+    for val in values:
+        if not val:
+            continue
+        m = _DOI_RE.search(str(val))
+        if m:
+            return m.group(1).rstrip(".").lower()
+    return None
+
+
+def _is_oapen_stem(classification: str | None, bisac: str | None, title: str) -> bool:
+    combined = f"{classification or ''} {bisac or ''}"
+    for marker in ("::P ", "::T ", "::U ", "::M ", "MATHEMATICS", "SCIENCE", "COMPUTERS", "TECHNOLOGY", "MEDICAL"):
+        if marker in combined:
+            return True
+    return is_gutenberg_stem(None, f"{combined} {title}", None)
+
+
+def parse_oapen_csv(
+    csv_stream: io.TextIOBase,
+    limit: int = 25000,
+    collection_name: str = "oapen-open-access",
+) -> list[dict[str, Any]]:
+    """Streams an OAPEN or DOAB DSpace CSV export into canonical open-access book rows."""
+    csv.field_size_limit(min(sys.maxsize, 16 * 1024 * 1024))
+    reader = csv.DictReader(csv_stream)
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for rec in reader:
+        dc_type = (rec.get("dc.type") or "").strip().lower()
+        if dc_type and dc_type != "book":
+            continue
+
+        title = normalize_whitespace(rec.get("dc.title"))
+        if not title:
+            continue
+
+        url, fmt = _pick_oapen_bitstream(rec)
+        if not url:
+            continue
+
+        item_id = (rec.get("id") or "").strip()
+        isbn13 = _extract_isbn13_from_fields(
+            rec.get("BITSTREAM ISBN"),
+            rec.get("dc.identifier.isbn"),
+            rec.get("oapen.identifier.isbn"),
+            rec.get("dc.identifier"),
+        )
+        doi = _extract_doi_from_fields(
+            rec.get("oapen.identifier.doi"),
+            rec.get("oapen.autodoi"),
+            rec.get("dc.identifier.uri"),
+        )
+        wid = f"oapen:{isbn13}" if isbn13 else f"oapen:{item_id or hashlib.sha256(url.encode()).hexdigest()[:16]}"
+        if wid in seen_ids:
+            continue
+        seen_ids.add(wid)
+
+        author = normalize_oapen_authors(
+            rec.get("dc.contributor.author") or rec.get("dc.contributor.editor")
+        )
+        lang = normalize_iso_language(rec.get("dc.language"))
+        year: int | None = None
+        issued = (rec.get("dc.date.issued") or "").strip()
+        m_year = _BARE_YEAR_RE.search(issued)
+        if m_year:
+            year = int(m_year.group(1))
+
+        stem = _is_oapen_stem(
+            rec.get("dc.subject.classification"),
+            rec.get("dc.subject.bisac"),
+            title,
+        )
+        score = 78.0 + (6.0 if doi else 0.0) + (4.0 if isbn13 else 0.0) + (4.0 if fmt == "epub" else 0.0)
+
+        rows.append(
+            _blank_row(
+                work_cluster_id=wid,
+                title=title,
+                author=author,
+                isbn13=isbn13,
+                doi=doi,
+                language=lang,
+                format_name=fmt,
+                year=year,
+                is_stem=stem,
+                filesize=3_500_000 if fmt == "pdf" else 1_200_000,
+                demand_score=score,
+                collection=collection_name,
+                oa_pdf_url=url,
+            )
+        )
+        if limit > 0 and len(rows) >= limit:
+            break
+
+    return rows
+
+
+def fetch_oapen_rows(
+    local_csv: Path | None = None,
+    limit: int = 25000,
+    timeout: int = 90,
+) -> list[dict[str, Any]]:
+    if local_csv is not None:
+        if local_csv.suffix == ".gz":
+            with gzip.open(local_csv, "rt", encoding="utf-8", errors="replace", newline="") as f:
+                return parse_oapen_csv(f, limit=limit)
+        with local_csv.open("r", encoding="utf-8", errors="replace", newline="") as f:
+            return parse_oapen_csv(f, limit=limit)
+
+    if limit < 0:
+        return []
+
+    req = urllib.request.Request(OAPEN_CSV_URL, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            stream = io.TextIOWrapper(resp, encoding="utf-8", errors="replace", newline="")
+            return parse_oapen_csv(stream, limit=limit)
+    except Exception as exc:
+        print(f"[oapen] warning: OAPEN CSV fetch failed ({exc}); continuing", file=sys.stderr)
+        return []
+
+
+# ----------------------------------------------------------------------------
+# Standard Ebooks Public Atom Feed
+# ----------------------------------------------------------------------------
+
+
+def parse_standard_ebooks_atom(xml_bytes: bytes) -> list[dict[str, Any]]:
+    """Parses a Standard Ebooks Atom XML feed into public-domain EPUB rows."""
+    ns = {"atom": "http://www.w3.org/2005/Atom"}
+    root = ET.fromstring(xml_bytes)
+    rows: list[dict[str, Any]] = []
+
+    for entry in root.findall("atom:entry", ns):
+        entry_id = (entry.findtext("atom:id", default="", namespaces=ns) or "").strip()
+        title = normalize_whitespace(entry.findtext("atom:title", default="", namespaces=ns))
+        if not title or not entry_id:
+            continue
+
+        authors = [
+            normalize_whitespace(a.findtext("atom:name", default="", namespaces=ns))
+            for a in entry.findall("atom:author", ns)
+        ]
+        authors = [a for a in authors if a]
+        author_str = ", ".join(authors[:4]) if authors else None
+
+        published = (entry.findtext("atom:published", default="", namespaces=ns) or "").strip()
+        year = int(published[:4]) if len(published) >= 4 and published[:4].isdigit() else None
+
+        epub_url: str | None = None
+        for link in entry.findall("atom:link", ns):
+            href = (link.attrib.get("href") or "").strip()
+            ltype = (link.attrib.get("type") or "").lower()
+            if href and ("epub" in ltype or href.lower().endswith(".epub")):
+                epub_url = href
+                break
+
+        # Deterministic Standard Ebooks compatible EPUB URL from canonical `/ebooks/<author>/<slug>`
+        if not epub_url and "/ebooks/" in entry_id:
+            rel_slug = entry_id.split("/ebooks/", 1)[1].strip("/")
+            if rel_slug:
+                file_stem = rel_slug.replace("/", "_")
+                epub_url = f"https://standardebooks.org/ebooks/{rel_slug}/downloads/{file_stem}.epub?source=download"
+        if not epub_url:
+            continue
+
+        slug_id = entry_id.rsplit("/ebooks/", 1)[-1].strip("/")
+        rows.append(
+            _blank_row(
+                work_cluster_id=f"se:{slug_id}",
+                title=title,
+                author=author_str,
+                language="en",
+                format_name="epub",
+                year=year,
+                is_stem=False,
+                filesize=650_000,
+                demand_score=94.0,
+                collection="standard-ebooks",
+                oa_pdf_url=epub_url,
+            )
+        )
+    return rows
+
+
+def fetch_standard_ebooks_rows(
+    local_xml: Path | None = None,
+    timeout: int = 30,
+) -> list[dict[str, Any]]:
+    if local_xml is not None:
+        return parse_standard_ebooks_atom(local_xml.read_bytes())
+
+    req = urllib.request.Request(STANDARD_EBOOKS_ATOM_URL, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return parse_standard_ebooks_atom(resp.read())
+    except Exception as exc:
+        print(f"[standard-ebooks] warning: Atom fetch failed ({exc}); continuing", file=sys.stderr)
+        return []
+
+
 def write_catalog_parquet(rows: Sequence[dict[str, Any]], output_path: Path) -> int:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     columns: dict[str, list[Any]] = {field.name: [] for field in CATALOG_ARROW_SCHEMA}
@@ -715,8 +1231,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="build-starter-catalog",
         description=(
-            "Build a canonical core_manifest.parquet from Project Gutenberg, arXiv open-access "
-            "STEM papers, and/or existing torrents (.torrent files, magnets CSV, or container-indexer Parquet)."
+            "Build a canonical core_manifest.parquet from Project Gutenberg, Internet Archive "
+            "Public-Domain BitTorrent swarms, OAPEN/DOAB open-access academic books, arXiv STEM "
+            "papers, Standard Ebooks, and/or existing torrents."
         ),
     )
     p.add_argument("--output", type=Path, required=True, help="Output core_manifest.parquet path")
@@ -728,6 +1245,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Optional cap on Project Gutenberg books (0 = full ~75,000 catalog)",
+    )
+    p.add_argument(
+        "--skip-internet-archive",
+        action="store_true",
+        help="Skip Internet Archive Public-Domain BitTorrent swarm ingestion",
+    )
+    p.add_argument(
+        "--ia-json",
+        type=Path,
+        default=None,
+        help="Offline Internet Archive advancedsearch JSON response file",
+    )
+    p.add_argument(
+        "--ia-limit",
+        type=int,
+        default=15000,
+        help="Internet Archive Public-Domain books with live btih infohashes to index (default 15000)",
+    )
+    p.add_argument(
+        "--skip-oapen",
+        action="store_true",
+        help="Skip OAPEN open-access academic books CSV ingestion",
+    )
+    p.add_argument(
+        "--oapen-csv",
+        type=Path,
+        default=None,
+        help="Offline OAPEN or DOAB DSpace CSV(.gz) export path",
+    )
+    p.add_argument(
+        "--oapen-limit",
+        type=int,
+        default=25000,
+        help="Maximum OAPEN open-access academic books to index (0 = all; default 25000)",
+    )
+    p.add_argument(
+        "--skip-standard-ebooks",
+        action="store_true",
+        help="Skip Standard Ebooks public Atom feed ingestion",
+    )
+    p.add_argument(
+        "--standard-ebooks-xml",
+        type=Path,
+        default=None,
+        help="Offline Standard Ebooks Atom XML file",
     )
     p.add_argument("--skip-arxiv", action="store_true", help="Skip arXiv open-access STEM ingestion")
     p.add_argument("--arxiv-xml-dir", type=Path, default=None, help="Offline directory of arXiv Atom XML files")
@@ -769,7 +1331,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     all_rows: list[dict[str, Any]] = []
     stats: dict[str, int] = {
         "gutenberg_books": 0,
+        "internet_archive_bt_books": 0,
+        "oapen_oa_books": 0,
         "arxiv_papers": 0,
+        "standard_ebooks": 0,
         "imported_torrents": 0,
         "imported_magnets": 0,
         "imported_container_slices": 0,
@@ -781,6 +1346,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         all_rows.extend(pg_rows)
         print(f"[gutenberg] indexed {len(pg_rows)} public-domain books", file=sys.stderr)
 
+    if not args.skip_internet_archive:
+        ia_rows = fetch_internet_archive_pd_rows(limit=args.ia_limit, local_json=args.ia_json)
+        stats["internet_archive_bt_books"] = len(ia_rows)
+        all_rows.extend(ia_rows)
+        print(
+            f"[internet-archive] indexed {len(ia_rows)} public-domain works with live BitTorrent swarms",
+            file=sys.stderr,
+        )
+
+    if not args.skip_oapen:
+        oa_rows = fetch_oapen_rows(local_csv=args.oapen_csv, limit=args.oapen_limit)
+        stats["oapen_oa_books"] = len(oa_rows)
+        all_rows.extend(oa_rows)
+        print(f"[oapen] indexed {len(oa_rows)} open-access academic books", file=sys.stderr)
+
     if not args.skip_arxiv:
         cats = [c.strip() for c in args.arxiv_categories.split(",") if c.strip()]
         ax_rows = fetch_arxiv_rows(
@@ -791,6 +1371,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         stats["arxiv_papers"] = len(ax_rows)
         all_rows.extend(ax_rows)
         print(f"[arxiv] indexed {len(ax_rows)} open-access STEM papers", file=sys.stderr)
+
+    if not args.skip_standard_ebooks:
+        se_rows = fetch_standard_ebooks_rows(local_xml=args.standard_ebooks_xml)
+        stats["standard_ebooks"] = len(se_rows)
+        all_rows.extend(se_rows)
+        print(f"[standard-ebooks] indexed {len(se_rows)} public-domain EPUBs", file=sys.stderr)
 
     if args.torrents_dir is not None:
         t_rows = import_torrents_dir(args.torrents_dir)

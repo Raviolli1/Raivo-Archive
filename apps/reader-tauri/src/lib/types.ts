@@ -20,6 +20,20 @@ export interface CatalogDocument {
   retrieval_json: string | null;
 }
 
+export interface WorkMirrorSource {
+  source_label: string;
+  source_kind: 'curator' | 'opds' | 'offline' | string;
+  format: string;
+  filesize: number;
+  file_sha256: string | null;
+  v2_infohash: string | null;
+  v1_infohash: string | null;
+  retrieval_json: string | null;
+  oa_pdf_url: string | null;
+  opds_entry_url: string | null;
+  opds_catalog_id: string | null;
+}
+
 export interface FederatedSearchHit {
   score: number;
   primary_curator: string;
@@ -27,6 +41,7 @@ export interface FederatedSearchHit {
   primary_trust_priority: number;
   curators_vouching: string[];
   doc: CatalogDocument;
+  sources?: WorkMirrorSource[];
 }
 
 export interface TelemetrySnapshot {
@@ -153,8 +168,34 @@ export interface AppStatusSnapshot {
   settings: ReaderSettings;
   cache: CacheSummary;
   subscribed_curators: number;
+  subscribed_opds_catalogs?: number;
   active_downloads: number;
   wifi_sync: WifiSyncStatus | null;
+}
+
+export interface OpdsCatalogView {
+  id: string;
+  alias: string;
+  url: string;
+  search_template: string | null;
+  feed_format: string;
+  enabled: boolean;
+  trust_priority: number;
+  username: string | null;
+  has_credentials: boolean;
+  last_checked_at: number | null;
+  last_error: string | null;
+}
+
+export interface OpdsCatalogPreset {
+  id: string;
+  alias: string;
+  url: string;
+  search_template: string | null;
+  feed_format: string;
+  description: string;
+  requires_auth: boolean;
+  already_added: boolean;
 }
 
 export interface CuratorSubscription {

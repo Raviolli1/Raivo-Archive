@@ -312,21 +312,88 @@ pub struct DiscoveredCurator {
     pub already_subscribed: bool,
 }
 
-/// A search hit merged across one or more independent subscribed curators.
+/// One concrete mirror/acquisition source available for a merged work (signed curator,
+/// external OPDS library, or offline catalog), enabling 1-click multi-source fallback downloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkMirrorSource {
+    pub source_label: String,
+    /// `"curator"` | `"opds"` | `"offline"`
+    pub source_kind: String,
+    pub format: String,
+    #[serde(default)]
+    pub filesize: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_infohash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1_infohash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oa_pdf_url: Option<String>,
+    /// Optional 1-hop OPDS entry URL (e.g. Gutenberg `/ebooks/84.opds`) resolved on download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opds_entry_url: Option<String>,
+    /// Optional subscribed OPDS catalog ID used to attach configured Basic Auth on download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opds_catalog_id: Option<String>,
+}
+
+impl WorkMirrorSource {
+    /// Builds a [`WorkMirrorSource`] from a [`CatalogDocument`] returned by a curator or offline shard.
+    pub fn from_doc(source_label: impl Into<String>, source_kind: impl Into<String>, doc: &CatalogDocument) -> Self {
+        Self {
+            source_label: source_label.into(),
+            source_kind: source_kind.into(),
+            format: doc.format.clone(),
+            filesize: doc.filesize,
+            file_sha256: doc.file_sha256.clone(),
+            v2_infohash: doc.v2_infohash.clone(),
+            v1_infohash: doc.v1_infohash.clone(),
+            retrieval_json: doc.retrieval_json.clone(),
+            oa_pdf_url: doc.oa_pdf_url.clone(),
+            opds_entry_url: None,
+            opds_catalog_id: None,
+        }
+    }
+
+    /// Priority rank used when sorting available mirrors (lower = faster / more resilient P2P tier).
+    pub fn transport_rank(&self) -> u8 {
+        if self.v2_infohash.is_some() {
+            0
+        } else if self.v1_infohash.is_some() {
+            1
+        } else if self.retrieval_json.is_some() {
+            2
+        } else if self.oa_pdf_url.is_some() {
+            3
+        } else if self.opds_entry_url.is_some() {
+            4
+        } else {
+            5
+        }
+    }
+}
+
+/// A search hit merged across one or more independent subscribed curators and external OPDS feeds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FederatedSearchHit {
-    /// Best relevance score observed across vouching curators.
+    /// Best relevance score observed across vouching sources.
     pub score: f64,
-    /// Alias of the winning curator supplying the canonical metadata record.
+    /// Alias of the winning curator or OPDS feed supplying the canonical metadata record.
     pub primary_curator: String,
-    /// Shard ID within the primary curator's catalog.
+    /// Shard ID within the primary curator's catalog (or `"opds:<id>"`).
     pub primary_shard_id: String,
-    /// Trust priority of the primary curator.
+    /// Trust priority of the primary source.
     pub primary_trust_priority: u32,
-    /// All subscribed curator aliases vouching for this exact `file_sha256` (or work).
+    /// All subscribed curator/source aliases vouching for this work.
     pub curators_vouching: Vec<String>,
-    /// Winning catalog document.
+    /// Winning catalog document (enriched with merged transport hashes/URLs across sources).
     pub doc: CatalogDocument,
+    /// All concrete acquisition mirrors available for this work across subscribed curators & OPDS feeds.
+    #[serde(default)]
+    pub sources: Vec<WorkMirrorSource>,
 }
 
 /// Aggregated response from [`FederatedCatalogSearcher::search`].
@@ -384,7 +451,7 @@ impl FederatedCatalogSearcher {
 
     /// Queries every subscribed curator locally, deduplicates by normalized `file_sha256`
     /// (falling back to `work_cluster_id` when `file_sha256` is absent), preserves all
-    /// `curators_vouching`, and lets higher `trust_priority` win metadata errata overrides.
+    /// `curators_vouching` and `sources`, and lets higher `trust_priority` win metadata errata overrides.
     pub fn search(&self, query: &SearchQuery) -> Result<FederatedSearchResponse, ManifestError> {
         let limit = query.effective_limit();
         let mut per_curator_query = query.clone();
@@ -397,6 +464,7 @@ impl FederatedCatalogSearcher {
             primary_shard_id: String,
             primary_trust_priority: u32,
             vouchers: Vec<(u32, String)>,
+            sources: Vec<WorkMirrorSource>,
             doc: CatalogDocument,
         }
 
@@ -419,6 +487,8 @@ impl FederatedCatalogSearcher {
                     .map(|s| format!("sha256:{}", s.to_ascii_lowercase()))
                     .unwrap_or_else(|| format!("work:{}", hit.doc.work_cluster_id));
 
+                let mirror = WorkMirrorSource::from_doc(&curator.alias, "curator", &hit.doc);
+
                 match merged.get_mut(&dedup_key) {
                     Some(entry) => {
                         if !entry.vouchers.iter().any(|(_, a)| a == &curator.alias) {
@@ -426,19 +496,25 @@ impl FederatedCatalogSearcher {
                                 .vouchers
                                 .push((curator.trust_priority, curator.alias.clone()));
                         }
+                        if !entry.sources.iter().any(|s| s == &mirror) {
+                            entry.sources.push(mirror);
+                        }
                         if hit.score > entry.best_score {
                             entry.best_score = hit.score;
                         }
                         // Higher trust priority (e.g. Community Metadata Errata) supplies the
-                        // winning metadata fields while preserving identical content hash!
+                        // winning metadata fields while preserving identical content hash & enriching transports!
                         let take_metadata = curator.trust_priority > entry.primary_trust_priority
                             || (curator.trust_priority == entry.primary_trust_priority
                                 && hit.score > entry.best_score);
                         if take_metadata {
+                            let prev_doc = std::mem::replace(&mut entry.doc, hit.doc);
+                            enrich_doc_transports(&mut entry.doc, &prev_doc);
                             entry.primary_curator = curator.alias.clone();
                             entry.primary_shard_id = hit.shard_id;
                             entry.primary_trust_priority = curator.trust_priority;
-                            entry.doc = hit.doc;
+                        } else {
+                            enrich_doc_transports(&mut entry.doc, &hit.doc);
                         }
                     }
                     None => {
@@ -450,6 +526,7 @@ impl FederatedCatalogSearcher {
                                 primary_shard_id: hit.shard_id,
                                 primary_trust_priority: curator.trust_priority,
                                 vouchers: vec![(curator.trust_priority, curator.alias.clone())],
+                                sources: vec![mirror],
                                 doc: hit.doc,
                             },
                         );
@@ -464,6 +541,9 @@ impl FederatedCatalogSearcher {
                 entry
                     .vouchers
                     .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                entry
+                    .sources
+                    .sort_by_key(WorkMirrorSource::transport_rank);
                 let curators_vouching = entry.vouchers.into_iter().map(|(_, a)| a).collect();
                 FederatedSearchHit {
                     score: entry.best_score,
@@ -472,6 +552,7 @@ impl FederatedCatalogSearcher {
                     primary_trust_priority: entry.primary_trust_priority,
                     curators_vouching,
                     doc: entry.doc,
+                    sources: entry.sources,
                 }
             })
             .collect();
@@ -493,6 +574,33 @@ impl FederatedCatalogSearcher {
             total_candidates_matched: total_candidates,
             telemetry: combined_telemetry,
         })
+    }
+}
+
+fn enrich_doc_transports(dst: &mut CatalogDocument, src: &CatalogDocument) {
+    if dst.v2_infohash.is_none() && src.v2_infohash.is_some() {
+        dst.v2_infohash = src.v2_infohash.clone();
+    }
+    if dst.bt2_merkle_root.is_none() && src.bt2_merkle_root.is_some() {
+        dst.bt2_merkle_root = src.bt2_merkle_root.clone();
+    }
+    if dst.v1_infohash.is_none() && src.v1_infohash.is_some() {
+        dst.v1_infohash = src.v1_infohash.clone();
+    }
+    if dst.retrieval_json.is_none() && src.retrieval_json.is_some() {
+        dst.retrieval_json = src.retrieval_json.clone();
+    }
+    if dst.oa_pdf_url.is_none() && src.oa_pdf_url.is_some() {
+        dst.oa_pdf_url = src.oa_pdf_url.clone();
+    }
+    if dst.isbn13.is_none() && src.isbn13.is_some() {
+        dst.isbn13 = src.isbn13.clone();
+    }
+    if dst.doi.is_none() && src.doi.is_some() {
+        dst.doi = src.doi.clone();
+    }
+    if dst.file_sha256.is_none() && src.file_sha256.is_some() {
+        dst.file_sha256 = src.file_sha256.clone();
     }
 }
 

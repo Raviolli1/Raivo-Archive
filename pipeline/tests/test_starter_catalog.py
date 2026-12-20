@@ -187,6 +187,9 @@ def test_existing_torrents_dir_and_magnets_csv_and_container_offsets(tmp_path: P
             "--gutenberg-csv",
             str(pg_csv),
             "--skip-arxiv",
+            "--skip-internet-archive",
+            "--skip-oapen",
+            "--skip-standard-ebooks",
             "--torrents-dir",
             str(torrents_dir),
             "--magnets-csv",
@@ -204,3 +207,119 @@ def test_existing_torrents_dir_and_magnets_csv_and_container_offsets(tmp_path: P
     assert stats["imported_torrents"] == 1
     assert stats["imported_magnets"] == 1
     assert stats["imported_container_slices"] == 1
+
+
+def test_internet_archive_oapen_and_standard_ebooks_parsers(tmp_path: Path) -> None:
+    from curation_pipeline.starter_catalog import (
+        parse_internet_archive_json,
+        parse_oapen_csv,
+        parse_standard_ebooks_atom,
+    )
+
+    # 1. Internet Archive JSON -> extracts live btih v1_infohash + archive.org WebSeed
+    ia_payload = json.dumps(
+        {
+            "response": {
+                "docs": [
+                    {
+                        "identifier": "b24884431",
+                        "title": "The Key of Solomon the King",
+                        "creator": [
+                            "Solomon, King of Israel. n 80024516",
+                            "Mathers, S. L. MacGregor, 1854-1918",
+                        ],
+                        "year": "1889",
+                        "language": "eng",
+                        "btih": "15aa5c1135ff660c485793b5e57a90459d0ea54b",
+                        "item_size": 11832387,
+                        "downloads": 422932,
+                    },
+                    {
+                        "identifier": "missing_btih_item",
+                        "title": "Should Be Skipped",
+                        "btih": "not-a-hash",
+                    },
+                ]
+            }
+        }
+    ).encode("utf-8")
+    ia_rows = parse_internet_archive_json(ia_payload, default_format="epub")
+    assert len(ia_rows) == 1
+    ia = ia_rows[0]
+    assert ia["work_cluster_id"] == "ia:b24884431"
+    assert ia["v1_infohash"] == "15aa5c1135ff660c485793b5e57a90459d0ea54b"
+    assert ia["oa_pdf_url"] == "https://archive.org/download/b24884431/b24884431.epub"
+    assert ia["language"] == "en"
+    assert ia["year"] == 1889
+    assert "n 80024516" not in (ia["author"] or "")
+
+    # 2. OAPEN CSV -> filters dc.type==book, skips .pdf.jpg covers, cleans ORCIDs & ISBN/DOI
+    oapen_csv = (
+        "id,dc.type,dc.title,dc.contributor.author,dc.date.issued,dc.language,"
+        "dc.subject.classification,BITSTREAM Download URL,BITSTREAM Download URL_2,"
+        "BITSTREAM ISBN,oapen.identifier.doi\r\n"
+        'id-1,chapter,Chapter Only,Smith,2022,English[eng],,https://library.oapen.org/bitstream/1.pdf,,,\r\n'
+        'id-2,book,Cover Only Book,Jones,2022,English[eng],,https://library.oapen.org/bitstream/cover.pdf.jpg,,,\r\n'
+        'id-3,book,Quantum Algorithms Open Textbook,'
+        '"Voigts, Gunda::0000-0002-5391-6683::600||Turing, Alan::0000-0001-0000-0000::600",'
+        '2024,German[ger],"thema EDItEUR::P Mathematics and Science::PB Mathematics",'
+        'https://library.oapen.org/bitstream/cover.pdf.jpg,'
+        'https://library.oapen.org/bitstream/20.500.12657/60336/1/9783847408130.pdf,'
+        '9783847408130,10.3224/84740813\r\n'
+    )
+    oa_rows = parse_oapen_csv(io.StringIO(oapen_csv), limit=100)
+    assert len(oa_rows) == 1
+    oa = oa_rows[0]
+    assert oa["isbn13"] == "9783847408130"
+    assert oa["doi"] == "10.3224/84740813"
+    assert oa["author"] == "Gunda Voigts, Alan Turing"
+    assert oa["language"] == "de"
+    assert oa["is_stem"] is True
+    assert oa["oa_pdf_url"].endswith("9783847408130.pdf")
+
+    # 3. Standard Ebooks Atom XML -> extracts clean EPUB download link
+    se_xml = b"""<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>https://standardebooks.org/ebooks/mary-shelley/frankenstein</id>
+        <title>Frankenstein</title>
+        <author><name>Mary Shelley</name></author>
+        <published>2025-10-31T00:00:00Z</published>
+      </entry>
+    </feed>"""
+    se_rows = parse_standard_ebooks_atom(se_xml)
+    assert len(se_rows) == 1
+    assert se_rows[0]["work_cluster_id"] == "se:mary-shelley/frankenstein"
+    assert se_rows[0]["oa_pdf_url"].endswith("mary-shelley_frankenstein.epub?source=download")
+
+    # 4. Offline CLI run uniting IA + OAPEN + Standard Ebooks cleanly
+    ia_file = tmp_path / "ia.json"
+    ia_file.write_bytes(ia_payload)
+    oapen_file = tmp_path / "oapen.csv"
+    oapen_file.write_text(oapen_csv, encoding="utf-8")
+    se_file = tmp_path / "se.xml"
+    se_file.write_bytes(se_xml)
+    out_pq = tmp_path / "expanded.parquet"
+    sum_json = tmp_path / "expanded_summary.json"
+    rc = main(
+        [
+            "--output",
+            str(out_pq),
+            "--summary-json",
+            str(sum_json),
+            "--skip-gutenberg",
+            "--skip-arxiv",
+            "--ia-json",
+            str(ia_file),
+            "--oapen-csv",
+            str(oapen_file),
+            "--standard-ebooks-xml",
+            str(se_file),
+        ]
+    )
+    assert rc == 0
+    stats = json.loads(sum_json.read_text(encoding="utf-8"))
+    assert stats["internet_archive_bt_books"] == 1
+    assert stats["oapen_oa_books"] == 1
+    assert stats["standard_ebooks"] == 1
+    assert stats["total_documents"] == 3

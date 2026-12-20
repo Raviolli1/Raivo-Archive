@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "archive-schema"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "hex",
  "md-5",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "bt-slicer"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "archive-schema",
  "container-index",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "container-index"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "archive-schema",
  "arrow-array",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "container-indexer"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "archive-schema",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "core-distiller"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "archive-schema",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "curator-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2386,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "index-compiler"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -2719,7 +2719,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "library-pin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2756,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "libtorrent-bridge"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "archive-schema",
  "container-index",
@@ -2837,7 +2837,7 @@ checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "manifest"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "container-index",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "pin-daemon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "container-index",
  "getrandom 0.3.4",
@@ -3876,7 +3876,7 @@ dependencies = [
 
 [[package]]
 name = "reader-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "archive-schema",
  "base64 0.22.1",
@@ -3900,7 +3900,7 @@ dependencies = [
 
 [[package]]
 name = "reader-tauri"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "hex",
  "index-compiler",
@@ -4173,7 +4173,7 @@ checksum = "d68f2ec51b097e4c1a75b681a8bec621909b5e91f15bb7b840c4f2f7b01148b2"
 
 [[package]]
 name = "search-index"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4786,7 +4786,7 @@ dependencies = [
 
 [[package]]
 name = "tantivy-p2p-vfs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "archive-schema",
  "container-index",

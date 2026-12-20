@@ -23,6 +23,8 @@ export function sourceTierLabel(tier: string | null | undefined): string {
       return 'Legacy v1 Magnet → Hot';
     case 'open-access-promoted':
       return 'Open-Access → Hot v2';
+    case 'opds-promoted':
+      return 'OPDS Library → Hot v2';
     case 'local-cache':
       return 'Local Cache';
     case 'local-import':
