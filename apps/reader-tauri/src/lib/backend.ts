@@ -14,6 +14,8 @@ import type {
   DownloadJob,
   ExportedBookFile,
   FederatedSearchResponse,
+  FetchedFacsimilePage,
+  FetchedTier2Asset,
   InstalledCodecInfo,
   NostrDirectoryRefreshReport,
   NostrIdentityView,
@@ -292,7 +294,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
   const used = previewBooks.reduce((a, b) => a + b.size_bytes, 0);
   const uploaded = previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
   return {
-    app_version: '0.10.0',
+    app_version: '0.11.0',
     data_dir: '~/.local/share/org.raivoarchive.reader',
     effective_books_dir:
       previewSettings.books_storage_dir ?? '~/.local/share/org.raivoarchive.reader/books',
@@ -1890,6 +1892,72 @@ export async function syncPinnedCodecs(): Promise<InstalledCodecInfo[]> {
     return invoke<InstalledCodecInfo[]>('sync_pinned_codecs');
   }
   return [];
+}
+
+export async function ensurePinnedCodec(
+  artifactSha256: string,
+  peers: string[] | null = null
+): Promise<InstalledCodecInfo> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledCodecInfo>('ensure_pinned_codec', {
+      artifactSha256,
+      peers,
+    });
+  }
+  throw new Error('Auto-fetching pinned codecs over P2P / mirrors requires the native Tauri v2 app.');
+}
+
+export async function fetchTier2Asset(
+  assetSha256: string,
+  bookFileSha256: string | null = null,
+  rpkPath: string | null = null,
+  editionId: string | null = null
+): Promise<FetchedTier2Asset> {
+  if (isTauriRuntime()) {
+    return invoke<FetchedTier2Asset>('fetch_tier2_asset', {
+      assetSha256,
+      bookFileSha256,
+      rpkPath,
+      editionId,
+    });
+  }
+  // Browser preview fallback: return a crisp inline SVG diagram placeholder.
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="420" height="180" viewBox="0 0 420 180"><rect width="420" height="180" rx="8" fill="#f5f1e8" stroke="#9a3412" stroke-width="2"/><text x="210" y="84" text-anchor="middle" font-family="serif" font-size="16" fill="#1c1917">Tier 2 Verified Figure Preview</text><text x="210" y="110" text-anchor="middle" font-family="monospace" font-size="11" fill="#57534e">sha256:${assetSha256.slice(0, 16)}…</text></svg>`;
+  return {
+    sha256: assetSha256,
+    mime_type: 'image/svg+xml',
+    byte_len: svg.length,
+    data_base64: btoa(svg),
+    source_tier: 'preview-mock',
+  };
+}
+
+export async function fetchTier3FacsimilePage(
+  bookFileSha256: string | null,
+  rpkPath: string | null,
+  editionId: string | null,
+  facsimilePage: number
+): Promise<FetchedFacsimilePage> {
+  if (isTauriRuntime()) {
+    return invoke<FetchedFacsimilePage>('fetch_tier3_facsimile_page', {
+      bookFileSha256,
+      rpkPath,
+      editionId,
+      facsimilePage,
+    });
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="680" viewBox="0 0 520 680"><rect width="520" height="680" fill="#fbf7ee" stroke="#78716c" stroke-width="2"/><text x="260" y="70" text-anchor="middle" font-family="serif" font-size="20" fill="#1c1917">Tier 3 Original Facsimile Preview</text><text x="260" y="108" text-anchor="middle" font-family="monospace" font-size="13" fill="#57534e">Page ${facsimilePage}</text></svg>`;
+  return {
+    page_number: facsimilePage,
+    print_label: String(facsimilePage),
+    confidence: 62,
+    reason: 'low_ocr_confidence',
+    kind: 'image',
+    mime_type: 'image/svg+xml',
+    data_base64: btoa(svg),
+    byte_len: svg.length,
+    source_tier: 'preview-mock',
+  };
 }
 
 export async function pickRpkFile(): Promise<string | null> {

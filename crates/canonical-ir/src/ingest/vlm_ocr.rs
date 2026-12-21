@@ -18,8 +18,8 @@ use crate::error::CanonicalError;
 use crate::ingest::compute_source_provenance;
 use crate::ingest::text::{parse_inline_markdown, parse_markdown_blocks, split_blocks_into_chapters};
 use crate::model::{
-    Block, BookMetadata, CanonicalBook, FacsimilePageRef, IngestedCanonicalBook, MathSyntax,
-    StylePreset, RBOOK_SCHEMA_VERSION,
+    AssetKind, AssetRef, Block, BookMetadata, CanonicalBook, FacsimilePageRef,
+    IngestedCanonicalBook, MathSyntax, StylePreset, RBOOK_SCHEMA_VERSION,
 };
 
 struct NormalizedOcrPage {
@@ -41,7 +41,10 @@ struct NormalizedOcrDoc {
     domain: Option<String>,
     source_sha256: Option<String>,
     source_md5: Option<String>,
+    source_byte_len: Option<u64>,
     tier3_facsimile_infohash: Option<String>,
+    cover_asset_sha256: Option<String>,
+    assets: Vec<AssetRef>,
     pages: Vec<NormalizedOcrPage>,
 }
 
@@ -125,6 +128,9 @@ pub fn ingest_vlm_ocr_bytes(
     if let Some(md5) = doc.source_md5 {
         provenance.source_md5 = Some(md5);
     }
+    if let Some(byte_len) = doc.source_byte_len.filter(|&n| n > 0) {
+        provenance.source_byte_len = byte_len;
+    }
     provenance.tier3_facsimile_infohash = doc.tier3_facsimile_infohash;
 
     if !facsimile_fallbacks.is_empty() {
@@ -167,6 +173,7 @@ pub fn ingest_vlm_ocr_bytes(
                 })
             }),
             is_stem: has_math,
+            cover_asset_sha256: doc.cover_asset_sha256,
             ..Default::default()
         },
         style_preset: if has_math || has_table {
@@ -176,7 +183,7 @@ pub fn ingest_vlm_ocr_bytes(
         },
         style_overrides: vec![],
         provenance,
-        assets: vec![],
+        assets: doc.assets,
         toc,
         chapters,
         footnotes: all_footnotes,
@@ -212,7 +219,23 @@ fn parse_json_ocr_object(val: &Value) -> Result<NormalizedOcrDoc, CanonicalError
     let domain = str_field(obj, &["domain", "subject"]);
     let source_sha256 = str_field(obj, &["source_sha256", "pdf_sha256"]);
     let source_md5 = str_field(obj, &["source_md5", "pdf_md5"]);
-    let tier3_facsimile_infohash = str_field(obj, &["tier3_facsimile_infohash", "facsimile_infohash"]);
+    let source_byte_len = obj
+        .get("source_byte_len")
+        .or_else(|| obj.get("pdf_byte_len"))
+        .and_then(Value::as_u64);
+    let tier3_facsimile_infohash =
+        str_field(obj, &["tier3_facsimile_infohash", "facsimile_infohash"]);
+    let cover_asset_sha256 = str_field(obj, &["cover_asset_sha256"]);
+
+    let mut assets: Vec<AssetRef> = obj
+        .get("assets")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value::<AssetRef>(v.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
 
     // Case A: Docling / Marker / Raivo `pages: [...]` schema
     if let Some(pages_arr) = obj.get("pages").and_then(Value::as_array) {
@@ -246,7 +269,45 @@ fn parse_json_ocr_object(val: &Value) -> Result<NormalizedOcrDoc, CanonicalError
             let facsimile_asset_sha256 = str_field(pobj, &["facsimile_asset_sha256"]);
 
             let md_text = str_field(pobj, &["markdown", "text", "content"]).unwrap_or_default();
-            let (blocks, footnotes) = parse_markdown_blocks(&md_text);
+            let (mut blocks, footnotes) = parse_markdown_blocks(&md_text);
+
+            // Optional Tier 2 figures attached to this page (`figures: [{ asset_sha256, alt, caption, ... }]`)
+            if let Some(figs) = pobj.get("figures").and_then(Value::as_array) {
+                for fig in figs {
+                    let Some(fobj) = fig.as_object() else {
+                        continue;
+                    };
+                    let Some(sha) = str_field(fobj, &["asset_sha256", "sha256"]) else {
+                        continue;
+                    };
+                    let alt = str_field(fobj, &["alt"]).unwrap_or_else(|| "Figure".into());
+                    let caption = str_field(fobj, &["caption"]).map(|c| parse_inline_markdown(&c));
+                    let width_pct = fobj
+                        .get("width_pct")
+                        .and_then(Value::as_u64)
+                        .map(|w| w.clamp(10, 100) as u8);
+                    blocks.push(Block::Figure {
+                        asset_sha256: sha.clone(),
+                        alt,
+                        caption,
+                        width_pct,
+                    });
+                    if !assets.iter().any(|a| a.sha256.eq_ignore_ascii_case(&sha)) {
+                        assets.push(AssetRef {
+                            sha256: sha,
+                            kind: AssetKind::FigureImage,
+                            mime_type: str_field(fobj, &["mime_type"])
+                                .unwrap_or_else(|| "image/png".into()),
+                            byte_len: fobj.get("byte_len").and_then(Value::as_u64).unwrap_or(0),
+                            width: fobj.get("width").and_then(Value::as_u64).map(|n| n as u32),
+                            height: fobj.get("height").and_then(Value::as_u64).map(|n| n as u32),
+                            original_name: str_field(fobj, &["original_name"]),
+                            font_family_token: None,
+                        });
+                    }
+                }
+            }
+
             pages.push(NormalizedOcrPage {
                 page_number,
                 print_label,
@@ -266,7 +327,10 @@ fn parse_json_ocr_object(val: &Value) -> Result<NormalizedOcrDoc, CanonicalError
             domain,
             source_sha256,
             source_md5,
+            source_byte_len,
             tier3_facsimile_infohash,
+            cover_asset_sha256,
+            assets,
             pages,
         });
     }
@@ -353,7 +417,10 @@ fn parse_json_ocr_object(val: &Value) -> Result<NormalizedOcrDoc, CanonicalError
             domain,
             source_sha256,
             source_md5,
+            source_byte_len,
             tier3_facsimile_infohash,
+            cover_asset_sha256,
+            assets,
             pages,
         });
     }
@@ -373,6 +440,7 @@ fn parse_mineru_array(val: &Value) -> Result<NormalizedOcrDoc, CanonicalError> {
     let mut page_blocks: BTreeMap<u32, Vec<Block>> = BTreeMap::new();
     let mut page_min_conf: BTreeMap<u32, u8> = BTreeMap::new();
     let mut detected_title: Option<String> = None;
+    let mut assets: Vec<AssetRef> = Vec::new();
 
     for item in arr {
         let Some(obj) = item.as_object() else {
@@ -463,11 +531,24 @@ fn parse_mineru_array(val: &Value) -> Result<NormalizedOcrDoc, CanonicalError> {
                     .filter(|s| !s.trim().is_empty());
                 if let Some(sha) = str_field(obj, &["asset_sha256", "sha256"]) {
                     entry.push(Block::Figure {
-                        asset_sha256: sha,
+                        asset_sha256: sha.clone(),
                         alt: cap.clone().unwrap_or_else(|| "Figure".into()),
                         caption: cap.map(|s| parse_inline_markdown(&s)),
                         width_pct: None,
                     });
+                    if !assets.iter().any(|a| a.sha256.eq_ignore_ascii_case(&sha)) {
+                        assets.push(AssetRef {
+                            sha256: sha,
+                            kind: AssetKind::FigureImage,
+                            mime_type: str_field(obj, &["mime_type"])
+                                .unwrap_or_else(|| "image/png".into()),
+                            byte_len: obj.get("byte_len").and_then(Value::as_u64).unwrap_or(0),
+                            width: obj.get("width").and_then(Value::as_u64).map(|n| n as u32),
+                            height: obj.get("height").and_then(Value::as_u64).map(|n| n as u32),
+                            original_name: str_field(obj, &["img_path", "original_name"]),
+                            font_family_token: None,
+                        });
+                    }
                 } else if let Some(cap_txt) = cap {
                     entry.push(Block::Paragraph {
                         c: parse_inline_markdown(&cap_txt),
@@ -524,7 +605,10 @@ fn parse_mineru_array(val: &Value) -> Result<NormalizedOcrDoc, CanonicalError> {
         domain: None,
         source_sha256: None,
         source_md5: None,
+        source_byte_len: None,
         tier3_facsimile_infohash: None,
+        cover_asset_sha256: None,
+        assets,
         pages,
     })
 }
@@ -534,6 +618,7 @@ fn parse_jsonl_ocr(input: &str) -> Result<NormalizedOcrDoc, CanonicalError> {
     let mut pages = Vec::new();
     let mut title = None;
     let mut engine = "olmocr-jsonl".to_owned();
+    let mut assets: Vec<AssetRef> = Vec::new();
 
     for (idx, line) in input.lines().enumerate() {
         let trimmed = line.trim();
@@ -547,6 +632,11 @@ fn parse_jsonl_ocr(input: &str) -> Result<NormalizedOcrDoc, CanonicalError> {
         }
         if idx == 0 {
             engine = sub.engine;
+        }
+        for a in sub.assets {
+            if !assets.iter().any(|e| e.sha256.eq_ignore_ascii_case(&a.sha256)) {
+                assets.push(a);
+            }
         }
         for mut p in sub.pages {
             if pages.iter().any(|existing: &NormalizedOcrPage| existing.page_number == p.page_number)
@@ -567,7 +657,10 @@ fn parse_jsonl_ocr(input: &str) -> Result<NormalizedOcrDoc, CanonicalError> {
         domain: None,
         source_sha256: None,
         source_md5: None,
+        source_byte_len: None,
         tier3_facsimile_infohash: None,
+        cover_asset_sha256: None,
+        assets,
         pages,
     })
 }
@@ -627,7 +720,10 @@ fn parse_page_delimited_markdown(input: &str) -> NormalizedOcrDoc {
         domain: None,
         source_sha256: None,
         source_md5: None,
+        source_byte_len: None,
         tier3_facsimile_infohash: None,
+        cover_asset_sha256: None,
+        assets: vec![],
         pages,
     }
 }

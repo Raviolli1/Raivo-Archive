@@ -14,8 +14,8 @@ use archive_schema::CompressionFlag;
 use bt_slicer::CasStore;
 use canonical_ir::{
     assets_to_blob_map, decode_rbook, ingest_book_bytes, render_book_html_chapters,
-    render_epub3_bytes, render_standalone_html, AssetBlob, CanonicalBook, HtmlRenderOptions,
-    RBOOK_MAGIC,
+    render_epub3_bytes, render_standalone_html, AssetBlob, AssetKind, CanonicalBook,
+    HtmlRenderOptions, RBOOK_MAGIC,
 };
 use container_index::{
     scan_rpk, RpkFooterIndex, RpkTrailer, RPK_FLAG_EXTERNAL_CODEC_DICT,
@@ -90,6 +90,132 @@ pub struct InstalledCodecInfo {
     pub artifact_sha256: String,
     pub byte_len: u64,
     pub cached_path: PathBuf,
+}
+
+/// Verified Tier 2 deduplicated asset (cover, figure, vector diagram, or inline image)
+/// resolved on demand from local `GlobalAssetPool`, BitTorrent v2 P2P, or curator HTTP/Tor mirrors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedTier2Asset {
+    pub sha256: String,
+    pub mime_type: String,
+    pub byte_len: u64,
+    pub data_base64: String,
+    /// `"local-tier2-pool"`, `"tier2-bt2-p2p"`, or `"tier2-http-mirror"`.
+    pub source_tier: String,
+}
+
+/// Verified Tier 3 original scan facsimile page fetched on demand for a low-OCR page break.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedFacsimilePage {
+    pub page_number: u32,
+    pub print_label: Option<String>,
+    pub confidence: Option<u8>,
+    pub reason: Option<String>,
+    /// `"image"` (PNG/JPEG/WebP/GIF/SVG single scan page) or `"pdf"` (PDF document rendered at `page_number`).
+    pub kind: String,
+    pub mime_type: String,
+    pub data_base64: String,
+    pub byte_len: u64,
+    /// Source tier label (e.g. `"local-tier3-cache"`, `"tier3-page-asset"`, `"tier3-http-mirror"`,
+    /// `"local-library-facsimile"`, `"tier3-cbz-p2p"`, or `"tier3-pdf-p2p"`).
+    pub source_tier: String,
+}
+
+/// Infers an asset's MIME type and [`AssetKind`] from magic bytes with optional metadata fallbacks.
+pub fn infer_asset_mime_and_kind(
+    bytes: &[u8],
+    fallback_mime: Option<&str>,
+    fallback_kind: Option<AssetKind>,
+) -> (String, AssetKind) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return (
+            "image/png".to_owned(),
+            fallback_kind.unwrap_or(AssetKind::FigureImage),
+        );
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return (
+            "image/jpeg".to_owned(),
+            fallback_kind.unwrap_or(AssetKind::FigureImage),
+        );
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return (
+            "image/webp".to_owned(),
+            fallback_kind.unwrap_or(AssetKind::FigureImage),
+        );
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return (
+            "image/gif".to_owned(),
+            fallback_kind.unwrap_or(AssetKind::FigureImage),
+        );
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        return (
+            "image/avif".to_owned(),
+            fallback_kind.unwrap_or(AssetKind::FigureImage),
+        );
+    }
+    if bytes.starts_with(b"\xFF\x0A")
+        || bytes.starts_with(b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A")
+    {
+        return (
+            "image/jxl".to_owned(),
+            fallback_kind.unwrap_or(AssetKind::FigureImage),
+        );
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return ("application/pdf".to_owned(), AssetKind::Other);
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+    if head.contains("<svg") {
+        return (
+            "image/svg+xml".to_owned(),
+            fallback_kind.unwrap_or(AssetKind::VectorDiagram),
+        );
+    }
+
+    let mime = fallback_mime
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let kind = fallback_kind.unwrap_or(AssetKind::FigureImage);
+    (mime, kind)
+}
+
+/// Maps a MIME type string to the canonical file extension used by [`GlobalAssetPool`].
+pub fn ext_for_asset_mime(mime: &str) -> &'static str {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "image/avif" => "avif",
+        "image/jxl" => "jxl",
+        "application/pdf" => "pdf",
+        "font/woff2" => "woff2",
+        "font/woff" => "woff",
+        "font/otf" => "otf",
+        "font/ttf" => "ttf",
+        _ => "bin",
+    }
+}
+
+/// Returns ordered file-extension candidates to probe on static mirrors for an optional MIME hint.
+pub fn ext_candidates_for_mime(mime: Option<&str>) -> Vec<&'static str> {
+    if let Some(m) = mime.map(str::trim).filter(|s| !s.is_empty()) {
+        let primary = ext_for_asset_mime(m);
+        if primary != "bin" {
+            return vec![primary];
+        }
+    }
+    vec!["png", "jpg", "webp", "svg", "avif", "jxl", "gif"]
 }
 
 /// Returns `true` if `bytes` begin with the canonical `.rbk` / `.rbook` framing magic (`"RBK1"`).

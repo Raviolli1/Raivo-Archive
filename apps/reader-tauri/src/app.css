@@ -1813,3 +1813,183 @@ button:disabled {
   word-break: break-all;
 }
 
+/* Interactive Canonical .rbk Tier 2 Figures & Tier 3 Low-OCR Facsimile Banners */
+.epub-prose .rbook-figure {
+  margin: 1.5em auto;
+  text-align: center;
+}
+
+.epub-prose .rbook-figure img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+  box-shadow: var(--shadow-sm);
+}
+
+.epub-prose .rbook-figure figcaption {
+  margin-top: 8px;
+  font-size: 0.84em;
+  color: var(--reader-muted);
+  font-style: italic;
+}
+
+.epub-prose .rbook-figure-lazy {
+  cursor: pointer;
+}
+
+.epub-prose .rbook-asset-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px 16px;
+  border: 1.5px dashed var(--accent);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-sans);
+  font-size: 0.86rem;
+  font-weight: 600;
+  transition: background-color 140ms ease, transform 140ms ease, opacity 140ms ease;
+}
+
+.epub-prose .rbook-figure-lazy:hover .rbook-asset-placeholder,
+.epub-prose .rbook-figure-lazy:focus-visible .rbook-asset-placeholder {
+  background: var(--accent);
+  color: #fff;
+}
+
+.epub-prose .rbook-figure-lazy.is-fetching .rbook-asset-placeholder,
+.epub-prose .rbook-inline-img-lazy.is-fetching {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.epub-prose .rbook-inline-img-lazy {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  margin: 0 2px;
+  border-radius: 999px;
+  border: 1px dashed var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-sans);
+  font-size: 0.78em;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.epub-prose .rbook-inline-img-lazy:hover,
+.epub-prose .rbook-inline-img-lazy:focus-visible {
+  background: var(--accent);
+  color: #fff;
+}
+
+.epub-prose .rbook-page-anchor {
+  display: inline-block;
+  margin: 0.8em 0 0.25em;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--reader-border);
+  color: var(--reader-muted);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+
+.epub-prose .rbook-page-anchor[data-facsimile-page] {
+  cursor: pointer;
+}
+
+.epub-prose .rbook-page-anchor[data-facsimile-page]:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.epub-prose .rbook-facsimile-banner {
+  margin: 0.9em 0 1.2em;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(180, 83, 9, 0.38);
+  background: rgba(180, 83, 9, 0.1);
+  color: var(--reader-ink);
+  font-family: var(--font-sans);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.epub-prose .rbook-facsimile-banner::after {
+  content: '↗';
+  font-weight: 700;
+  opacity: 0.8;
+}
+
+.epub-prose .rbook-facsimile-banner:hover,
+.epub-prose .rbook-facsimile-banner:focus-visible {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* Tier 3 Original Scan Facsimile Lightbox inside ReaderModal */
+.facsimile-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(18, 16, 14, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.facsimile-card {
+  width: min(920px, 94vw);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--reader-surface, var(--bg-surface));
+  color: var(--reader-ink, var(--ink-primary));
+  border: 1px solid var(--reader-border, var(--border-strong));
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.facsimile-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--reader-border, var(--border-hairline));
+}
+
+.facsimile-stage {
+  flex: 1;
+  overflow: auto;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  background: var(--reader-bg, var(--bg-page));
+}
+
+.facsimile-stage img,
+.facsimile-stage canvas {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  box-shadow: var(--shadow-md);
+  background: #fff;
+}
+
+

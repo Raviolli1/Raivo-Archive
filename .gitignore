@@ -31,3 +31,5 @@ alexandria_reader_data/
 raivo_archive_data/
 *.key.json
 
+# Local scratch / roadmap notes
+todo.md

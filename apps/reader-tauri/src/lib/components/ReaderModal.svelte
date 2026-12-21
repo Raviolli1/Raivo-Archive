@@ -6,6 +6,8 @@
     exportBookEpub3,
     exportBookHtml,
     exportRpkBook,
+    fetchTier2Asset,
+    fetchTier3FacsimilePage,
     getReadingProgress,
     inspectCbzBook,
     isTauriRuntime,
@@ -21,6 +23,7 @@
   import { createTranslator, type UiLocaleCode } from '../i18n';
   import type {
     CachedBookEntry,
+    FetchedFacsimilePage,
     ParsedComicBook,
     ParsedEpubBook,
     RpkReaderSource,
@@ -72,10 +75,23 @@
   let launchingExternal = $state<boolean>(false);
   let exportingFormat = $state<'epub' | 'html' | null>(null);
   let exportFeedback = $state<string | null>(null);
+  let mediaNotice = $state<string | null>(null);
+  let mediaError = $state<string | null>(null);
+  const fetchingAssets = new Set<string>();
 
   // Reflowable book state (RBK, EPUB, FB2, FB2.ZIP, TXT)
   let epub = $state<ParsedEpubBook | null>(null);
   let chapterIndex = $state<number>(0);
+
+  // Tier 3 original scan facsimile overlay state
+  let facsimileOpen = $state<boolean>(false);
+  let facsimilePageNum = $state<number>(1);
+  let facsimileLoading = $state<boolean>(false);
+  let facsimileError = $state<string | null>(null);
+  let facsimileData = $state<FetchedFacsimilePage | null>(null);
+  let facsimileZoom = $state<number>(100);
+  let facsimilePdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
+  let facsimilePdfCanvas = $state<HTMLCanvasElement | null>(null);
 
   // PDF state
   let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
@@ -160,6 +176,241 @@
     await persistProgress();
   }
 
+  function inlineFetchedAssetIntoHtml(
+    html: string,
+    sha: string,
+    mimeType: string,
+    dataBase64: string
+  ): string {
+    const targetSha = sha.toLowerCase();
+    if (!html.toLowerCase().includes(targetSha)) return html;
+    const container = document.createElement('div');
+    container.innerHTML = html;
+    let changed = false;
+    const dataUri = `data:${mimeType};base64,${dataBase64}`;
+
+    container.querySelectorAll<HTMLElement>('.rbook-figure-lazy[data-asset-sha256]').forEach((fig) => {
+      if ((fig.getAttribute('data-asset-sha256') ?? '').toLowerCase() !== targetSha) return;
+      const placeholder = fig.querySelector<HTMLElement>('.rbook-asset-placeholder');
+      const alt =
+        placeholder?.getAttribute('data-orig-label') ??
+        placeholder?.textContent?.trim() ??
+        'Tier 2 Figure';
+      const img = document.createElement('img');
+      img.src = dataUri;
+      img.alt = alt;
+      fig.classList.remove('rbook-figure-lazy', 'is-fetching');
+      fig.removeAttribute('role');
+      fig.removeAttribute('tabindex');
+      if (placeholder) {
+        placeholder.replaceWith(img);
+      } else {
+        fig.prepend(img);
+      }
+      changed = true;
+    });
+
+    container
+      .querySelectorAll<HTMLElement>('.rbook-inline-img-lazy[data-asset-sha256]')
+      .forEach((span) => {
+        if ((span.getAttribute('data-asset-sha256') ?? '').toLowerCase() !== targetSha) return;
+        const alt = (span.getAttribute('data-orig-label') ?? span.textContent ?? '')
+          .replace(/^\[|\]$/g, '')
+          .trim();
+        const img = document.createElement('img');
+        img.className = 'rbook-inline-img';
+        img.setAttribute('data-asset-sha256', sha);
+        img.src = dataUri;
+        img.alt = alt || 'image';
+        span.replaceWith(img);
+        changed = true;
+      });
+
+    return changed ? container.innerHTML : html;
+  }
+
+  async function handleFetchTier2Asset(sha: string, clickedEl: HTMLElement) {
+    const norm = sha.trim().toLowerCase();
+    if (!norm || fetchingAssets.has(norm)) return;
+    fetchingAssets.add(norm);
+    mediaError = null;
+    mediaNotice = null;
+    clickedEl.classList.add('is-fetching');
+
+    const placeholder = clickedEl.classList.contains('rbook-figure-lazy')
+      ? clickedEl.querySelector<HTMLElement>('.rbook-asset-placeholder')
+      : clickedEl;
+    if (placeholder) {
+      if (!placeholder.getAttribute('data-orig-label')) {
+        placeholder.setAttribute('data-orig-label', placeholder.textContent ?? '');
+      }
+      placeholder.textContent = t('modal.reader.fetching_asset');
+    }
+
+    try {
+      const res = await fetchTier2Asset(
+        norm,
+        rpkSource ? null : book.file_sha256,
+        rpkSource?.rpkPath ?? null,
+        rpkSource?.editionId ?? null
+      );
+      if (epub) {
+        epub = {
+          ...epub,
+          chapters: epub.chapters.map((ch) => ({
+            ...ch,
+            body_html: inlineFetchedAssetIntoHtml(
+              ch.body_html,
+              res.sha256,
+              res.mime_type,
+              res.data_base64
+            ),
+          })),
+        };
+      }
+      mediaNotice = t('modal.reader.asset_fetched', {
+        size: formatBytes(res.byte_len),
+        source: res.source_tier,
+      });
+    } catch (err) {
+      if (placeholder) {
+        const orig = placeholder.getAttribute('data-orig-label');
+        if (orig !== null) placeholder.textContent = orig;
+      }
+      clickedEl.classList.remove('is-fetching');
+      const msg = err instanceof Error ? err.message : String(err);
+      mediaError = t('modal.reader.asset_fetch_error', { error: msg });
+    } finally {
+      fetchingAssets.delete(norm);
+    }
+  }
+
+  function closeFacsimileOverlay() {
+    facsimileOpen = false;
+    facsimileLoading = false;
+    facsimileError = null;
+    facsimileData = null;
+    if (facsimilePdfDoc) {
+      void facsimilePdfDoc.destroy();
+      facsimilePdfDoc = null;
+    }
+  }
+
+  async function renderFacsimilePdfPage(pageNum: number) {
+    if (!facsimilePdfDoc || !facsimilePdfCanvas) return;
+    const clamped = Math.max(1, Math.min(pageNum, facsimilePdfDoc.numPages));
+    const page = await facsimilePdfDoc.getPage(clamped);
+    const viewport = page.getViewport({ scale: (facsimileZoom / 100) * 1.35 });
+    const ctx = facsimilePdfCanvas.getContext('2d');
+    if (!ctx) return;
+    facsimilePdfCanvas.width = viewport.width;
+    facsimilePdfCanvas.height = viewport.height;
+    await page.render({ canvasContext: ctx, viewport }).promise;
+  }
+
+  async function openTier3Facsimile(pageNum: number) {
+    if (facsimilePdfDoc) {
+      void facsimilePdfDoc.destroy();
+      facsimilePdfDoc = null;
+    }
+    facsimileOpen = true;
+    facsimilePageNum = Math.max(1, pageNum);
+    facsimileLoading = true;
+    facsimileError = null;
+    facsimileData = null;
+    facsimileZoom = 100;
+
+    try {
+      const res = await fetchTier3FacsimilePage(
+        rpkSource ? null : book.file_sha256,
+        rpkSource?.rpkPath ?? null,
+        rpkSource?.editionId ?? null,
+        facsimilePageNum
+      );
+      if (res.kind === 'pdf') {
+        const binary = atob(res.data_base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        facsimilePdfDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
+        facsimileData = res;
+        facsimileLoading = false;
+        await new Promise((r) => setTimeout(r, 0));
+        await renderFacsimilePdfPage(res.page_number);
+      } else {
+        facsimileData = res;
+        facsimileLoading = false;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      facsimileError = t('modal.reader.facsimile_error', { error: msg });
+      facsimileLoading = false;
+    }
+  }
+
+  function bindInteractiveMedia(node: HTMLElement) {
+    const decorate = () => {
+      node
+        .querySelectorAll<HTMLElement>(
+          '.rbook-figure-lazy[data-asset-sha256], .rbook-inline-img-lazy[data-asset-sha256], .rbook-facsimile-banner[data-facsimile-page], .rbook-page-anchor[data-facsimile-page]'
+        )
+        .forEach((el) => {
+          if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '0');
+          if (!el.hasAttribute('role')) el.setAttribute('role', 'button');
+        });
+    };
+
+    const activateTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const lazyAsset = target.closest<HTMLElement>(
+        '.rbook-figure-lazy[data-asset-sha256], .rbook-inline-img-lazy[data-asset-sha256]'
+      );
+      if (lazyAsset) {
+        const sha = lazyAsset.getAttribute('data-asset-sha256');
+        if (sha) {
+          void handleFetchTier2Asset(sha, lazyAsset);
+          return true;
+        }
+      }
+      const facsimileEl = target.closest<HTMLElement>(
+        '.rbook-facsimile-banner[data-facsimile-page], .rbook-page-anchor[data-facsimile-page]'
+      );
+      if (facsimileEl) {
+        const rawPage = facsimileEl.getAttribute('data-facsimile-page');
+        const pageNum = Number.parseInt(rawPage ?? '', 10);
+        if (Number.isFinite(pageNum) && pageNum >= 1) {
+          void openTier3Facsimile(pageNum);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const onClick = (ev: MouseEvent) => {
+      activateTarget(ev.target);
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        if (activateTarget(ev.target)) {
+          ev.preventDefault();
+        }
+      }
+    };
+
+    const observer = new MutationObserver(decorate);
+    observer.observe(node, { childList: true, subtree: true });
+    decorate();
+    node.addEventListener('click', onClick);
+    node.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      observer.disconnect();
+      node.removeEventListener('click', onClick);
+      node.removeEventListener('keydown', onKeyDown);
+    };
+  }
+
   async function handleOpenExternal() {
     launchingExternal = true;
     externalFeedback = null;
@@ -209,8 +460,12 @@
 
   function handleKeydown(ev: KeyboardEvent) {
     if (ev.key === 'Escape') {
+      if (facsimileOpen) {
+        closeFacsimileOverlay();
+        return;
+      }
       onclose();
-    } else if (ev.key === 'ArrowRight') {
+    } else if (ev.key === 'ArrowRight' && !facsimileOpen) {
       if (mode === 'pdf' && pdfPage < pdfTotalPages) {
         void renderPdfPage(pdfPage + 1);
       } else if (mode === 'cbz' && cbz && cbzPage < cbz.page_count) {
@@ -218,7 +473,7 @@
       } else if (mode === 'reflowable' && epub && chapterIndex < epub.chapters.length - 1) {
         void selectChapter(chapterIndex + 1);
       }
-    } else if (ev.key === 'ArrowLeft') {
+    } else if (ev.key === 'ArrowLeft' && !facsimileOpen) {
       if (mode === 'pdf' && pdfPage > 1) {
         void renderPdfPage(pdfPage - 1);
       } else if (mode === 'cbz' && cbz && cbzPage > 1) {
@@ -280,6 +535,10 @@
     if (pdfDoc) {
       void pdfDoc.destroy();
       pdfDoc = null;
+    }
+    if (facsimilePdfDoc) {
+      void facsimilePdfDoc.destroy();
+      facsimilePdfDoc = null;
     }
   });
 </script>
@@ -392,6 +651,20 @@
     </div>
   {/if}
 
+  {#if mediaNotice}
+    <div class="notice notice-info" style="margin: 8px 18px 0; justify-content: space-between;">
+      <span style="font-size: 0.84rem;">{mediaNotice}</span>
+      <button class="btn btn-ghost btn-sm" onclick={() => (mediaNotice = null)}>✕</button>
+    </div>
+  {/if}
+
+  {#if mediaError}
+    <div class="notice notice-error" style="margin: 8px 18px 0; justify-content: space-between;">
+      <span style="font-size: 0.84rem;">{mediaError}</span>
+      <button class="btn btn-ghost btn-sm" onclick={() => (mediaError = null)}>✕</button>
+    </div>
+  {/if}
+
   <div class="reader-body">
     {#if mode === 'reflowable' && epub && showToc}
       <aside class="reader-toc" aria-label={t('modal.reader.contents')}>
@@ -490,12 +763,106 @@
           {/if}
         </div>
       {:else if epub && epub.chapters[chapterIndex]}
-        <article class="epub-prose" style={`font-size: ${fontSize}px;`}>
+        <article
+          class="epub-prose"
+          style={`font-size: ${fontSize}px;`}
+          {@attach bindInteractiveMedia}
+        >
           {@html epub.chapters[chapterIndex].body_html}
         </article>
       {/if}
     </main>
   </div>
+
+  {#if facsimileOpen}
+    <div
+      class="facsimile-backdrop"
+      role="presentation"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) closeFacsimileOverlay();
+      }}
+    >
+      <div
+        class="facsimile-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('modal.reader.facsimile_title', { page: facsimilePageNum })}
+      >
+        <div class="facsimile-header">
+          <div>
+            <strong>
+              {t('modal.reader.facsimile_title', {
+                page: facsimileData?.print_label ?? facsimilePageNum,
+              })}
+            </strong>
+            {#if facsimileData}
+              <div class="meta-line" style="margin-top: 4px;">
+                {#if facsimileData.confidence !== null}
+                  <span class="tag tag-amber">
+                    {t('modal.reader.facsimile_confidence', { confidence: facsimileData.confidence })}
+                  </span>
+                {/if}
+                <span class="tag">{facsimileData.source_tier}</span>
+                <span class="mono" style="font-size: 0.78rem;">{formatBytes(facsimileData.byte_len)}</span>
+              </div>
+            {/if}
+          </div>
+          <div class="action-row" style="align-items: center;">
+            {#if facsimileData}
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onclick={() => {
+                  facsimileZoom = Math.max(50, facsimileZoom - 20);
+                  if (facsimileData?.kind === 'pdf') {
+                    void renderFacsimilePdfPage(facsimileData.page_number);
+                  }
+                }}>−</button
+              >
+              <span class="mono" style="font-size: 0.82rem;">{facsimileZoom}%</span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onclick={() => {
+                  facsimileZoom = Math.min(220, facsimileZoom + 20);
+                  if (facsimileData?.kind === 'pdf') {
+                    void renderFacsimilePdfPage(facsimileData.page_number);
+                  }
+                }}>+</button
+              >
+            {/if}
+            <button type="button" class="btn btn-secondary btn-sm" onclick={closeFacsimileOverlay}>
+              {t('modal.reader.facsimile_close')}
+            </button>
+          </div>
+        </div>
+
+        <div class="facsimile-stage">
+          {#if facsimileLoading}
+            <p style="opacity: 0.75;">
+              {t('modal.reader.fetching_facsimile', { page: facsimilePageNum })}
+            </p>
+          {:else if facsimileError}
+            <div class="notice notice-error" style="max-width: 560px;">
+              <span>{facsimileError}</span>
+            </div>
+          {:else if facsimileData}
+            {#if facsimileData.kind === 'pdf'}
+              <canvas bind:this={facsimilePdfCanvas}></canvas>
+            {:else}
+              <img
+                style={`width: ${facsimileZoom}%;`}
+                src={`data:${facsimileData.mime_type};base64,${facsimileData.data_base64}`}
+                alt={t('modal.reader.facsimile_title', {
+                  page: facsimileData.print_label ?? facsimileData.page_number,
+                })}
+              />
+            {/if}
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
 
   <footer class="reader-footer">
     {#if mode === 'pdf'}

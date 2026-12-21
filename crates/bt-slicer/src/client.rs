@@ -14,7 +14,7 @@
 //!      and immediately announce/seed it in the Hot Tier so future readers never touch
 //!      the bulk v1 Cold Seeder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,40 @@ pub enum ClientError {
     },
     #[error("empty file cannot be promoted to a BitTorrent v2 swarm")]
     EmptyFilePromotion,
+    #[error("failed fetching pinned codec artifact '{artifact_sha256}': {reason}")]
+    CodecFetchFailed {
+        artifact_sha256: String,
+        reason: String,
+    },
+}
+
+/// Optional HTTP(S)/Tor mirror transport supplied by higher layers (such as `reader-core`)
+/// so `bt-slicer` can auto-fetch missing pinned codec artifacts over verified mirrors while
+/// strictly honoring the application's privacy transport policy (Tor SOCKS5h / fail-closed I2P).
+pub trait CodecHttpFetcher: Send + Sync + std::fmt::Debug {
+    fn fetch_url(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String>;
+}
+
+/// Signed codec artifact source hint (derived from `RootManifestPayload.codec_artifacts`)
+/// allowing [`HybridArchiveClient`] to auto-fetch, SHA-256-verify, and cache a missing
+/// Stage A (`.zdict`) or Stage B (`.rnlm`) codec on demand mid-slice.
+#[derive(Debug, Clone)]
+pub struct PinnedCodecHint {
+    pub codec_id: String,
+    /// `false` for Stage A (`ZstdDict`), `true` for Stage B (`NeuralAns`).
+    pub is_neural: bool,
+    /// Lowercase 64-hex SHA-256 digest matching `RpfFrameHeader.dict_sha256`.
+    pub artifact_sha256: String,
+    /// BitTorrent v2 infohash (`64-hex`, `btmh:1220...`, `urn:btmh:1220...`, or `magnet:?...`).
+    pub bt2_infohash: String,
+    /// Expected verified byte length (`0` disables exact-length check while keeping SHA-256 check).
+    pub byte_len: u64,
+    /// Optional HTTP(S)/Tor mirror URLs hosting the identical content-addressed artifact.
+    pub mirror_urls: Vec<String>,
+    /// Optional local BitTorrent v2 `.torrent` bytes for instant peer seeding/download without BEP 9.
+    pub torrent_bytes: Option<Vec<u8>>,
+    /// Optional direct peer endpoints seeding this codec swarm.
+    pub peers: Vec<SocketAddr>,
 }
 
 /// Which storage/network tier fulfilled a [`FetchRequest`].
@@ -91,6 +125,12 @@ pub struct FetchRequest {
     /// Optional SHA-1 of Piece 0 of the `.rpk` swarm so `bt-slicer` can auto-fetch & cache
     /// the shard's `ZstdDictV1` dictionary once per swarm when `rpk_dict` is not cached yet.
     pub rpk_piece0_sha1: Option<[u8; 20]>,
+    /// Optional signed Stage A / Stage B codec artifact pins (from subscribed curators'
+    /// verified `RootManifestPayload.codec_artifacts`) used to auto-fetch missing codecs
+    /// on demand mid-slice via BitTorrent v2 (`bt2_infohash`) or HTTP(S)/Tor mirrors.
+    pub pinned_codecs: Vec<PinnedCodecHint>,
+    /// Optional privacy-policy-aware HTTP(S)/Tor mirror fetcher for `pinned_codecs`.
+    pub codec_http_fetcher: Option<Arc<dyn CodecHttpFetcher>>,
     /// Optional institutional open-access HTTP URLs attached as `BEP 19` WebSeeds on promoted v2 torrents.
     pub web_seeds: Vec<String>,
     /// Timeout for Hot Tier attempt before falling back to Cold Tier.
@@ -112,6 +152,8 @@ impl FetchRequest {
             cold_torrent_bytes: None,
             rpk_dict: None,
             rpk_piece0_sha1: None,
+            pinned_codecs: Vec::new(),
+            codec_http_fetcher: None,
             web_seeds: Vec::new(),
             hot_timeout: Duration::from_secs(10),
             cold_timeout: Duration::from_secs(20),
@@ -405,6 +447,258 @@ impl HybridArchiveClient {
         Some(model)
     }
 
+    /// Ensures a signed [`PinnedCodecHint`] (Stage A `.zdict` or Stage B `.rnlm`) is verified
+    /// and cached in [`CasStore`], resolving on demand across:
+    /// 1. Local [`CasStore`] hit (`FetchTier::LocalCache`, `0` network bytes).
+    /// 2. **BitTorrent v2 P2P** via `hint.torrent_bytes` OR `hint.bt2_infohash` magnet URI
+    ///    (`magnet:?xt=urn:btmh:1220<64-hex>`) using `hint.peers` + `extra_peers` + DHT.
+    /// 3. **Verified HTTP(S) / Tor Mirrors** across `hint.mirror_urls` via `http_fetcher`.
+    ///
+    /// Strictly verifies `SHA-256 == hint.artifact_sha256`, `byte_len` (when non-zero), and
+    /// `RNLM1` header/weights (for Stage B neural models) before persisting atomically.
+    pub fn fetch_and_cache_pinned_codec(
+        &self,
+        hint: &PinnedCodecHint,
+        extra_peers: &[SocketAddr],
+        http_fetcher: Option<&dyn CodecHttpFetcher>,
+        timeout: Duration,
+    ) -> Result<(PathBuf, FetchTier, u64), ClientError> {
+        let norm_sha = hint.artifact_sha256.trim().to_ascii_lowercase();
+        if norm_sha.len() != 64 || !norm_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ClientError::CodecFetchFailed {
+                artifact_sha256: hint.artifact_sha256.clone(),
+                reason: "artifact_sha256 must be a 64-character lowercase hex digest".into(),
+            });
+        }
+
+        // 1. Local CAS fast path.
+        if hint.is_neural {
+            if let Some(cached) = self.cas.get_neural_model_by_sha256(&norm_sha)? {
+                if hint.byte_len == 0 || cached.len() as u64 == hint.byte_len {
+                    let path = self.cas.neural_model_sha256_path(&norm_sha)?;
+                    let mut guard = self.loaded_neural_models.lock().unwrap();
+                    if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(norm_sha) {
+                        let model = Arc::new(RnlmModel::from_verified_bytes(&hint.artifact_sha256, &cached)?);
+                        e.insert(model);
+                    }
+                    return Ok((path, FetchTier::LocalCache, 0));
+                }
+            }
+        } else if let Some(cached) = self.cas.get_rpk_dict_by_sha256(&norm_sha)? {
+            if hint.byte_len == 0 || cached.len() as u64 == hint.byte_len {
+                let path = self.cas.rpk_dict_sha256_path(&norm_sha)?;
+                return Ok((path, FetchTier::LocalCache, 0));
+            }
+        }
+
+        let mut errors: Vec<String> = Vec::new();
+
+        // 2. BitTorrent v2 P2P attempt (.torrent bytes OR bare bt2_infohash magnet URI).
+        let mut combined_peers: Vec<SocketAddr> = Vec::new();
+        for p in hint.peers.iter().chain(extra_peers.iter()) {
+            if !combined_peers.contains(p) {
+                combined_peers.push(*p);
+            }
+        }
+
+        let can_try_bt2 = hint.torrent_bytes.is_some()
+            || (!hint.bt2_infohash.trim().is_empty()
+                && (!combined_peers.is_empty() || self.dht_enabled));
+
+        if can_try_bt2 {
+            let has_http_fallback = http_fetcher.is_some() && !hint.mirror_urls.is_empty();
+            let p2p_timeout = if has_http_fallback {
+                timeout.min(Duration::from_secs(12))
+            } else {
+                timeout
+            };
+            let tag = if hint.is_neural { "neural_pin" } else { "dict_pin" };
+            match self.download_single_file_from_bt2(
+                hint.torrent_bytes.as_deref(),
+                &hint.bt2_infohash,
+                &combined_peers,
+                &[],
+                p2p_timeout,
+                tag,
+            ) {
+                Ok((bytes, downloaded)) => {
+                    match self.verify_and_store_codec(&norm_sha, hint.byte_len, hint.is_neural, &bytes) {
+                        Ok(saved_path) => {
+                            info!(
+                                codec_id = %hint.codec_id,
+                                artifact_sha256 = %norm_sha,
+                                is_neural = hint.is_neural,
+                                raw_downloaded = downloaded,
+                                "auto-fetched and verified pinned codec artifact over BitTorrent v2"
+                            );
+                            return Ok((saved_path, FetchTier::HotSwarmV2, downloaded));
+                        }
+                        Err(err) => {
+                            warn!(
+                                codec_id = %hint.codec_id,
+                                artifact_sha256 = %norm_sha,
+                                error = %err,
+                                "rejected tampered BitTorrent v2 pinned codec payload; trying mirrors"
+                            );
+                            errors.push(format!("bt2-verify: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        codec_id = %hint.codec_id,
+                        artifact_sha256 = %norm_sha,
+                        error = %err,
+                        "BitTorrent v2 pinned codec fetch did not complete; trying mirrors"
+                    );
+                    errors.push(format!("bt2: {err}"));
+                }
+            }
+        }
+
+        // 3. Verified HTTP(S) / Tor mirror fallback via caller's privacy-aware CodecHttpFetcher.
+        if let Some(fetcher) = http_fetcher {
+            let max_bytes = if hint.byte_len > 0 {
+                (hint.byte_len as usize)
+                    .saturating_add(1024)
+                    .min(512 * 1024 * 1024)
+            } else {
+                512 * 1024 * 1024
+            };
+            for url in &hint.mirror_urls {
+                let trimmed = url.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match fetcher.fetch_url(trimmed, max_bytes) {
+                    Ok(bytes) => {
+                        match self.verify_and_store_codec(
+                            &norm_sha,
+                            hint.byte_len,
+                            hint.is_neural,
+                            &bytes,
+                        ) {
+                            Ok(saved_path) => {
+                                let downloaded = bytes.len() as u64;
+                                info!(
+                                    codec_id = %hint.codec_id,
+                                    artifact_sha256 = %norm_sha,
+                                    is_neural = hint.is_neural,
+                                    mirror = %trimmed,
+                                    bytes = downloaded,
+                                    "auto-fetched and verified pinned codec artifact from mirror"
+                                );
+                                return Ok((saved_path, FetchTier::HotSwarmV2, downloaded));
+                            }
+                            Err(err) => {
+                                warn!(
+                                    codec_id = %hint.codec_id,
+                                    mirror = %trimmed,
+                                    error = %err,
+                                    "rejected tampered pinned codec artifact from mirror"
+                                );
+                                errors.push(format!("mirror({trimmed})-verify: {err}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            codec_id = %hint.codec_id,
+                            mirror = %trimmed,
+                            error = %err,
+                            "pinned codec HTTP mirror fetch failed"
+                        );
+                        errors.push(format!("mirror({trimmed}): {err}"));
+                    }
+                }
+            }
+        }
+
+        Err(ClientError::CodecFetchFailed {
+            artifact_sha256: norm_sha,
+            reason: if errors.is_empty() {
+                "no reachable BitTorrent v2 peer/DHT source or mirror URL available".into()
+            } else {
+                errors.join("; ")
+            },
+        })
+    }
+
+    fn verify_and_store_codec(
+        &self,
+        expected_sha256: &str,
+        expected_len: u64,
+        is_neural: bool,
+        bytes: &[u8],
+    ) -> Result<PathBuf, ClientError> {
+        let len_to_verify = if expected_len > 0 {
+            expected_len
+        } else {
+            bytes.len() as u64
+        };
+        if is_neural {
+            self.install_verified_neural_model(expected_sha256, len_to_verify, bytes)
+        } else {
+            self.install_verified_codec_artifact(expected_sha256, len_to_verify, bytes)
+        }
+    }
+
+    fn download_single_file_from_bt2(
+        &self,
+        torrent_bytes: Option<&[u8]>,
+        bt2_infohash: &str,
+        peers: &[SocketAddr],
+        web_seeds: &[String],
+        timeout: Duration,
+        tag: &str,
+    ) -> Result<(Vec<u8>, u64), ClientError> {
+        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = self
+            .cas
+            .root()
+            .join("tmp")
+            .join(format!("{tag}_{}_{}", std::process::id(), seq));
+        fs::create_dir_all(&stage_dir)?;
+
+        let hid = if let Some(tbytes) = torrent_bytes {
+            self.session
+                .add_torrent_bytes(tbytes, &stage_dir, false, false, false)?
+        } else {
+            let Some(magnet) = build_bt2_codec_magnet(bt2_infohash, web_seeds) else {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(ClientError::NoTransportSource);
+            };
+            self.session
+                .add_magnet_uri(&magnet, &stage_dir, false, false)?
+        };
+
+        if torrent_bytes.is_some() {
+            for url in web_seeds {
+                let _ = self.session.add_url_seed(hid, url);
+            }
+        }
+        for peer in peers {
+            let _ = self
+                .session
+                .connect_peer(hid, &peer.ip().to_string(), peer.port());
+        }
+
+        let wait_res = self.session.wait_for_seeding(hid, timeout);
+        let download_res = match wait_res {
+            Ok(st) => {
+                let target_file = find_downloaded_artifact_file(&stage_dir, &st.name)?;
+                let bytes = fs::read(&target_file)?;
+                let downloaded = st.total_payload_download.max(bytes.len() as u64);
+                Ok((bytes, downloaded))
+            }
+            Err(err) => Err(ClientError::Libtorrent(err)),
+        };
+
+        let _ = self.session.remove_torrent(hid, true);
+        let _ = fs::remove_dir_all(&stage_dir);
+        download_res
+    }
+
     /// Fetches a verified book/paper via Local CAS -> Hot Tier v2 -> Cold Tier slice,
     /// promoting newly extracted files into the Hot Tier standalone BitTorrent v2 swarm.
     pub fn fetch_or_promote(&self, req: &FetchRequest) -> Result<FetchOutcome, ClientError> {
@@ -615,12 +909,81 @@ impl HybridArchiveClient {
             None
         };
 
+        let auto_fetched_codec_bytes = AtomicU64::new(0);
+        let attempted_codecs: Mutex<HashSet<[u8; 32]>> = Mutex::new(HashSet::new());
+        let mut codec_extra_peers: Vec<SocketAddr> = Vec::new();
+        for p in req.hot_peers.iter().chain(peers.iter()) {
+            if !codec_extra_peers.contains(p) {
+                codec_extra_peers.push(*p);
+            }
+        }
+        let codec_timeout = req.cold_timeout.max(Duration::from_secs(15));
+
         let cas_dict_resolver = |dict_sha256: &[u8; 32]| -> Option<Vec<u8>> {
             let sha_hex = hex::encode(dict_sha256);
-            self.cas.get_rpk_dict_by_sha256(&sha_hex).ok().flatten()
+            if let Some(cached) = self.cas.get_rpk_dict_by_sha256(&sha_hex).ok().flatten() {
+                return Some(cached);
+            }
+            if !attempted_codecs.lock().unwrap().insert(*dict_sha256) {
+                return None;
+            }
+            let hint = req
+                .pinned_codecs
+                .iter()
+                .find(|h| !h.is_neural && h.artifact_sha256.eq_ignore_ascii_case(&sha_hex))?;
+            match self.fetch_and_cache_pinned_codec(
+                hint,
+                &codec_extra_peers,
+                req.codec_http_fetcher.as_deref(),
+                codec_timeout,
+            ) {
+                Ok((_, _, fetched)) => {
+                    auto_fetched_codec_bytes.fetch_add(fetched, Ordering::Relaxed);
+                    self.cas.get_rpk_dict_by_sha256(&sha_hex).ok().flatten()
+                }
+                Err(err) => {
+                    warn!(
+                        codec_id = %hint.codec_id,
+                        dict_sha256 = %sha_hex,
+                        error = %err,
+                        "on-demand Stage A ZstdDict auto-fetch failed during .rpk slice"
+                    );
+                    None
+                }
+            }
         };
         let cas_neural_resolver = |model_sha256: &[u8; 32]| -> Option<Arc<RnlmModel>> {
-            self.resolve_cached_neural_model(model_sha256)
+            if let Some(cached) = self.resolve_cached_neural_model(model_sha256) {
+                return Some(cached);
+            }
+            if !attempted_codecs.lock().unwrap().insert(*model_sha256) {
+                return None;
+            }
+            let sha_hex = hex::encode(model_sha256);
+            let hint = req
+                .pinned_codecs
+                .iter()
+                .find(|h| h.is_neural && h.artifact_sha256.eq_ignore_ascii_case(&sha_hex))?;
+            match self.fetch_and_cache_pinned_codec(
+                hint,
+                &codec_extra_peers,
+                req.codec_http_fetcher.as_deref(),
+                codec_timeout,
+            ) {
+                Ok((_, _, fetched)) => {
+                    auto_fetched_codec_bytes.fetch_add(fetched, Ordering::Relaxed);
+                    self.resolve_cached_neural_model(model_sha256)
+                }
+                Err(err) => {
+                    warn!(
+                        codec_id = %hint.codec_id,
+                        model_sha256 = %sha_hex,
+                        error = %err,
+                        "on-demand Stage B NeuralAns (.rnlm) auto-fetch failed during .rpk slice"
+                    );
+                    None
+                }
+            }
         };
 
         // Prefer zero-metadata BEP 3 wire slicer whenever peer addresses are known.
@@ -630,21 +993,21 @@ impl HybridArchiveClient {
                 &peers,
                 req.cold_total_stream_len,
                 resolved_rpk_dict.as_deref(),
-                cas_dict_resolver,
-                cas_neural_resolver,
+                &cas_dict_resolver,
+                &cas_neural_resolver,
                 req.cold_timeout,
             ) {
                 Ok(outcome) => {
+                    let codec_fetched = auto_fetched_codec_bytes.load(Ordering::Relaxed);
+                    let total_raw =
+                        outcome.raw_piece_bytes_downloaded + dict_bytes_fetched + codec_fetched;
                     debug!(
                         peer = %outcome.peer_used,
-                        raw_bytes = outcome.raw_piece_bytes_downloaded + dict_bytes_fetched,
+                        raw_bytes = total_raw,
                         extracted = outcome.bytes.len(),
                         "fetched Cold Tier file via zero-metadata BEP 3 wire slicer"
                     );
-                    return Ok((
-                        outcome.bytes,
-                        outcome.raw_piece_bytes_downloaded + dict_bytes_fetched,
-                    ));
+                    return Ok((outcome.bytes, total_raw));
                 }
                 Err(err) => {
                     if req.cold_torrent_bytes.is_none() {
@@ -718,7 +1081,7 @@ impl HybridArchiveClient {
             let base_downloaded = combined.len() as u64;
 
             // Fast path: resolve external pinned Stage A dict OR Stage B neural model directly
-            // from CasStore by `RpfFrameHeader.dict_sha256` with ZERO Piece 0 network traffic!
+            // from CasStore (or auto-fetch on demand!) by `RpfFrameHeader.dict_sha256` with ZERO Piece 0 traffic!
             match extract_and_verify_payload_with_codec_resolvers(
                 &req.record,
                 &combined,
@@ -726,10 +1089,13 @@ impl HybridArchiveClient {
                 pieces_count,
                 dummy_peer,
                 resolved_rpk_dict.as_deref(),
-                cas_dict_resolver,
-                cas_neural_resolver,
+                &cas_dict_resolver,
+                &cas_neural_resolver,
             ) {
-                Ok(outcome) => Ok((outcome.bytes, base_downloaded)),
+                Ok(outcome) => Ok((
+                    outcome.bytes,
+                    base_downloaded + auto_fetched_codec_bytes.load(Ordering::Relaxed),
+                )),
                 Err(first_err) => {
                     // Lazy inline Piece 0 fallback only if it's an inline-dict `.rpk` missing from CAS
                     let can_try_piece0 = req.record.container_type == ContainerType::RaivoPack
@@ -756,7 +1122,9 @@ impl HybridArchiveClient {
                         } else {
                             None
                         };
-                    let raw_downloaded = base_downloaded + extra_dict_bytes;
+                    let raw_downloaded = base_downloaded
+                        + extra_dict_bytes
+                        + auto_fetched_codec_bytes.load(Ordering::Relaxed);
                     let outcome = extract_and_verify_payload_with_codec_resolvers(
                         &req.record,
                         &combined,
@@ -764,8 +1132,8 @@ impl HybridArchiveClient {
                         pieces_count,
                         dummy_peer,
                         fallback_dict.as_deref(),
-                        cas_dict_resolver,
-                        cas_neural_resolver,
+                        &cas_dict_resolver,
+                        &cas_neural_resolver,
                     )?;
                     Ok((outcome.bytes, raw_downloaded))
                 }
@@ -837,4 +1205,67 @@ impl HybridArchiveClient {
 
         Ok((created.v2_infohash, created.torrent_bytes))
     }
+}
+
+fn build_bt2_codec_magnet(raw: &str, web_seeds: &[String]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut uri = if trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+        trimmed.to_owned()
+    } else {
+        let hex_hash = trimmed
+            .strip_prefix("urn:btmh:1220")
+            .or_else(|| trimmed.strip_prefix("btmh:1220"))
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        if hex_hash.len() != 64 || !hex_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        format!("magnet:?xt=urn:btmh:1220{hex_hash}")
+    };
+    for ws in web_seeds.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        uri.push_str("&ws=");
+        for b in ws.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                uri.push(b as char);
+            } else {
+                uri.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    Some(uri)
+}
+
+fn find_downloaded_artifact_file(stage_dir: &Path, preferred_name: &str) -> Result<PathBuf, ClientError> {
+    if !preferred_name.trim().is_empty() {
+        let direct = stage_dir.join(preferred_name);
+        if direct.is_file() {
+            return Ok(direct);
+        }
+    }
+    let mut files = Vec::new();
+    collect_stage_files(stage_dir, &mut files)?;
+    files.sort_by_key(|p| {
+        std::cmp::Reverse(fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+    });
+    files.into_iter().next().ok_or_else(|| {
+        ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no downloaded artifact file found under {}", stage_dir.display()),
+        ))
+    })
+}
+
+fn collect_stage_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ClientError> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() {
+            out.push(path);
+        } else if path.is_dir() {
+            collect_stage_files(&path, out)?;
+        }
+    }
+    Ok(())
 }

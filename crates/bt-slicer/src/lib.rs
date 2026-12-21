@@ -7,7 +7,10 @@ pub mod harvester;
 pub mod wire_slicer;
 
 pub use cas::{CasError, CasStore, HotSwarmEntry, StoredFile};
-pub use client::{ClientError, FetchOutcome, FetchRequest, FetchTier, HybridArchiveClient};
+pub use client::{
+    ClientError, CodecHttpFetcher, FetchOutcome, FetchRequest, FetchTier, HybridArchiveClient,
+    PinnedCodecHint,
+};
 pub use harvester::{
     harvest_magnet_or_torrent, HarvestError, HarvestOptions, HarvestedTorrentReport,
     DEFAULT_MAX_ZIP_CD_BYTES,

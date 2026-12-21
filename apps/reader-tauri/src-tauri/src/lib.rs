@@ -19,13 +19,13 @@ use manifest::{
 use pin_daemon::PinCatalogFile;
 use reader_core::{
     build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, ComicPagePayload,
-    CuratorSyncSummary, DownloadJob, DownloadRequest, ExportedBookFile, InstalledCodecInfo,
-    NostrDirectoryRefreshReport, NostrIdentityView, NostrPublishReport, NostrRelayPreset,
-    NostrRelaySubscription, OpdsCatalogPreset, OpdsCatalogView, PackImportReport, ParsedComicBook,
-    ParsedEpubBook, PublishPreview, PublishShardRequest, PublishShardResult, PublishedShardProfile,
-    ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress, RpkPackOverview,
-    StorageLocationUpdate, SwarmTrackerImportReport, SwarmTrackerPreview, UpdateCheckResult,
-    WifiSyncStatus,
+    CuratorSyncSummary, DownloadJob, DownloadRequest, ExportedBookFile, FetchedFacsimilePage,
+    FetchedTier2Asset, InstalledCodecInfo, NostrDirectoryRefreshReport, NostrIdentityView,
+    NostrPublishReport, NostrRelayPreset, NostrRelaySubscription, OpdsCatalogPreset,
+    OpdsCatalogView, PackImportReport, ParsedComicBook, ParsedEpubBook, PublishPreview,
+    PublishShardRequest, PublishShardResult, PublishedShardProfile, ReaderEngine,
+    ReaderSearchRequest, ReaderSettings, ReadingProgress, RpkPackOverview, StorageLocationUpdate,
+    SwarmTrackerImportReport, SwarmTrackerPreview, UpdateCheckResult, WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -605,6 +605,81 @@ async fn sync_pinned_codecs(
     let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine.sync_pinned_codecs().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn ensure_pinned_codec(
+    state: State<'_, AppState>,
+    artifact_sha256: String,
+    peers: Option<Vec<String>>,
+) -> Result<InstalledCodecInfo, String> {
+    let engine = Arc::clone(&state.engine);
+    let peer_list = peers.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .ensure_pinned_codec(&artifact_sha256, &peer_list)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fetch_tier2_asset(
+    state: State<'_, AppState>,
+    asset_sha256: String,
+    book_file_sha256: Option<String>,
+    rpk_path: Option<String>,
+    edition_id: Option<String>,
+) -> Result<FetchedTier2Asset, String> {
+    let engine = Arc::clone(&state.engine);
+    let rpk = rpk_path
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .fetch_tier2_asset(
+                &asset_sha256,
+                book_file_sha256.as_deref(),
+                rpk.as_deref(),
+                edition_id.as_deref(),
+                &[],
+                &[],
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fetch_tier3_facsimile_page(
+    state: State<'_, AppState>,
+    book_file_sha256: Option<String>,
+    rpk_path: Option<String>,
+    edition_id: Option<String>,
+    facsimile_page: u32,
+) -> Result<FetchedFacsimilePage, String> {
+    let engine = Arc::clone(&state.engine);
+    let rpk = rpk_path
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .fetch_tier3_facsimile_page(
+                book_file_sha256.as_deref(),
+                rpk.as_deref(),
+                edition_id.as_deref(),
+                facsimile_page,
+                &[],
+                &[],
+            )
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2025,6 +2100,9 @@ pub fn run() {
             install_codec_artifact,
             list_installed_codecs,
             sync_pinned_codecs,
+            ensure_pinned_codec,
+            fetch_tier2_asset,
+            fetch_tier3_facsimile_page,
             inspect_cbz_book,
             read_cbz_page_base64,
             open_book_external,

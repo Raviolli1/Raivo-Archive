@@ -28,8 +28,8 @@ pub use canonical::{
     install_codec_artifact_into_cas, is_rbk_bytes, is_rbk_file, is_rpk_bytes,
     list_installed_codecs_in_dirs, open_rpk_book_parsed, parse_rbk_bytes, parse_rbk_file,
     render_book_bytes_to_epub3, render_book_bytes_to_html, render_rbk_bytes_to_epub3,
-    render_rbk_bytes_to_html, ExportedBookFile, InstalledCodecInfo, RpkBookSummary,
-    RpkPackOverview,
+    render_rbk_bytes_to_html, ExportedBookFile, FetchedFacsimilePage, FetchedTier2Asset,
+    InstalledCodecInfo, RpkBookSummary, RpkPackOverview,
 };
 pub use config::{
     normalize_ui_locale, ReaderSettings, DEFAULT_ROLLING_CACHE_BYTES, DEFAULT_UI_LOCALE,

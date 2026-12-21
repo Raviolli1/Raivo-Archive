@@ -243,6 +243,11 @@ pub fn run_distill_rpk(args: &DistillRpkArgs) -> Result<()> {
                     for asset in &ingested.assets {
                         asset_pool.put_asset(asset)?;
                     }
+                    // When ingesting pre-compiled `.rbk` books (e.g. emitted by `raivo-ocr-worker`),
+                    // also carry over any referenced Tier 2 blobs from adjacent `tier2_assets/` pools.
+                    if ingested.assets.is_empty() && !ingested.book.assets.is_empty() {
+                        merge_adjacent_tier2_assets(&path, &ingested.book, &mut asset_pool);
+                    }
                     ingested_books.push(IngestedEntry {
                         book: ingested.book,
                         oa_pdf_url: None,
@@ -608,7 +613,9 @@ pub fn run_distill_rpk(args: &DistillRpkArgs) -> Result<()> {
 
 pub(crate) fn is_supported_canonical_input(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
-    lower.ends_with(".epub")
+    lower.ends_with(".rbk")
+        || lower.ends_with(".rbook")
+        || lower.ends_with(".epub")
         || lower.ends_with(".fb2")
         || lower.ends_with(".fb2.zip")
         || lower.ends_with(".pdf")
@@ -617,4 +624,35 @@ pub(crate) fn is_supported_canonical_input(path: &Path) -> bool {
         || lower.ends_with(".markdown")
         || lower.ends_with(".json")
         || lower.ends_with(".jsonl")
+}
+
+fn merge_adjacent_tier2_assets(
+    book_path: &Path,
+    book: &CanonicalBook,
+    dest_pool: &mut GlobalAssetPool,
+) {
+    let mut candidate_dirs = Vec::new();
+    if let Some(parent) = book_path.parent() {
+        candidate_dirs.push(parent.join("tier2_assets"));
+        if let Some(grandparent) = parent.parent() {
+            candidate_dirs.push(grandparent.join("tier2_assets"));
+        }
+    }
+    for pool_dir in candidate_dirs {
+        if !pool_dir.join("asset_index.json").is_file() {
+            continue;
+        }
+        let Ok(src_pool) = GlobalAssetPool::open(&pool_dir) else {
+            continue;
+        };
+        for meta in &book.assets {
+            if let Ok(Some(blob)) = src_pool.get_asset(&meta.sha256) {
+                let extracted = canonical_ir::ExtractedAsset {
+                    meta: meta.clone(),
+                    bytes: blob.bytes,
+                };
+                let _ = dest_pool.put_asset(&extracted);
+            }
+        }
+    }
 }

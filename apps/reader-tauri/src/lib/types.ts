@@ -677,6 +677,26 @@ export interface RpkReaderSource {
   editionId: string;
 }
 
+export interface FetchedTier2Asset {
+  sha256: string;
+  mime_type: string;
+  byte_len: number;
+  data_base64: string;
+  source_tier: string;
+}
+
+export interface FetchedFacsimilePage {
+  page_number: number;
+  print_label: string | null;
+  confidence: number | null;
+  reason: string | null;
+  kind: 'image' | 'pdf' | string;
+  mime_type: string;
+  data_base64: string;
+  byte_len: number;
+  source_tier: string;
+}
+
 
 
 

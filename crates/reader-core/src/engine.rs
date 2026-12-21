@@ -16,7 +16,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use archive_schema::ContainerOffsetRecord;
 use base64::Engine as _;
-use bt_slicer::{FetchRequest, FetchTier, HybridArchiveClient};
+use bt_slicer::{CodecHttpFetcher, FetchRequest, FetchTier, HybridArchiveClient, PinnedCodecHint};
+use canonical_ir::{AssetKind, AssetRef, CanonicalBook, ExtractedAsset};
+use corpus_pack::GlobalAssetPool;
 use index_compiler::{compile_tantivy_shard, ShardCompileOptions};
 use libtorrent_bridge::{LibtorrentSession, SessionConfig};
 use manifest::{
@@ -39,18 +41,20 @@ use tantivy_p2p_vfs::{
 use tracing::{info, warn};
 
 use crate::canonical::{
-    discover_adjacent_asset_pools, extract_rbk_from_rpk, inspect_rpk_pack,
+    discover_adjacent_asset_pools, ext_candidates_for_mime, ext_for_asset_mime,
+    extract_rbk_from_rpk, infer_asset_mime_and_kind, inspect_rpk_pack,
     install_codec_artifact_into_cas, is_rbk_bytes, list_installed_codecs_in_dirs,
     open_rpk_book_parsed, render_book_bytes_to_epub3, render_book_bytes_to_html,
     render_rbk_bytes_to_epub3, render_rbk_bytes_to_html, sanitize_export_stem, write_exported_book,
-    ExportedBookFile, InstalledCodecInfo, RpkPackOverview,
+    ExportedBookFile, FetchedFacsimilePage, FetchedTier2Asset, InstalledCodecInfo, RpkPackOverview,
 };
 use crate::config::{normalize_ui_locale, ReaderSettings};
 use crate::epub::ParsedEpubBook;
 use crate::error::ReaderCoreError;
 use crate::formats::{
     inspect_cbz_file, normalize_format_hint, parse_fb2_bytes,
-    parse_readable_book_file_with_assets, read_cbz_page_file, ComicPagePayload, ParsedComicBook,
+    parse_readable_book_file_with_assets, read_cbz_page_bytes, read_cbz_page_file,
+    ComicPagePayload, ParsedComicBook,
 };
 use crate::nostr::{
     builtin_nostr_relay_presets, discover_nostr_community_curators, make_nostr_relay_subscription,
@@ -76,6 +80,10 @@ use crate::wifi_sync::{WifiSyncServer, WifiSyncStatus};
 const MAX_INDEX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum allowed size (`256 MiB`) for a direct open-access EPUB/PDF download.
 const MAX_OPEN_ACCESS_BOOK_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum allowed size (`64 MiB`) for a single on-demand Tier 2 media asset.
+const MAX_TIER2_ASSET_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum allowed size (`256 MiB`) for a Tier 3 original scan facsimile page or container.
+const MAX_TIER3_FACSIMILE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Summary returned after importing one or more curators from a shareable [`CuratorPack`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +331,10 @@ impl ReaderEngine {
 
     pub fn tier2_assets_dir(&self) -> PathBuf {
         self.data_dir.join("tier2_assets")
+    }
+
+    pub fn tier3_facsimiles_dir(&self) -> PathBuf {
+        self.data_dir.join("tier3_facsimiles")
     }
 
     pub fn codecs_dir(&self) -> PathBuf {
@@ -2008,13 +2020,21 @@ impl ReaderEngine {
                 job.updated_at = now_unix_secs();
                 self.record_job(job);
 
-                let cas_dir = self.data_dir.join("slicer_cas");
+                let cas_dir = self.slicer_cas_dir();
                 let cfg = build_session_config(&self.settings.lock().unwrap(), self.loopback_mode);
                 match HybridArchiveClient::new(&cas_dir, &cfg) {
                     Ok(client) => {
                         let mut fetch_req = FetchRequest::from_record(record);
                         fetch_req.hot_peers = hot_peers.clone();
                         fetch_req.cold_peers = cold_peers.clone();
+                        let mut codec_peers = hot_peers.clone();
+                        for p in &cold_peers {
+                            if !codec_peers.contains(p) {
+                                codec_peers.push(*p);
+                            }
+                        }
+                        fetch_req.pinned_codecs = self.collect_pinned_codec_hints(&codec_peers);
+                        fetch_req.codec_http_fetcher = Some(Arc::new(self.make_codec_http_fetcher()));
                         if let Some(ref cp) = req.cold_torrent_path {
                             if cp.is_file() {
                                 fetch_req.cold_torrent_bytes = Some(fs::read(cp)?);
@@ -2634,12 +2654,14 @@ impl ReaderEngine {
     }
 
     /// Opens a single book straight out of a local `.rpk` pack into the built-in native reader
-    /// in one frame seek (handling `FullRbk`, `EditionDelta`, Stage A `ZstdDict`, and Stage B `NeuralAns`).
+    /// in one frame seek (handling `FullRbk`, `EditionDelta`, Stage A `ZstdDict`, and Stage B `NeuralAns`),
+    /// automatically fetching any missing pinned codec artifact from subscribed curators first.
     pub fn open_book_from_rpk(
         &self,
         rpk_path: &Path,
         edition_id_or_index: &str,
     ) -> Result<ParsedEpubBook, ReaderCoreError> {
+        self.maybe_auto_fetch_codec_for_rpk(rpk_path);
         let codecs_dir = self.codecs_dir();
         let cas_dir = self.slicer_cas_dir();
         let tier2_dir = self.tier2_assets_dir();
@@ -2653,7 +2675,7 @@ impl ReaderEngine {
     }
 
     /// Exports a single book directly from a local `.rpk` pack as `"epub"` (EPUB 3.3), `"html"`
-    /// (standalone HTML5), or `"rbk"` (verified canonical `.rbk`).
+    /// (standalone HTML5), or `"rbk"` (verified canonical `.rbk`), auto-fetching any missing pinned codec.
     pub fn export_book_from_rpk(
         &self,
         rpk_path: &Path,
@@ -2661,6 +2683,7 @@ impl ReaderEngine {
         format: &str,
         output_path: Option<&Path>,
     ) -> Result<ExportedBookFile, ReaderCoreError> {
+        self.maybe_auto_fetch_codec_for_rpk(rpk_path);
         let codecs_dir = self.codecs_dir();
         let cas_dir = self.slicer_cas_dir();
         let (rbk_bytes, book) = extract_rbk_from_rpk(
@@ -2711,6 +2734,7 @@ impl ReaderEngine {
         rpk_path: &Path,
         edition_id_or_index: &str,
     ) -> Result<CachedBookEntry, ReaderCoreError> {
+        self.maybe_auto_fetch_codec_for_rpk(rpk_path);
         let codecs_dir = self.codecs_dir();
         let cas_dir = self.slicer_cas_dir();
         let (rbk_bytes, book) = extract_rbk_from_rpk(
@@ -2764,106 +2788,1024 @@ impl ReaderEngine {
         list_installed_codecs_in_dirs(&self.slicer_cas_dir(), &[codecs_dir.as_path()])
     }
 
+    /// Ensures the Stage A (`.zdict`) or Stage B (`.rnlm`) codec artifact matching `artifact_sha256`
+    /// is installed and cryptographically verified in `slicer_cas`, auto-fetching on demand from
+    /// subscribed curators' signed `CodecArtifactPin`s over **BitTorrent v2 (`bt2_infohash`)** and/or
+    /// verified **HTTP(S)/Tor `mirror_urls`**.
+    pub fn ensure_pinned_codec(
+        &self,
+        artifact_sha256: &str,
+        peers: &[String],
+    ) -> Result<InstalledCodecInfo, ReaderCoreError> {
+        let norm_sha = normalize_sha256_hex(artifact_sha256, "artifact_sha256")?;
+        if let Some(existing) = self
+            .list_installed_codecs()
+            .into_iter()
+            .find(|c| c.artifact_sha256.eq_ignore_ascii_case(&norm_sha))
+        {
+            return Ok(existing);
+        }
+
+        let parsed_peers: Vec<SocketAddr> = peers.iter().filter_map(|s| s.parse().ok()).collect();
+        let hints = self.collect_pinned_codec_hints(&parsed_peers);
+        let Some(hint) = hints
+            .into_iter()
+            .find(|h| h.artifact_sha256.eq_ignore_ascii_case(&norm_sha))
+        else {
+            return Err(ReaderCoreError::DownloadFailed(format!(
+                "no subscribed curator pins codec artifact '{norm_sha}'; subscribe to the shard's curator or install the .zdict/.rnlm file manually"
+            )));
+        };
+
+        let cfg = build_session_config(&self.settings.lock().unwrap(), self.loopback_mode);
+        let client = HybridArchiveClient::new(self.slicer_cas_dir(), &cfg)?;
+        let fetcher = self.make_codec_http_fetcher();
+        let (cached_path, _, _) = client.fetch_and_cache_pinned_codec(
+            &hint,
+            &parsed_peers,
+            Some(&fetcher),
+            Duration::from_secs(30),
+        )?;
+        let byte_len = fs::metadata(&cached_path)
+            .map(|m| m.len())
+            .unwrap_or(hint.byte_len);
+        Ok(InstalledCodecInfo {
+            codec_id: hint.codec_id,
+            codec: if hint.is_neural {
+                "neural_ans".to_owned()
+            } else {
+                "zstd_dict".to_owned()
+            },
+            artifact_sha256: norm_sha,
+            byte_len,
+            cached_path,
+        })
+    }
+
     /// Downloads and strictly SHA-256-verifies any Stage A (`ZstdDict`) or Stage B (`NeuralAns`)
     /// codec artifacts pinned inside subscribed curators' verified `RootManifestPayload`s via
-    /// their declared HTTP/HTTPS `web_seeds`, caching them into `slicer_cas`.
+    /// **BitTorrent v2 (`bt2_infohash`)** and/or declared HTTP(S)/Tor `mirror_urls`, caching them
+    /// into `slicer_cas`.
     pub fn sync_pinned_codecs(&self) -> Result<Vec<InstalledCodecInfo>, ReaderCoreError> {
-        let socks5_proxy = self.resolve_http_proxy_policy()?;
-        let pins: Vec<manifest::CodecArtifactPin> = self
-            .subscriptions
-            .lock()
-            .unwrap()
-            .subscriptions
-            .iter()
-            .filter(|s| s.enabled)
-            .filter_map(|s| s.latest_manifest.as_ref())
-            .flat_map(|m| m.payload.codec_artifacts.clone())
-            .collect();
+        self.sync_pinned_codecs_with_peers(&[])
+    }
+
+    /// Same as [`Self::sync_pinned_codecs`], optionally supplying direct BitTorrent v2 peer endpoints.
+    pub fn sync_pinned_codecs_with_peers(
+        &self,
+        peers: &[String],
+    ) -> Result<Vec<InstalledCodecInfo>, ReaderCoreError> {
+        let parsed_peers: Vec<SocketAddr> = peers.iter().filter_map(|s| s.parse().ok()).collect();
+        let hints = self.collect_pinned_codec_hints(&parsed_peers);
+        if hints.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let cas = bt_slicer::CasStore::open(self.slicer_cas_dir())?;
+        let fetcher = self.make_codec_http_fetcher();
+        let mut client_opt: Option<HybridArchiveClient> = None;
         let mut synced = Vec::new();
-        for pin in pins {
-            if pin.validate().is_err() {
-                continue;
-            }
-            let is_neural = pin.codec == manifest::CodecKind::NeuralAns;
-            let codec_label = if is_neural { "neural_ans" } else { "zstd_dict" };
-            let already_cached = if is_neural {
-                cas.get_neural_model_by_sha256(&pin.artifact_sha256)
+
+        for hint in hints {
+            let codec_label = if hint.is_neural {
+                "neural_ans"
+            } else {
+                "zstd_dict"
+            };
+            let already_cached = if hint.is_neural {
+                cas.get_neural_model_by_sha256(&hint.artifact_sha256)
                     .ok()
                     .flatten()
                     .is_some()
             } else {
-                cas.get_rpk_dict_by_sha256(&pin.artifact_sha256)
+                cas.get_rpk_dict_by_sha256(&hint.artifact_sha256)
                     .ok()
                     .flatten()
                     .is_some()
             };
             if already_cached {
-                let path = if is_neural {
-                    cas.neural_model_sha256_path(&pin.artifact_sha256)?
+                let path = if hint.is_neural {
+                    cas.neural_model_sha256_path(&hint.artifact_sha256)?
                 } else {
-                    cas.rpk_dict_sha256_path(&pin.artifact_sha256)?
+                    cas.rpk_dict_sha256_path(&hint.artifact_sha256)?
                 };
+                let byte_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(hint.byte_len);
                 synced.push(InstalledCodecInfo {
-                    codec_id: pin.codec_id,
+                    codec_id: hint.codec_id,
                     codec: codec_label.to_owned(),
-                    artifact_sha256: pin.artifact_sha256,
-                    byte_len: pin.byte_len,
+                    artifact_sha256: hint.artifact_sha256,
+                    byte_len,
                     cached_path: path,
                 });
                 continue;
             }
 
-            let max_bytes = (pin.byte_len as usize).saturating_add(1024).min(512 * 1024 * 1024);
-            for url in &pin.mirror_urls {
-                match fetch_url_bytes(
-                    url,
-                    socks5_proxy.as_deref(),
-                    Duration::from_secs(60),
-                    max_bytes,
-                    Some("application/octet-stream"),
+            if client_opt.is_none() {
+                let cfg = build_session_config(&self.settings.lock().unwrap(), self.loopback_mode);
+                client_opt = Some(HybridArchiveClient::new(self.slicer_cas_dir(), &cfg)?);
+            }
+            if let Some(ref client) = client_opt {
+                match client.fetch_and_cache_pinned_codec(
+                    &hint,
+                    &parsed_peers,
+                    Some(&fetcher),
+                    Duration::from_secs(45),
                 ) {
-                    Ok(bytes) => {
-                        let cached = if is_neural {
-                            if neural_codec::RnlmModel::from_verified_bytes(
-                                &pin.artifact_sha256,
-                                &bytes,
-                            )
-                            .is_err()
-                            {
-                                continue;
-                            }
-                            cas.put_verified_neural_model(
-                                &pin.artifact_sha256,
-                                pin.byte_len,
-                                &bytes,
-                            )
-                        } else {
-                            cas.put_verified_codec_artifact(
-                                &pin.artifact_sha256,
-                                pin.byte_len,
-                                &bytes,
-                            )
-                        };
-                        if let Ok(cached_path) = cached {
-                            synced.push(InstalledCodecInfo {
-                                codec_id: pin.codec_id.clone(),
-                                codec: codec_label.to_owned(),
-                                artifact_sha256: pin.artifact_sha256.clone(),
-                                byte_len: pin.byte_len,
-                                cached_path,
-                            });
-                            break;
-                        }
+                    Ok((cached_path, _, _)) => {
+                        let byte_len = fs::metadata(&cached_path)
+                            .map(|m| m.len())
+                            .unwrap_or(hint.byte_len);
+                        synced.push(InstalledCodecInfo {
+                            codec_id: hint.codec_id,
+                            codec: codec_label.to_owned(),
+                            artifact_sha256: hint.artifact_sha256,
+                            byte_len,
+                            cached_path,
+                        });
                     }
                     Err(err) => {
-                        warn!(codec_id = %pin.codec_id, url = %url, %err, "failed fetching pinned codec artifact from mirror");
+                        warn!(
+                            codec_id = %hint.codec_id,
+                            sha256 = %hint.artifact_sha256,
+                            %err,
+                            "failed syncing pinned codec artifact via BT v2 and mirrors"
+                        );
                     }
                 }
             }
         }
         Ok(synced)
+    }
+
+    fn maybe_auto_fetch_codec_for_rpk(&self, rpk_path: &Path) {
+        if let Ok(overview) = self.inspect_local_rpk(rpk_path) {
+            if overview.external_codec_required && !overview.external_codec_installed {
+                if let Some(ref sha) = overview.dict_sha256 {
+                    if let Err(err) = self.ensure_pinned_codec(sha, &[]) {
+                        warn!(
+                            rpk = %rpk_path.display(),
+                            codec_sha256 = %sha,
+                            %err,
+                            "could not auto-fetch missing pinned codec for local .rpk"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn make_codec_http_fetcher(&self) -> EngineCodecHttpFetcher {
+        match self.resolve_http_proxy_policy() {
+            Ok(proxy) => EngineCodecHttpFetcher {
+                socks5_proxy: proxy,
+                blocked_reason: None,
+            },
+            Err(err) => EngineCodecHttpFetcher {
+                socks5_proxy: None,
+                blocked_reason: Some(err.to_string()),
+            },
+        }
+    }
+
+    fn collect_pinned_codec_hints(&self, extra_peers: &[SocketAddr]) -> Vec<PinnedCodecHint> {
+        let subs = self.subscriptions.lock().unwrap().subscriptions.clone();
+        let mut by_sha: HashMap<String, PinnedCodecHint> = HashMap::new();
+
+        for sub in subs.into_iter().filter(|s| s.enabled) {
+            let verified_manifest = sub.latest_manifest.clone().or_else(|| {
+                let shard_dir = sub.local_shard_dir.as_ref()?;
+                let manifest_path = shard_dir.join("root_manifest.json");
+                if !manifest_path.is_file() {
+                    return None;
+                }
+                let signed = SignedRootManifest::load_json(&manifest_path).ok()?;
+                signed.verify(&sub.governance, None).ok()?;
+                Some(signed)
+            });
+
+            let Some(manifest) = verified_manifest else {
+                continue;
+            };
+
+            let mut mirror_roots: Vec<String> = Vec::new();
+            for raw in sub
+                .mirror_urls
+                .iter()
+                .chain(manifest.payload.bootstrap_relays.iter())
+            {
+                let trimmed = raw.trim();
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    let (_, base) = derive_manifest_and_mirror_base(trimmed);
+                    push_mirror_root_variants(&mut mirror_roots, &base);
+                }
+            }
+
+            for pin in manifest.payload.codec_artifacts {
+                if pin.validate().is_err() {
+                    continue;
+                }
+                let sha = pin.artifact_sha256.trim().to_ascii_lowercase();
+                let is_neural = pin.codec == manifest::CodecKind::NeuralAns;
+                let ext = if is_neural { "rnlm" } else { "zdict" };
+
+                let mut urls: Vec<String> = Vec::new();
+                for u in &pin.mirror_urls {
+                    let clean = u.trim();
+                    if !clean.is_empty() && !urls.iter().any(|e| e == clean) {
+                        urls.push(clean.to_owned());
+                    }
+                }
+                for root in &mirror_roots {
+                    for rel in [
+                        format!("codecs/{}.{ext}", pin.codec_id),
+                        format!("codecs/{sha}.{ext}"),
+                    ] {
+                        let cand = format!("{}/{}", root.trim_end_matches('/'), rel);
+                        if !urls.iter().any(|e| e == &cand) {
+                            urls.push(cand);
+                        }
+                    }
+                }
+
+                if let Some(existing) = by_sha.get_mut(&sha) {
+                    if existing.bt2_infohash.is_empty() && !pin.bt2_infohash.is_empty() {
+                        existing.bt2_infohash = pin.bt2_infohash;
+                    }
+                    for u in urls {
+                        if !existing.mirror_urls.iter().any(|e| e == &u) {
+                            existing.mirror_urls.push(u);
+                        }
+                    }
+                    for p in extra_peers {
+                        if !existing.peers.contains(p) {
+                            existing.peers.push(*p);
+                        }
+                    }
+                } else {
+                    by_sha.insert(
+                        sha.clone(),
+                        PinnedCodecHint {
+                            codec_id: pin.codec_id,
+                            is_neural,
+                            artifact_sha256: sha,
+                            bt2_infohash: pin.bt2_infohash,
+                            byte_len: pin.byte_len,
+                            mirror_urls: urls,
+                            torrent_bytes: None,
+                            peers: extra_peers.to_vec(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut out: Vec<PinnedCodecHint> = by_sha.into_values().collect();
+        out.sort_by(|a, b| a.codec_id.cmp(&b.codec_id));
+        out
+    }
+
+    // =========================================================================
+    // On-Demand Tier 2 Deduplicated Asset & Tier 3 Original Scan Facsimile Fetch
+    // =========================================================================
+
+    /// Fetches, strictly SHA-256-verifies, and caches a single Tier 2 deduplicated asset
+    /// (figure, cover, inline image, or SVG diagram) on demand when clicked in `ReaderModal`.
+    ///
+    /// Resolution cascade:
+    /// 1. Local [`GlobalAssetPool`] (`<data_dir>/tier2_assets` + adjacent pools) — instant offline.
+    /// 2. **BitTorrent v2 P2P** (`magnet:?xt=urn:btmh:1220<asset_sha256>`) over `peers` / DHT.
+    /// 3. **Curator & explicit HTTP(S)/Tor mirrors** (honoring `resolve_http_proxy_policy()` fail-closed
+    ///    under I2P SAM), probing `<root>/tier2_assets/assets/<ab>/<sha>.<ext>`,
+    ///    `<root>/assets/<ab>/<sha>.<ext>`, and `<root>/assets/<sha>.<ext>`.
+    ///
+    /// Verified blobs are atomically persisted into `<data_dir>/tier2_assets` so future offline opens,
+    /// EPUB 3.3 / HTML5 exports, and KOReader Wi-Fi Sync immediately embed the asset.
+    pub fn fetch_tier2_asset(
+        &self,
+        asset_sha256: &str,
+        book_file_sha256: Option<&str>,
+        rpk_path: Option<&Path>,
+        edition_id: Option<&str>,
+        peers: &[String],
+        extra_mirror_urls: &[String],
+    ) -> Result<FetchedTier2Asset, ReaderCoreError> {
+        let norm_sha = normalize_sha256_hex(asset_sha256, "asset_sha256")?;
+
+        // Load optional book context so we know exact MIME type, byte_len, and adjacent pools.
+        let (asset_meta, adjacent_pools) = match self.load_canonical_book_context(
+            book_file_sha256,
+            rpk_path,
+            edition_id,
+        ) {
+            Ok((book, book_path)) => {
+                let meta = book
+                    .assets
+                    .iter()
+                    .find(|a| a.sha256.eq_ignore_ascii_case(&norm_sha))
+                    .cloned();
+                let adj = book_path
+                    .as_deref()
+                    .map(discover_adjacent_asset_pools)
+                    .unwrap_or_default();
+                (meta, adj)
+            }
+            Err(_) => (None, Vec::new()),
+        };
+
+        let expected_len = asset_meta.as_ref().map(|a| a.byte_len).filter(|&l| l > 0);
+        let fallback_mime = asset_meta.as_ref().map(|a| a.mime_type.as_str());
+        let fallback_kind = asset_meta.as_ref().map(|a| a.kind);
+
+        // 1. Local Tier 2 GlobalAssetPool fast path (+ adjacent pools next to the book/.rpk).
+        let primary_pool_dir = self.tier2_assets_dir();
+        let mut candidate_pools: Vec<PathBuf> = vec![primary_pool_dir.clone()];
+        for adj in adjacent_pools {
+            if !candidate_pools.contains(&adj) {
+                candidate_pools.push(adj);
+            }
+        }
+        for (idx, pool_dir) in candidate_pools.iter().enumerate() {
+            if !pool_dir.join("asset_index.json").is_file() {
+                continue;
+            }
+            if let Ok(pool) = GlobalAssetPool::open(pool_dir) {
+                if let Ok(Some(blob)) = pool.get_asset(&norm_sha) {
+                    if idx > 0 {
+                        // Mirror adjacent hit into primary Tier 2 pool for permanent offline access.
+                        let _ = self.store_tier2_blob_in_primary_pool(
+                            &norm_sha,
+                            &blob.mime_type,
+                            fallback_kind.unwrap_or(AssetKind::FigureImage),
+                            &blob.bytes,
+                        );
+                    }
+                    return Ok(FetchedTier2Asset {
+                        sha256: norm_sha,
+                        mime_type: blob.mime_type,
+                        byte_len: blob.bytes.len() as u64,
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(&blob.bytes),
+                        source_tier: "local-tier2-pool".to_owned(),
+                    });
+                }
+            }
+        }
+
+        let mut errors: Vec<String> = Vec::new();
+        let parsed_peers: Vec<SocketAddr> = peers.iter().filter_map(|s| s.parse().ok()).collect();
+        let mirror_roots = self.collect_curator_mirror_roots(extra_mirror_urls);
+
+        // 2. BitTorrent v2 P2P attempt (`btmh:1220<asset_sha256>`).
+        let can_try_bt2 = !parsed_peers.is_empty() || !self.loopback_mode;
+        if can_try_bt2 {
+            if let Some(magnet) = build_v2_magnet_uri(&norm_sha, None, &[]) {
+                let p2p_timeout = if mirror_roots.is_empty() {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(6)
+                };
+                let job_tag = format!("tier2-{}", JOB_SEQ.fetch_add(1, Ordering::SeqCst));
+                match self.download_via_magnet_uri(
+                    &magnet,
+                    &parsed_peers,
+                    Some(&norm_sha),
+                    fallback_mime.map(ext_for_asset_mime).unwrap_or(""),
+                    &job_tag,
+                    p2p_timeout,
+                ) {
+                    Ok(bytes) => {
+                        match self.verify_and_cache_tier2_blob(
+                            &norm_sha,
+                            expected_len,
+                            fallback_mime,
+                            fallback_kind,
+                            &bytes,
+                            "tier2-bt2-p2p",
+                        ) {
+                            Ok(asset) => return Ok(asset),
+                            Err(err) => errors.push(format!("bt2-verify: {err}")),
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(format!("bt2: {err}"));
+                    }
+                }
+            }
+        }
+
+        // 3. Curator & explicit HTTP(S)/Tor mirrors (fail-closed under I2P SAM).
+        if !mirror_roots.is_empty() || !extra_mirror_urls.is_empty() {
+            match self.resolve_http_proxy_policy() {
+                Ok(socks5_proxy) => {
+                    let shard = &norm_sha[0..2];
+                    let exts = ext_candidates_for_mime(fallback_mime);
+                    let mut candidate_urls: Vec<String> = Vec::new();
+
+                    // Direct blob URLs explicitly passed by caller (containing the asset digest).
+                    for raw in extra_mirror_urls {
+                        let clean = raw.trim();
+                        if (clean.starts_with("http://") || clean.starts_with("https://"))
+                            && clean.to_ascii_lowercase().contains(&norm_sha)
+                            && !candidate_urls.iter().any(|u| u == clean)
+                        {
+                            candidate_urls.push(clean.to_owned());
+                        }
+                    }
+
+                    for root in &mirror_roots {
+                        let base = root.trim_end_matches('/');
+                        for ext in &exts {
+                            for rel in [
+                                format!("tier2_assets/assets/{shard}/{norm_sha}.{ext}"),
+                                format!("assets/{shard}/{norm_sha}.{ext}"),
+                                format!("assets/{norm_sha}.{ext}"),
+                                format!("tier2_assets/{norm_sha}.{ext}"),
+                            ] {
+                                let url = format!("{base}/{rel}");
+                                if !candidate_urls.iter().any(|u| u == &url) {
+                                    candidate_urls.push(url);
+                                }
+                            }
+                        }
+                        let bare = format!("{base}/assets/{norm_sha}");
+                        if !candidate_urls.iter().any(|u| u == &bare) {
+                            candidate_urls.push(bare);
+                        }
+                    }
+
+                    let max_bytes = expected_len
+                        .map(|l| (l as usize).saturating_add(1024).min(MAX_TIER2_ASSET_BYTES))
+                        .unwrap_or(MAX_TIER2_ASSET_BYTES);
+
+                    for url in candidate_urls {
+                        match fetch_url_bytes(
+                            &url,
+                            socks5_proxy.as_deref(),
+                            Duration::from_secs(15),
+                            max_bytes,
+                            Some("image/*,application/octet-stream"),
+                        ) {
+                            Ok(bytes) => {
+                                match self.verify_and_cache_tier2_blob(
+                                    &norm_sha,
+                                    expected_len,
+                                    fallback_mime,
+                                    fallback_kind,
+                                    &bytes,
+                                    "tier2-http-mirror",
+                                ) {
+                                    Ok(asset) => return Ok(asset),
+                                    Err(err) => {
+                                        warn!(
+                                            url = %url,
+                                            sha256 = %norm_sha,
+                                            %err,
+                                            "rejected invalid or tampered Tier 2 asset from mirror"
+                                        );
+                                        errors.push(format!("mirror({url})-verify: {err}"));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                errors.push(format!("mirror({url}): {err}"));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    errors.push(err.to_string());
+                }
+            }
+        }
+
+        Err(ReaderCoreError::DownloadFailed(format!(
+            "could not fetch verified Tier 2 asset '{norm_sha}' ({})",
+            if errors.is_empty() {
+                "no local Tier 2 pool, P2P peers, or curator mirrors configured".to_owned()
+            } else {
+                errors.into_iter().take(4).collect::<Vec<_>>().join("; ")
+            }
+        )))
+    }
+
+    /// Fetches and caches a single Tier 3 original scan facsimile page (`1`-indexed `facsimile_page`)
+    /// for a low-OCR page break clicked inside `ReaderModal`.
+    ///
+    /// Resolution cascade:
+    /// 1. Local Tier 3 facsimile cache (`<data_dir>/tier3_facsimiles/<book_key>/`) & local `GlobalAssetPool`.
+    /// 2. Pinned single-page facsimile image (`FacsimilePageRef.facsimile_asset_sha256`) via
+    ///    Tier 2/Tier 3 curator mirrors & BT v2 (strictly SHA-256 verified).
+    /// 3. Local library shelf match for `provenance.source_sha256` or `provenance.tier3_facsimile_infohash`
+    ///    (extracting the exact page from a CBZ or serving the PDF for PDF.js at `page_number`).
+    /// 4. Curator HTTP(S)/Tor Tier 3 page mirror (`tier3_facsimiles/<source_id>/page-<N>.{png,jpg,webp,pdf}`).
+    /// 5. Live BitTorrent v2/v1 swarm download of `provenance.tier3_facsimile_infohash` (CBZ/PDF/image).
+    pub fn fetch_tier3_facsimile_page(
+        &self,
+        book_file_sha256: Option<&str>,
+        rpk_path: Option<&Path>,
+        edition_id: Option<&str>,
+        facsimile_page: u32,
+        peers: &[String],
+        extra_mirror_urls: &[String],
+    ) -> Result<FetchedFacsimilePage, ReaderCoreError> {
+        if facsimile_page == 0 {
+            return Err(ReaderCoreError::InvalidRequest(
+                "facsimile_page must be >= 1 (1-indexed)".into(),
+            ));
+        }
+
+        let (book, _book_path) =
+            self.load_canonical_book_context(book_file_sha256, rpk_path, edition_id)?;
+        let fallback_ref = book
+            .facsimile_fallbacks
+            .iter()
+            .find(|f| f.page_number == facsimile_page);
+        let print_label = fallback_ref.and_then(|f| f.print_label.clone());
+        let confidence = fallback_ref.map(|f| f.confidence);
+        let reason = fallback_ref
+            .map(|f| f.reason.clone())
+            .filter(|s| !s.trim().is_empty());
+        let pinned_page_sha = fallback_ref
+            .and_then(|f| f.facsimile_asset_sha256.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let book_cache_key = book
+            .provenance
+            .source_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| sanitize_export_stem(&book.edition_id));
+        let book_t3_dir = self.tier3_facsimiles_dir().join(&book_cache_key);
+
+        // 1. Local Tier 3 facsimile cache hit (single page image OR cached CBZ/PDF container).
+        if book_t3_dir.is_dir() {
+            for ext in ["png", "jpg", "webp", "gif", "svg", "pdf"] {
+                let page_file = book_t3_dir.join(format!("page_{facsimile_page}.{ext}"));
+                if page_file.is_file() {
+                    if let Ok(bytes) = fs::read(&page_file) {
+                        if verify_optional_sha256(&bytes, pinned_page_sha.as_deref()).is_ok() {
+                            return build_facsimile_page_response(
+                                facsimile_page,
+                                print_label,
+                                confidence,
+                                reason,
+                                &bytes,
+                                "local-tier3-cache",
+                            );
+                        }
+                    }
+                }
+            }
+            let cached_cbz = book_t3_dir.join("source.cbz");
+            if cached_cbz.is_file() {
+                if let Ok(bytes) = fs::read(&cached_cbz) {
+                    if let Ok(page) = read_cbz_page_bytes(&bytes, (facsimile_page - 1) as usize) {
+                        return Ok(FetchedFacsimilePage {
+                            page_number: facsimile_page,
+                            print_label,
+                            confidence,
+                            reason,
+                            kind: "image".to_owned(),
+                            mime_type: page.mime_type,
+                            byte_len: base64::engine::general_purpose::STANDARD
+                                .decode(&page.data_base64)
+                                .map(|b| b.len() as u64)
+                                .unwrap_or(0),
+                            data_base64: page.data_base64,
+                            source_tier: "local-tier3-cache".to_owned(),
+                        });
+                    }
+                }
+            }
+            let cached_pdf = book_t3_dir.join("source.pdf");
+            if cached_pdf.is_file() {
+                if let Ok(bytes) = fs::read(&cached_pdf) {
+                    if bytes.starts_with(b"%PDF-") {
+                        return Ok(FetchedFacsimilePage {
+                            page_number: facsimile_page,
+                            print_label,
+                            confidence,
+                            reason,
+                            kind: "pdf".to_owned(),
+                            mime_type: "application/pdf".to_owned(),
+                            byte_len: bytes.len() as u64,
+                            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                            source_tier: "local-tier3-cache".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut errors: Vec<String> = Vec::new();
+        let mirror_roots = self.collect_curator_mirror_roots(extra_mirror_urls);
+
+        // 2. Pinned single-page facsimile asset (`FacsimilePageRef.facsimile_asset_sha256`).
+        if let Some(ref page_sha) = pinned_page_sha {
+            // 2a. Reuse Tier 2 pipeline (local GlobalAssetPool -> BT v2 -> `/tier2_assets/...` & `/assets/...`).
+            match self.fetch_tier2_asset(
+                page_sha,
+                book_file_sha256,
+                rpk_path,
+                edition_id,
+                peers,
+                extra_mirror_urls,
+            ) {
+                Ok(asset) => {
+                    let kind = if asset.mime_type == "application/pdf" {
+                        "pdf"
+                    } else {
+                        "image"
+                    };
+                    let tier = if asset.source_tier == "local-tier2-pool" {
+                        "local-tier3-cache"
+                    } else {
+                        "tier3-page-asset"
+                    };
+                    return Ok(FetchedFacsimilePage {
+                        page_number: facsimile_page,
+                        print_label,
+                        confidence,
+                        reason,
+                        kind: kind.to_owned(),
+                        mime_type: asset.mime_type,
+                        data_base64: asset.data_base64,
+                        byte_len: asset.byte_len,
+                        source_tier: tier.to_owned(),
+                    });
+                }
+                Err(err) => {
+                    errors.push(format!("page-asset: {err}"));
+                }
+            }
+
+            // 2b. Probe dedicated `/tier3_facsimiles/` mirror paths for this content-addressed scan blob.
+            if !mirror_roots.is_empty() {
+                match self.resolve_http_proxy_policy() {
+                    Ok(socks5_proxy) => {
+                        let shard = &page_sha[0..2];
+                        let mut urls: Vec<String> = Vec::new();
+                        for root in &mirror_roots {
+                            let base = root.trim_end_matches('/');
+                            for ext in ["png", "jpg", "webp", "pdf"] {
+                                for rel in [
+                                    format!("tier3_facsimiles/assets/{shard}/{page_sha}.{ext}"),
+                                    format!("tier3_facsimiles/{shard}/{page_sha}.{ext}"),
+                                    format!("tier3_facsimiles/{page_sha}.{ext}"),
+                                ] {
+                                    let url = format!("{base}/{rel}");
+                                    if !urls.iter().any(|u| u == &url) {
+                                        urls.push(url);
+                                    }
+                                }
+                            }
+                        }
+                        for url in urls {
+                            if let Ok(bytes) = fetch_url_bytes(
+                                &url,
+                                socks5_proxy.as_deref(),
+                                Duration::from_secs(20),
+                                MAX_TIER3_FACSIMILE_BYTES,
+                                Some("image/*,application/pdf,application/octet-stream"),
+                            ) {
+                                if verify_optional_sha256(&bytes, Some(page_sha)).is_ok() {
+                                    let (mime, kind) = infer_asset_mime_and_kind(
+                                        &bytes,
+                                        None,
+                                        Some(AssetKind::Other),
+                                    );
+                                    let ext = ext_for_asset_mime(&mime);
+                                    let _ = save_cached_tier3_file(
+                                        &book_t3_dir,
+                                        &format!("page_{facsimile_page}.{ext}"),
+                                        &bytes,
+                                    );
+                                    let _ = self.store_tier2_blob_in_primary_pool(
+                                        page_sha, &mime, kind, &bytes,
+                                    );
+                                    return build_facsimile_page_response(
+                                        facsimile_page,
+                                        print_label,
+                                        confidence,
+                                        reason,
+                                        &bytes,
+                                        "tier3-http-mirror",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => errors.push(err.to_string()),
+                }
+            }
+        }
+
+        // 3. Check if the original Tier 3 PDF/CBZ facsimile is already on the user's local library shelf.
+        let source_sha_norm = book
+            .provenance
+            .source_sha256
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64);
+        let t3_ih_norm = book
+            .provenance
+            .tier3_facsimile_infohash
+            .as_deref()
+            .map(normalize_infohash_token)
+            .filter(|s| !s.is_empty());
+
+        let shelf_match = self.list_local_library().into_iter().find(|entry| {
+            source_sha_norm
+                .as_deref()
+                .is_some_and(|s| entry.file_sha256.eq_ignore_ascii_case(s))
+                || t3_ih_norm.as_deref().is_some_and(|ih| {
+                    entry
+                        .v2_infohash
+                        .as_deref()
+                        .is_some_and(|v| normalize_infohash_token(v) == ih)
+                        || entry
+                            .bt2_merkle_root
+                            .as_deref()
+                            .is_some_and(|v| normalize_infohash_token(v) == ih)
+                })
+        });
+        if let Some(entry) = shelf_match {
+            if entry.file_path.is_file() {
+                if let Ok(bytes) = fs::read(&entry.file_path) {
+                    if let Ok(resp) = extract_facsimile_from_container_bytes(
+                        &bytes,
+                        facsimile_page,
+                        print_label.clone(),
+                        confidence,
+                        reason.clone(),
+                        "local-library-facsimile",
+                        None,
+                    ) {
+                        return Ok(resp);
+                    }
+                }
+            }
+        }
+
+        // 4. Curator HTTP(S)/Tor Tier 3 page mirror (`tier3_facsimiles/<source_id>/page-<N>.<ext>`).
+        if !mirror_roots.is_empty() {
+            match self.resolve_http_proxy_policy() {
+                Ok(socks5_proxy) => {
+                    let mut source_ids: Vec<String> = Vec::new();
+                    if let Some(ref s) = source_sha_norm {
+                        source_ids.push(s.clone());
+                    }
+                    if let Some(ref ih) = t3_ih_norm {
+                        if !source_ids.iter().any(|x| x == ih) {
+                            source_ids.push(ih.clone());
+                        }
+                    }
+                    let ed_key = sanitize_export_stem(&book.edition_id);
+                    if !source_ids.iter().any(|x| x == &ed_key) {
+                        source_ids.push(ed_key);
+                    }
+
+                    for root in &mirror_roots {
+                        let base = root.trim_end_matches('/');
+                        for sid in &source_ids {
+                            for name in [
+                                format!("page-{facsimile_page}"),
+                                format!("page_{facsimile_page}"),
+                            ] {
+                                for ext in ["png", "jpg", "webp", "pdf"] {
+                                    let url = format!("{base}/tier3_facsimiles/{sid}/{name}.{ext}");
+                                    if let Ok(bytes) = fetch_url_bytes(
+                                        &url,
+                                        socks5_proxy.as_deref(),
+                                        Duration::from_secs(15),
+                                        MAX_TIER3_FACSIMILE_BYTES,
+                                        Some("image/*,application/pdf"),
+                                    ) {
+                                        // Never downgrade a pinned page SHA-256 to unverified bytes.
+                                        if verify_optional_sha256(&bytes, pinned_page_sha.as_deref())
+                                            .is_err()
+                                        {
+                                            warn!(
+                                                url = %url,
+                                                page = facsimile_page,
+                                                "rejected tampered Tier 3 facsimile page from mirror"
+                                            );
+                                            continue;
+                                        }
+                                        if let Ok(resp) = build_facsimile_page_response(
+                                            facsimile_page,
+                                            print_label.clone(),
+                                            confidence,
+                                            reason.clone(),
+                                            &bytes,
+                                            "tier3-http-mirror",
+                                        ) {
+                                            let save_ext = ext_for_asset_mime(&resp.mime_type);
+                                            let _ = save_cached_tier3_file(
+                                                &book_t3_dir,
+                                                &format!("page_{facsimile_page}.{save_ext}"),
+                                                &bytes,
+                                            );
+                                            return Ok(resp);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => errors.push(err.to_string()),
+            }
+        }
+
+        // 5. Live BitTorrent v2/v1 Tier 3 original facsimile container (`provenance.tier3_facsimile_infohash`).
+        let parsed_peers: Vec<SocketAddr> = peers.iter().filter_map(|s| s.parse().ok()).collect();
+        if let Some(ref raw_ih) = book.provenance.tier3_facsimile_infohash {
+            let can_try_bt = !parsed_peers.is_empty() || !self.loopback_mode;
+            if can_try_bt {
+                let magnet = build_v2_magnet_uri(raw_ih, None, &[])
+                    .or_else(|| build_v1_magnet_uri(raw_ih, None, &[]));
+                if let Some(magnet_uri) = magnet {
+                    let job_tag = format!("tier3-{}", JOB_SEQ.fetch_add(1, Ordering::SeqCst));
+                    match self.download_via_magnet_uri(
+                        &magnet_uri,
+                        &parsed_peers,
+                        None,
+                        &book.provenance.source_format,
+                        &job_tag,
+                        Duration::from_secs(20),
+                    ) {
+                        Ok(bytes) => {
+                            let tier = if bytes.starts_with(b"PK\x03\x04") {
+                                "tier3-cbz-p2p"
+                            } else if bytes.starts_with(b"%PDF-") {
+                                "tier3-pdf-p2p"
+                            } else {
+                                "tier3-image-p2p"
+                            };
+                            match extract_facsimile_from_container_bytes(
+                                &bytes,
+                                facsimile_page,
+                                print_label,
+                                confidence,
+                                reason,
+                                tier,
+                                Some(&book_t3_dir),
+                            ) {
+                                Ok(resp) => return Ok(resp),
+                                Err(err) => errors.push(format!("bt-facsimile-parse: {err}")),
+                            }
+                        }
+                        Err(err) => errors.push(format!("bt-facsimile: {err}")),
+                    }
+                }
+            }
+        }
+
+        Err(ReaderCoreError::DownloadFailed(format!(
+            "Tier 3 original scan for page {facsimile_page} is not available locally or from any reachable peer/mirror ({})",
+            if errors.is_empty() {
+                "no facsimile_asset_sha256 or tier3_facsimile_infohash source found".to_owned()
+            } else {
+                errors.into_iter().take(4).collect::<Vec<_>>().join("; ")
+            }
+        )))
+    }
+
+    fn load_canonical_book_context(
+        &self,
+        book_file_sha256: Option<&str>,
+        rpk_path: Option<&Path>,
+        edition_id: Option<&str>,
+    ) -> Result<(CanonicalBook, Option<PathBuf>), ReaderCoreError> {
+        if let (Some(rpk), Some(ed)) = (rpk_path, edition_id) {
+            if !ed.trim().is_empty() {
+                self.maybe_auto_fetch_codec_for_rpk(rpk);
+                let codecs_dir = self.codecs_dir();
+                let cas_dir = self.slicer_cas_dir();
+                let (_, book) = extract_rbk_from_rpk(
+                    rpk,
+                    ed,
+                    &[codecs_dir.as_path()],
+                    Some(cas_dir.as_path()),
+                )?;
+                return Ok((book, Some(rpk.to_path_buf())));
+            }
+        }
+        if let Some(sha) = book_file_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            let entry = self.cache.lock().unwrap().touch(sha)?;
+            let bytes = fs::read(&entry.file_path)?;
+            if !is_rbk_bytes(&bytes) {
+                return Err(ReaderCoreError::InvalidRequest(format!(
+                    "book '{}' is not a canonical .rbk document",
+                    entry.title
+                )));
+            }
+            let book = canonical_ir::decode_rbook(&bytes)?;
+            return Ok((book, Some(entry.file_path)));
+        }
+        Err(ReaderCoreError::InvalidRequest(
+            "must specify either book_file_sha256 or (rpk_path, edition_id)".into(),
+        ))
+    }
+
+    fn collect_curator_mirror_roots(&self, extra_mirror_urls: &[String]) -> Vec<String> {
+        let mut roots: Vec<String> = Vec::new();
+        for raw in extra_mirror_urls {
+            let trimmed = raw.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                let (_, base) = derive_manifest_and_mirror_base(trimmed);
+                push_mirror_root_variants(&mut roots, &base);
+            }
+        }
+        let subs = self.subscriptions.lock().unwrap().subscriptions.clone();
+        for sub in subs.into_iter().filter(|s| s.enabled) {
+            for raw in &sub.mirror_urls {
+                let trimmed = raw.trim();
+                if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    let (_, base) = derive_manifest_and_mirror_base(trimmed);
+                    push_mirror_root_variants(&mut roots, &base);
+                }
+            }
+            if let Some(ref manifest) = sub.latest_manifest {
+                for raw in &manifest.payload.bootstrap_relays {
+                    let trimmed = raw.trim();
+                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                        let (_, base) = derive_manifest_and_mirror_base(trimmed);
+                        push_mirror_root_variants(&mut roots, &base);
+                    }
+                }
+            }
+        }
+        roots
+    }
+
+    fn verify_and_cache_tier2_blob(
+        &self,
+        expected_sha256: &str,
+        expected_len: Option<u64>,
+        fallback_mime: Option<&str>,
+        fallback_kind: Option<AssetKind>,
+        bytes: &[u8],
+        source_tier: &str,
+    ) -> Result<FetchedTier2Asset, ReaderCoreError> {
+        if bytes.is_empty() {
+            return Err(ReaderCoreError::DownloadFailed(
+                "empty Tier 2 asset payload".into(),
+            ));
+        }
+        if let Some(exp_len) = expected_len {
+            if bytes.len() as u64 != exp_len {
+                return Err(ReaderCoreError::DownloadFailed(format!(
+                    "Tier 2 asset byte_len mismatch: expected {exp_len}, got {}",
+                    bytes.len()
+                )));
+            }
+        }
+        let actual_sha = hex::encode(Sha256::digest(bytes));
+        if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+            return Err(ReaderCoreError::DownloadFailed(format!(
+                "Tier 2 asset SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
+            )));
+        }
+
+        let (mime_type, kind) = infer_asset_mime_and_kind(bytes, fallback_mime, fallback_kind);
+        self.store_tier2_blob_in_primary_pool(&actual_sha, &mime_type, kind, bytes)?;
+        Ok(FetchedTier2Asset {
+            sha256: actual_sha,
+            mime_type,
+            byte_len: bytes.len() as u64,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            source_tier: source_tier.to_owned(),
+        })
+    }
+
+    fn store_tier2_blob_in_primary_pool(
+        &self,
+        sha256: &str,
+        mime_type: &str,
+        kind: AssetKind,
+        bytes: &[u8],
+    ) -> Result<(), ReaderCoreError> {
+        let mut pool = GlobalAssetPool::open(self.tier2_assets_dir())?;
+        let extracted = ExtractedAsset {
+            meta: AssetRef {
+                sha256: sha256.to_ascii_lowercase(),
+                mime_type: mime_type.to_owned(),
+                kind,
+                byte_len: bytes.len() as u64,
+                width: None,
+                height: None,
+                original_name: None,
+                font_family_token: None,
+            },
+            bytes: bytes.to_vec(),
+        };
+        pool.put_asset(&extracted)?;
+        pool.flush()?;
+        Ok(())
     }
 
     /// Inspects a locally cached `.cbz` comic/manga/scanned-book archive and returns its
@@ -3857,6 +4799,175 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[derive(Debug)]
+struct EngineCodecHttpFetcher {
+    socks5_proxy: Option<String>,
+    blocked_reason: Option<String>,
+}
+
+impl CodecHttpFetcher for EngineCodecHttpFetcher {
+    fn fetch_url(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        if let Some(ref reason) = self.blocked_reason {
+            return Err(reason.clone());
+        }
+        fetch_url_bytes(
+            url,
+            self.socks5_proxy.as_deref(),
+            Duration::from_secs(60),
+            max_bytes,
+            Some("application/octet-stream"),
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+fn normalize_sha256_hex(raw: &str, field: &str) -> Result<String, ReaderCoreError> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "{field} must be a 64-character hex SHA-256 digest"
+        )));
+    }
+    Ok(clean)
+}
+
+fn push_mirror_root_variants(out: &mut Vec<String>, base: &str) {
+    let clean = base.trim().trim_end_matches('/').to_owned();
+    if clean.is_empty() {
+        return;
+    }
+    if !out.iter().any(|u| u == &clean) {
+        out.push(clean.clone());
+    }
+    if let Some(parent) = clean.strip_suffix("/catalog") {
+        if (parent.starts_with("http://") || parent.starts_with("https://"))
+            && parent.len() > "https://".len()
+            && !out.iter().any(|u| u == parent)
+        {
+            out.push(parent.to_owned());
+        }
+    }
+}
+
+fn normalize_infohash_token(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    trimmed
+        .strip_prefix("urn:btmh:1220")
+        .or_else(|| trimmed.strip_prefix("btmh:1220"))
+        .or_else(|| trimmed.strip_prefix("urn:btih:"))
+        .or_else(|| trimmed.strip_prefix("btih:"))
+        .unwrap_or(&trimmed)
+        .to_owned()
+}
+
+fn save_cached_tier3_file(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, ReaderCoreError> {
+    fs::create_dir_all(dir)?;
+    let dest = dir.join(filename);
+    let tmp = dir.join(format!("{filename}.tmp"));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, &dest)?;
+    Ok(dest)
+}
+
+fn build_facsimile_page_response(
+    page_number: u32,
+    print_label: Option<String>,
+    confidence: Option<u8>,
+    reason: Option<String>,
+    bytes: &[u8],
+    source_tier: &str,
+) -> Result<FetchedFacsimilePage, ReaderCoreError> {
+    if bytes.is_empty() {
+        return Err(ReaderCoreError::DownloadFailed(
+            "empty Tier 3 facsimile payload".into(),
+        ));
+    }
+    let (mime_type, _) =
+        infer_asset_mime_and_kind(bytes, None, Some(AssetKind::Other));
+    let kind = if mime_type == "application/pdf" {
+        "pdf"
+    } else if mime_type.starts_with("image/") {
+        "image"
+    } else {
+        return Err(ReaderCoreError::DownloadFailed(format!(
+            "unrecognized Tier 3 facsimile content type '{mime_type}'"
+        )));
+    };
+    Ok(FetchedFacsimilePage {
+        page_number,
+        print_label,
+        confidence,
+        reason,
+        kind: kind.to_owned(),
+        mime_type,
+        byte_len: bytes.len() as u64,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        source_tier: source_tier.to_owned(),
+    })
+}
+
+fn extract_facsimile_from_container_bytes(
+    bytes: &[u8],
+    page_number: u32,
+    print_label: Option<String>,
+    confidence: Option<u8>,
+    reason: Option<String>,
+    source_tier: &str,
+    cache_dir: Option<&Path>,
+) -> Result<FetchedFacsimilePage, ReaderCoreError> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        if let Some(dir) = cache_dir {
+            let _ = save_cached_tier3_file(dir, "source.cbz", bytes);
+        }
+        let page = read_cbz_page_bytes(bytes, (page_number - 1) as usize)?;
+        let decoded_len = base64::engine::general_purpose::STANDARD
+            .decode(&page.data_base64)
+            .map(|b| b.len() as u64)
+            .unwrap_or(0);
+        return Ok(FetchedFacsimilePage {
+            page_number,
+            print_label,
+            confidence,
+            reason,
+            kind: "image".to_owned(),
+            mime_type: page.mime_type,
+            data_base64: page.data_base64,
+            byte_len: decoded_len,
+            source_tier: source_tier.to_owned(),
+        });
+    }
+    if bytes.starts_with(b"%PDF-") {
+        if let Some(dir) = cache_dir {
+            let _ = save_cached_tier3_file(dir, "source.pdf", bytes);
+        }
+        return build_facsimile_page_response(
+            page_number,
+            print_label,
+            confidence,
+            reason,
+            bytes,
+            source_tier,
+        );
+    }
+    let resp = build_facsimile_page_response(
+        page_number,
+        print_label,
+        confidence,
+        reason,
+        bytes,
+        source_tier,
+    )?;
+    if let Some(dir) = cache_dir {
+        let ext = ext_for_asset_mime(&resp.mime_type);
+        let _ = save_cached_tier3_file(dir, &format!("page_{page_number}.{ext}"), bytes);
+    }
+    Ok(resp)
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import {
+    ensurePinnedCodec,
     exportRpkBook,
     importRpkBook,
     inspectRpkPack,
@@ -31,6 +32,7 @@
   let loading = $state<boolean>(false);
   let busyKey = $state<string | null>(null);
   let installingCodec = $state<boolean>(false);
+  let fetchingPinnedCodec = $state<boolean>(false);
   let error = $state<string | null>(null);
   let feedback = $state<string | null>(null);
 
@@ -87,6 +89,25 @@
       }
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleFetchPinnedCodec() {
+    const sha = overview?.dict_sha256;
+    if (!sha) return;
+    fetchingPinnedCodec = true;
+    error = null;
+    feedback = null;
+    try {
+      const installed = await ensurePinnedCodec(sha);
+      feedback = `Fetched & verified ${installed.codec_id} (${installed.codec}, ${formatBytes(installed.byte_len)}).`;
+      if (rpkPath.trim()) {
+        overview = await inspectRpkPack(rpkPath.trim());
+      }
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    } finally {
+      fetchingPinnedCodec = false;
     }
   }
 
@@ -251,15 +272,25 @@
             </div>
           </div>
 
-          <div class="action-row" style="align-items: center;">
+          <div class="action-row" style="align-items: center; flex-wrap: wrap;">
             {#if overview.external_codec_installed}
               <span class="tag tag-sage">✓ {t('rpk.codec_ready')}</span>
             {:else}
               <span class="tag tag-amber">⚠ {t('rpk.codec_missing')}</span>
+              {#if overview.dict_sha256}
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  disabled={fetchingPinnedCodec || installingCodec}
+                  onclick={() => void handleFetchPinnedCodec()}
+                >
+                  {fetchingPinnedCodec ? t('rpk.fetching_codec') : t('rpk.fetch_pinned_codec')}
+                </button>
+              {/if}
               <button
                 type="button"
-                class="btn btn-primary btn-sm"
-                disabled={installingCodec}
+                class="btn btn-secondary btn-sm"
+                disabled={installingCodec || fetchingPinnedCodec}
                 onclick={() => void handleInstallCodec()}
               >
                 {t('rpk.install_codec')}

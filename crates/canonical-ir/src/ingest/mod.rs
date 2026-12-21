@@ -57,6 +57,18 @@ pub fn ingest_book_bytes(
     title_hint: &str,
 ) -> Result<IngestedCanonicalBook, CanonicalError> {
     let fmt = format_hint.trim().trim_start_matches('.').to_ascii_lowercase();
+    if fmt == "rbk"
+        || fmt == "rbook"
+        || (bytes.len() >= crate::model::RBOOK_MAGIC.len()
+            && &bytes[..crate::model::RBOOK_MAGIC.len()] == crate::model::RBOOK_MAGIC)
+    {
+        let book = crate::cbor::decode_rbook(bytes)?;
+        return Ok(IngestedCanonicalBook {
+            book,
+            assets: vec![],
+            warnings: vec![],
+        });
+    }
     match fmt.as_str() {
         "epub" => epub::ingest_epub_bytes(bytes, title_hint),
         "fb2" | "fb2.zip" => fb2::ingest_fb2_bytes(bytes, title_hint),

@@ -394,6 +394,16 @@ export const en = {
   'rpk.stats_books': '{count} books ({deltas} deltas)',
   'rpk.stats_frames': '{count} frames',
   'rpk.empty_filter': 'No books match your filter.',
+  'rpk.fetch_pinned_codec': 'Fetch Pinned Codec (P2P / Mirror)',
+  'rpk.fetching_codec': 'Fetching & verifying codec…',
+  'modal.reader.fetching_asset': 'Fetching verified Tier 2 asset…',
+  'modal.reader.asset_fetched': 'Loaded verified Tier 2 asset ({size}, {source})',
+  'modal.reader.asset_fetch_error': 'Could not fetch Tier 2 asset: {error}',
+  'modal.reader.facsimile_title': 'Tier 3 Original Scan — Page {page}',
+  'modal.reader.fetching_facsimile': 'Fetching original Tier 3 scan for page {page}…',
+  'modal.reader.facsimile_error': 'Could not load Tier 3 original scan: {error}',
+  'modal.reader.facsimile_confidence': 'OCR confidence: {confidence}%',
+  'modal.reader.facsimile_close': 'Close Scan',
 } as const;
 
 export type MessageKey = keyof typeof en;

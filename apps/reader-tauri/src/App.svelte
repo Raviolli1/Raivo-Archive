@@ -301,7 +301,7 @@
   );
 
   const versionTooltip = $derived.by(() => {
-    const version = status?.app_version ?? '0.10.0';
+    const version = status?.app_version ?? '0.11.0';
     if (checkingUpdates) return t('version.tooltip.checking', { version });
     if (updateInfo?.update_available) {
       return t('version.tooltip.available', { version, tag: updateInfo.latest_tag });
@@ -1678,14 +1678,14 @@
             {:else if updateInfo?.update_available}
               {t('version.update_available', { tag: updateInfo.latest_tag })}
             {:else}
-              v{status?.app_version ?? '0.10.0'}
+              v{status?.app_version ?? '0.11.0'}
             {/if}
           </button>
 
           {#if showUpdatePopover}
             <div class="version-popover" role="dialog" aria-label={t('version.panel_title')}>
               <div class="version-popover-head">
-                <strong>{t('app.name')} v{status?.app_version ?? '0.10.0'}</strong>
+                <strong>{t('app.name')} v{status?.app_version ?? '0.11.0'}</strong>
                 {#if updateInfo?.update_available}
                   <span class="tag tag-accent">{t('version.update_available', { tag: updateInfo.latest_tag })}</span>
                 {:else if updateInfo}
@@ -3342,7 +3342,7 @@
             <h2 style="margin: 0;">{t('version.panel_title')}</h2>
           </div>
           <div class="meta-line">
-            <span class="mono">v{status?.app_version ?? '0.10.0'}</span>
+            <span class="mono">v{status?.app_version ?? '0.11.0'}</span>
             {#if updateInfo?.update_available}
               <span class="tag tag-accent">{t('version.update_available', { tag: updateInfo.latest_tag })}</span>
             {:else if updateInfo}
@@ -3403,7 +3403,7 @@
   <footer class="footer-bar">
     <div class="footer-inner">
       <span>
-        {t('app.name')} v{status?.app_version ?? '0.10.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
+        {t('app.name')} v{status?.app_version ?? '0.11.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
       </span>
       <span>
         {t('footer.zero_servers', { port: status?.listen_port ?? '—' })}

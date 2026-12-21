@@ -18,11 +18,12 @@ members = [
     "tools/search-index",
     "tools/curator-cli",
     "tools/library-pin",
+    "tools/ocr-worker",
     "apps/reader-tauri/src-tauri",
 ]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 license-file = "LICENSE"
 
