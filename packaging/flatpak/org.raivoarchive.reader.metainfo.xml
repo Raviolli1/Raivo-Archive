@@ -31,6 +31,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.13.0" date="2026-12-21">
+      <description>
+        <p>Offline KaTeX math typesetting for LaTeX &amp; Typst STEM formulas in ReaderModal (zero network calls, WOFF2-only bundled fonts), in-book Unicode diacritic-insensitive full-text search (Ctrl/Cmd+F), 4-color passage highlights &amp; annotations with Markdown/JSON export, Library card reading-progress bars &amp; note badges, and full-window drag-and-drop plus cross-platform OS file associations for .rbk, .rpk, .epub, .pdf, .fb2, .cbz, .zdict, and .rnlm.</p>
+      </description>
+    </release>
     <release version="0.12.0" date="2026-12-21">
       <description>
         <p>Opt-in .rpk Solid Pack distillation &amp; Stage A ZstdDict codec pinning in Publisher Studio, curator-cli, and the Public-Domain Starter Catalog workflow, plus zero-backend 1-piece HTTP Range (206 Partial Content) .rpk streaming for day-one instant canonical .rbk reading.</p>

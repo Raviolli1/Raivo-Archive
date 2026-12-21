@@ -17,13 +17,21 @@
 
   interface Props {
     initialPath?: string;
+    refreshNonce?: number;
     locale?: UiLocaleCode;
     onclose: () => void;
     onopenbook: (rpkPath: string, entry: RpkBookSummary) => void;
     onimported: (book: CachedBookEntry) => void;
   }
 
-  let { initialPath = '', locale = 'en', onclose, onopenbook, onimported }: Props = $props();
+  let {
+    initialPath = '',
+    refreshNonce = 0,
+    locale = 'en',
+    onclose,
+    onopenbook,
+    onimported,
+  }: Props = $props();
   const t = $derived(createTranslator(locale));
 
   let rpkPath = $state<string>('');
@@ -181,11 +189,21 @@
     }
   }
 
+  let lastInspectedKey = '';
+
+  $effect(() => {
+    const target = initialPath.trim();
+    const nonce = refreshNonce;
+    const effective = target || rpkPath.trim();
+    if (!effective) return;
+    const key = `${effective}::${nonce}`;
+    if (key === lastInspectedKey) return;
+    lastInspectedKey = key;
+    void runInspect(effective);
+  });
+
   onMount(() => {
     window.addEventListener('keydown', handleKeydown);
-    if (initialPath.trim()) {
-      void runInspect(initialPath);
-    }
   });
 
   onDestroy(() => {

@@ -1,7 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type {
   AppStatusSnapshot,
+  BookAnnotation,
   CachedBookEntry,
   CatalogDocument,
   ComicPagePayload,
@@ -12,6 +14,7 @@ import type {
   CuratorSyncSummary,
   DiscoveredCurator,
   DownloadJob,
+  ExportedAnnotationsResult,
   ExportedBookFile,
   FederatedSearchResponse,
   FetchedFacsimilePage,
@@ -37,6 +40,7 @@ import type {
   ReadingProgress,
   RpkPackOverview,
   SampleBootstrapResult,
+  SaveAnnotationRequest,
   StarterCatalogInfo,
   StorageLocationUpdate,
   SwarmTrackerImportReport,
@@ -77,6 +81,8 @@ let previewSettings: ReaderSettings = {
 
 let previewWifi: WifiSyncStatus | null = null;
 const previewProgress = new Map<string, ReadingProgress>();
+const previewAnnotations = new Map<string, BookAnnotation[]>();
+let previewAnnotationSeq = 1;
 let previewCurators: CuratorSubscription[] = [
   {
     alias: 'Sample Science & Math',
@@ -631,10 +637,10 @@ export async function openEpubBook(fileSha256: string): Promise<ParsedEpubBook> 
         index: 1,
         id: 'ch2',
         href: 'OEBPS/ch2.xhtml',
-        title: 'Book I: Postulates',
+        title: 'Book I: Postulates & Proposition 47',
         body_html:
-          '<h1>Book I: Postulates</h1><p>Let the following be postulated: to draw a straight line from any point to any point; and to describe a circle with any centre and distance.</p>',
-        word_count: 30,
+          '<h1>Book I: Postulates &amp; Proposition 47</h1><p>Let the following be postulated: to draw a straight line from any point to any point; and to describe a circle of radius <span class="rbook-math-inline" data-math-syntax="latex">r &gt; 0</span> with any centre <span class="rbook-math-inline" data-math-syntax="latex">(x_0, y_0) \\in \\R^2</span>.</p><div class="rbook-math-block" data-math-syntax="latex">a^2 + b^2 = c^2 \\quad \\Longleftrightarrow \\quad \\int_0^{\\pi} \\sin(x)\\dd x = 2<span class="rbook-math-label">(I.47)</span></div><p>In Typst notation, the harmonic series satisfies <span class="rbook-math-inline" data-math-syntax="typst">sum_(n=1)^oo frac(1, n^2) = pi^2 / 6</span>.</p>',
+        word_count: 48,
       },
     ],
   };
@@ -682,15 +688,201 @@ export async function saveReadingProgress(progress: ReadingProgress): Promise<Re
   if (isTauriRuntime()) {
     return invoke<ReadingProgress>('save_reading_progress', { progress });
   }
-  previewProgress.set(progress.file_sha256, progress);
-  return progress;
+  const key = progress.file_sha256.toLowerCase();
+  const clampedScroll = Number.isFinite(progress.scroll_ratio)
+    ? Math.max(0, Math.min(1, progress.scroll_ratio))
+    : 0;
+  let pct = progress.progress_percent ?? null;
+  if (pct === null || !Number.isFinite(pct)) {
+    if (progress.total_pages && progress.total_pages > 0) {
+      pct = Math.max(0, Math.min(100, (Math.min(progress.pdf_page, progress.total_pages) / progress.total_pages) * 100));
+    } else if (progress.total_chapters && progress.total_chapters > 0) {
+      const ch = Math.min(progress.chapter_index, Math.max(0, progress.total_chapters - 1));
+      pct = Math.max(0, Math.min(100, ((ch + clampedScroll) / progress.total_chapters) * 100));
+    }
+  }
+  const saved: ReadingProgress = {
+    ...progress,
+    file_sha256: key,
+    scroll_ratio: clampedScroll,
+    progress_percent: pct,
+    updated_at: Math.floor(Date.now() / 1000),
+  };
+  previewProgress.set(key, saved);
+  return saved;
 }
 
 export async function getReadingProgress(fileSha256: string): Promise<ReadingProgress | null> {
   if (isTauriRuntime()) {
     return invoke<ReadingProgress | null>('get_reading_progress', { fileSha256 });
   }
-  return previewProgress.get(fileSha256) ?? null;
+  return previewProgress.get(fileSha256.toLowerCase()) ?? null;
+}
+
+export async function listReadingProgress(): Promise<Record<string, ReadingProgress>> {
+  if (isTauriRuntime()) {
+    return invoke<Record<string, ReadingProgress>>('list_reading_progress');
+  }
+  const out: Record<string, ReadingProgress> = {};
+  for (const [k, v] of previewProgress.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
+
+export async function listBookAnnotations(fileSha256: string): Promise<BookAnnotation[]> {
+  if (isTauriRuntime()) {
+    return invoke<BookAnnotation[]>('list_book_annotations', { fileSha256 });
+  }
+  return [...(previewAnnotations.get(fileSha256.toLowerCase()) ?? [])];
+}
+
+export async function listAnnotationCounts(): Promise<Record<string, number>> {
+  if (isTauriRuntime()) {
+    return invoke<Record<string, number>>('list_annotation_counts');
+  }
+  const out: Record<string, number> = {};
+  for (const [k, list] of previewAnnotations.entries()) {
+    if (list.length > 0) out[k] = list.length;
+  }
+  return out;
+}
+
+export async function saveBookAnnotation(request: SaveAnnotationRequest): Promise<BookAnnotation> {
+  if (isTauriRuntime()) {
+    return invoke<BookAnnotation>('save_book_annotation', { request });
+  }
+  const key = request.file_sha256.toLowerCase();
+  const list = previewAnnotations.get(key) ?? [];
+  const now = Math.floor(Date.now() / 1000);
+  const existingIdx = request.id ? list.findIndex((a) => a.id === request.id) : -1;
+  let saved: BookAnnotation;
+  if (existingIdx >= 0) {
+    saved = {
+      ...list[existingIdx],
+      color: request.color,
+      note: request.note.trim(),
+      chapter_title: request.chapter_title.trim() || list[existingIdx].chapter_title,
+      updated_at: now,
+    };
+    list[existingIdx] = saved;
+  } else {
+    saved = {
+      id: request.id?.trim() || `ann-preview-${Date.now()}-${previewAnnotationSeq++}`,
+      file_sha256: key,
+      chapter_index: request.chapter_index,
+      chapter_title: request.chapter_title.trim(),
+      quote: request.quote.trim(),
+      prefix_context: request.prefix_context,
+      suffix_context: request.suffix_context,
+      color: request.color,
+      note: request.note.trim(),
+      created_at: now,
+      updated_at: now,
+    };
+    list.push(saved);
+  }
+  list.sort(
+    (a, b) =>
+      a.chapter_index - b.chapter_index ||
+      a.created_at - b.created_at ||
+      a.id.localeCompare(b.id)
+  );
+  previewAnnotations.set(key, list);
+  return saved;
+}
+
+export async function deleteBookAnnotation(
+  fileSha256: string,
+  annotationId: string
+): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('delete_book_annotation', { fileSha256, annotationId });
+  }
+  const key = fileSha256.toLowerCase();
+  const list = previewAnnotations.get(key);
+  if (!list) return false;
+  const next = list.filter((a) => a.id !== annotationId);
+  if (next.length === list.length) return false;
+  if (next.length === 0) previewAnnotations.delete(key);
+  else previewAnnotations.set(key, next);
+  return true;
+}
+
+export async function exportBookAnnotations(
+  fileSha256: string,
+  format: 'md' | 'json',
+  outputPath: string | null = null,
+  titleOverride: string | null = null,
+  authorOverride: string | null = null
+): Promise<ExportedAnnotationsResult> {
+  if (isTauriRuntime()) {
+    return invoke<ExportedAnnotationsResult>('export_book_annotations', {
+      fileSha256,
+      format,
+      outputPath,
+      titleOverride,
+      authorOverride,
+    });
+  }
+  const key = fileSha256.toLowerCase();
+  const book = previewBooks.find((b) => b.file_sha256.toLowerCase() === key);
+  const title = titleOverride?.trim() || book?.title || 'Untitled Book';
+  const author = authorOverride?.trim() || book?.author || null;
+  const annotations = previewAnnotations.get(key) ?? [];
+  let content: string;
+  if (format === 'json') {
+    content =
+      JSON.stringify(
+        {
+          schema_version: 1,
+          exported_at: Math.floor(Date.now() / 1000),
+          file_sha256: key,
+          title,
+          ...(author ? { author } : {}),
+          annotation_count: annotations.length,
+          annotations,
+        },
+        null,
+        2
+      ) + '\n';
+  } else {
+    const lines = [`# ${title} — Reading Notes & Highlights`, ''];
+    if (author) lines.push(`- **Author**: ${author}`);
+    lines.push(`- **SHA-256**: \`${key}\``);
+    lines.push(`- **Highlights**: ${annotations.length}`, '');
+    if (annotations.length === 0) {
+      lines.push('_No highlights or notes saved for this book yet._');
+    } else {
+      let curCh = -1;
+      for (const ann of annotations) {
+        if (ann.chapter_index !== curCh) {
+          curCh = ann.chapter_index;
+          lines.push(`## ${ann.chapter_title || `Chapter ${ann.chapter_index + 1}`}`, '');
+        }
+        for (const qLine of ann.quote.split(/\r?\n/)) {
+          lines.push(`> ${qLine}`);
+        }
+        lines.push('');
+        const colorLabel = ann.color.charAt(0).toUpperCase() + ann.color.slice(1);
+        if (ann.note.trim()) {
+          lines.push(`**Note (${colorLabel}):** ${ann.note.trim()}`, '');
+        } else {
+          lines.push(`_Highlight: ${colorLabel}_`, '');
+        }
+        lines.push('---', '');
+      }
+    }
+    content = lines.join('\n') + '\n';
+  }
+  const safeStem = title.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 64) || 'book';
+  return {
+    format,
+    output_path: outputPath ?? `/Exports/${safeStem}_notes.${format}`,
+    byte_len: new TextEncoder().encode(content).length,
+    annotation_count: annotations.length,
+    content,
+  };
 }
 
 export async function startWifiSync(
@@ -766,6 +958,58 @@ export async function listenDeepLinks(
   return listen<string>('raivo-deep-link', (event) => {
     if (typeof event.payload === 'string' && event.payload.trim()) {
       handler(event.payload.trim());
+    }
+  });
+}
+
+export async function takePendingOpenFiles(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>('take_pending_open_files');
+  }
+  return [];
+}
+
+export async function listenOpenFiles(
+  handler: (paths: string[]) => void
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return listen<string[]>('raivo-open-files', (event) => {
+    if (Array.isArray(event.payload)) {
+      const cleaned = event.payload
+        .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        .map((p) => p.trim());
+      if (cleaned.length > 0) {
+        handler(cleaned);
+      }
+    }
+  });
+}
+
+export type WindowFileDropEvent =
+  | { type: 'enter'; paths: string[] }
+  | { type: 'over' }
+  | { type: 'drop'; paths: string[] }
+  | { type: 'leave' };
+
+export async function listenWindowFileDrop(
+  handler: (ev: WindowFileDropEvent) => void
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const win = getCurrentWebviewWindow();
+  return win.onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === 'enter') {
+      handler({ type: 'enter', paths: payload.paths ?? [] });
+    } else if (payload.type === 'over') {
+      handler({ type: 'over' });
+    } else if (payload.type === 'drop') {
+      handler({ type: 'drop', paths: payload.paths ?? [] });
+    } else {
+      handler({ type: 'leave' });
     }
   });
 }
@@ -1902,6 +2146,8 @@ export async function importRpkBook(
   throw new Error('Importing from local .rpk packs requires the native Tauri v2 app.');
 }
 
+const previewInstalledCodecs: InstalledCodecInfo[] = [];
+
 export async function installCodecArtifact(
   path: string,
   expectedSha256: string | null = null
@@ -1909,14 +2155,41 @@ export async function installCodecArtifact(
   if (isTauriRuntime()) {
     return invoke<InstalledCodecInfo>('install_codec_artifact', { path, expectedSha256 });
   }
-  throw new Error('Installing verified codec artifacts requires the native Tauri v2 app.');
+  const clean = path.trim();
+  const base = clean.split(/[\\/]/).pop() ?? clean;
+  const lower = base.toLowerCase();
+  const isNeural = lower.endsWith('.rnlm');
+  const isZdict = lower.endsWith('.zdict');
+  if (!isNeural && !isZdict) {
+    throw new Error(`Unsupported codec artifact extension: ${base}`);
+  }
+  const codecId = base.replace(/\.(zdict|rnlm)$/i, '') || (isNeural ? 'raivo-neural-v1' : 'raivo-zdict-v1');
+  const sha =
+    expectedSha256?.trim().toLowerCase() ||
+    `${isNeural ? 'b' : 'a'}${Array.from(base)
+      .map((c) => c.charCodeAt(0).toString(16).padStart(2, '0'))
+      .join('')}`.padEnd(64, '0').slice(0, 64);
+  const info: InstalledCodecInfo = {
+    codec_id: codecId,
+    codec: isNeural ? 'neural_ans' : 'zstd_dict',
+    artifact_sha256: sha,
+    byte_len: isNeural ? 12_800_000 : 112_640,
+    cached_path: `/preview/slicer_cas/${sha}.${isNeural ? 'rnlm' : 'zdict'}`,
+  };
+  const idx = previewInstalledCodecs.findIndex((c) => c.artifact_sha256 === sha);
+  if (idx >= 0) {
+    previewInstalledCodecs[idx] = info;
+  } else {
+    previewInstalledCodecs.push(info);
+  }
+  return info;
 }
 
 export async function listInstalledCodecs(): Promise<InstalledCodecInfo[]> {
   if (isTauriRuntime()) {
     return invoke<InstalledCodecInfo[]>('list_installed_codecs');
   }
-  return [];
+  return [...previewInstalledCodecs];
 }
 
 export async function syncPinnedCodecs(): Promise<InstalledCodecInfo[]> {
@@ -2008,7 +2281,7 @@ export async function pickCodecFile(): Promise<string | null> {
 
 export async function pickExportSavePath(
   defaultName: string,
-  format: 'epub' | 'html' | 'rbk'
+  format: 'epub' | 'html' | 'rbk' | 'md' | 'json'
 ): Promise<string | null> {
   if (isTauriRuntime()) {
     return invoke<string | null>('pick_export_save_path', { defaultName, format });

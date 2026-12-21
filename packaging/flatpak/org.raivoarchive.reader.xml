@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-raivo-book">
+    <comment>Raivo Archive Canonical Book</comment>
+    <glob pattern="*.rbk"/>
+    <glob pattern="*.rbook"/>
+    <magic priority="60">
+      <match value="RBK1" type="string" offset="0"/>
+    </magic>
+  </mime-type>
+  <mime-type type="application/x-raivo-pack">
+    <comment>Raivo Archive Seekable Solid Pack</comment>
+    <glob pattern="*.rpk"/>
+    <magic priority="60">
+      <match value="RPK1" type="string" offset="0"/>
+    </magic>
+  </mime-type>
+  <mime-type type="application/x-raivo-zdict">
+    <comment>Raivo Archive Stage A Zstd Dictionary</comment>
+    <glob pattern="*.zdict"/>
+  </mime-type>
+  <mime-type type="application/x-raivo-rnlm">
+    <comment>Raivo Archive Stage B Neural Codec Model</comment>
+    <glob pattern="*.rnlm"/>
+    <magic priority="60">
+      <match value="RNLM" type="string" offset="0"/>
+    </magic>
+  </mime-type>
+</mime-info>

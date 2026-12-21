@@ -10,6 +10,7 @@
 //! - [`WifiSyncServer`]: Local Wi-Fi OPDS 1.2 feed (KOReader, Moon+, PocketBook) + zero-JS
 //!   E-Ink browser portal with optional 6-digit pairing PIN.
 
+pub mod annotations;
 pub mod canonical;
 pub mod config;
 pub mod engine;
@@ -22,6 +23,12 @@ pub mod publisher;
 pub mod seeder;
 pub mod updater;
 pub mod wifi_sync;
+
+pub use annotations::{
+    format_annotations_json, format_annotations_markdown, write_annotations_export_file,
+    AnnotationsStore, BookAnnotation, ExportedAnnotationsResult, HighlightColor,
+    SaveAnnotationRequest,
+};
 
 pub use canonical::{
     canonical_book_to_parsed, extract_rbk_from_rpk, inspect_rpk_pack,

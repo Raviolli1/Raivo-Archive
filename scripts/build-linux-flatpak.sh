@@ -66,6 +66,7 @@ done < <(ldd "$LT_REAL" | awk '/libboost_.*\.so/ { print $3 }')
 
 cp "$REPO_ROOT/packaging/flatpak/org.raivoarchive.reader.yml" "$STAGE_DIR/"
 cp "$REPO_ROOT/packaging/flatpak/org.raivoarchive.reader.desktop" "$STAGE_DIR/"
+cp "$REPO_ROOT/packaging/flatpak/org.raivoarchive.reader.xml" "$STAGE_DIR/"
 cp "$REPO_ROOT/packaging/flatpak/org.raivoarchive.reader.metainfo.xml" "$STAGE_DIR/"
 cp "$REPO_ROOT/apps/reader-tauri/src-tauri/icons/32x32.png" "$STAGE_DIR/icons/"
 cp "$REPO_ROOT/apps/reader-tauri/src-tauri/icons/128x128.png" "$STAGE_DIR/icons/"

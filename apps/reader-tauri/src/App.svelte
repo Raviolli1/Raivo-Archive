@@ -20,8 +20,10 @@
     getStarterCatalogInfo,
     importLocalBook,
     importSwarmTrackerCatalog,
+    installCodecArtifact,
     installLatestUpdate,
     isTauriRuntime,
+    listAnnotationCounts,
     listCurators,
     listLocalLibrary,
     listNostrRelayPresets,
@@ -29,8 +31,11 @@
     listOpdsCatalogs,
     listOpdsPresets,
     listPublishedShards,
+    listReadingProgress,
     listRecommendedCurators,
     listenDeepLinks,
+    listenOpenFiles,
+    listenWindowFileDrop,
     openBookExternal,
     openBooksFolder,
     openReleasePage,
@@ -51,12 +56,20 @@
     subscribeRecommendedCurator,
     syncCurators,
     takePendingDeepLinks,
+    takePendingOpenFiles,
     toggleOpdsCatalog,
     togglePinBook,
     updateNostrRelay,
     updateSettings,
   } from './lib/backend';
+  import {
+    SUPPORTED_DROP_BADGES,
+    partitionDroppedPaths,
+    shouldAutoOpenSingleBook,
+    type ClassifiedDroppedFile,
+  } from './lib/fileIntake';
   import { formatBytes, governanceLabel, shortHash, sourceTierLabel } from './lib/format';
+  import { computeReadingPercent } from './lib/readerTools';
   import {
     SUPPORTED_UI_LOCALES,
     applyDocumentLocale,
@@ -99,6 +112,7 @@
     PublishShardResult,
     PublishedShardProfile,
     ReaderSettings,
+    ReadingProgress,
     RpkBookSummary,
     RpkReaderSource,
     SearchSort,
@@ -115,6 +129,20 @@
   let status = $state<AppStatusSnapshot | null>(null);
   let searchResult = $state<FederatedSearchResponse | null>(null);
   let localBooks = $state<CachedBookEntry[]>([]);
+  let readingProgressMap = $state<Record<string, ReadingProgress>>({});
+  let annotationCountMap = $state<Record<string, number>>({});
+  let localBooksWithMeta = $derived(
+    localBooks.map((book) => {
+      const shaKey = book.file_sha256.toLowerCase();
+      const progress = readingProgressMap[shaKey] ?? null;
+      return {
+        book,
+        progress,
+        progressPct: computeReadingPercent(progress),
+        noteCount: annotationCountMap[shaKey] ?? 0,
+      };
+    })
+  );
   let curators = $state<CuratorSubscription[]>([]);
   let publishedShards = $state<PublishedShardProfile[]>([]);
   let recommendedCurators = $state<DiscoveredCurator[]>([]);
@@ -145,10 +173,15 @@
   let showPublishModal = $state<boolean>(false);
   let showRpkModal = $state<boolean>(false);
   let rpkInitialPath = $state<string>('');
+  let rpkRefreshNonce = $state<number>(0);
   let publishInitialLibrary = $state<boolean>(false);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Drag-and-drop overlay & OS file-association state
+  let dragDropActive = $state<boolean>(false);
+  let dragPreviewFiles = $state<ClassifiedDroppedFile[]>([]);
 
   // Version tooltip & GitHub Releases updater state
   let showUpdatePopover = $state<boolean>(false);
@@ -166,6 +199,8 @@
   let importModalError = $state<string | null>(null);
   let copiedInviteAlias = $state<string | null>(null);
   let unlistenDeepLinks: (() => void) | null = null;
+  let unlistenOpenFiles: (() => void) | null = null;
+  let unlistenFileDrop: (() => void) | null = null;
 
   // Custom OPDS library form
   let newOpdsAlias = $state<string>('');
@@ -585,25 +620,55 @@
     offlineSqlitePath = s.offline_sqlite_path ?? '';
   }
 
+  async function refreshReadingMetadata() {
+    try {
+      const [progressMap, noteCounts] = await Promise.all([
+        listReadingProgress(),
+        listAnnotationCounts(),
+      ]);
+      readingProgressMap = progressMap;
+      annotationCountMap = noteCounts;
+    } catch {
+      // Non-fatal UI refresh failure
+    }
+  }
+
   async function refreshAll() {
     try {
-      const [st, books, curs, pubShards, recs, opdsList, presets, nRelays, nPresets, nId, starter] =
-        await Promise.all([
-          getAppStatus(),
-          listLocalLibrary(),
-          listCurators(),
-          listPublishedShards(),
-          listRecommendedCurators(),
-          listOpdsCatalogs(),
-          listOpdsPresets(),
-          listNostrRelays(),
-          listNostrRelayPresets(),
-          getNostrIdentity(),
-          getStarterCatalogInfo(),
-        ]);
+      const [
+        st,
+        books,
+        progressMap,
+        noteCounts,
+        curs,
+        pubShards,
+        recs,
+        opdsList,
+        presets,
+        nRelays,
+        nPresets,
+        nId,
+        starter,
+      ] = await Promise.all([
+        getAppStatus(),
+        listLocalLibrary(),
+        listReadingProgress(),
+        listAnnotationCounts(),
+        listCurators(),
+        listPublishedShards(),
+        listRecommendedCurators(),
+        listOpdsCatalogs(),
+        listOpdsPresets(),
+        listNostrRelays(),
+        listNostrRelayPresets(),
+        getNostrIdentity(),
+        getStarterCatalogInfo(),
+      ]);
       status = st;
       wifiSync = st.wifi_sync;
       localBooks = books;
+      readingProgressMap = progressMap;
+      annotationCountMap = noteCounts;
       curators = curs;
       publishedShards = pubShards;
       recommendedCurators = recs;
@@ -1103,14 +1168,130 @@
     }
   }
 
+  async function handleIncomingFilePaths(rawPaths: string[]) {
+    const partition = partitionDroppedPaths(rawPaths);
+    if (partition.all.length === 0) return;
+
+    notice = null;
+    const summaryParts: string[] = [];
+    const errorParts: string[] = [];
+
+    // 1. Install Stage A (.zdict) and Stage B (.rnlm) codecs first so any .rpk dropped alongside them unlocks immediately
+    let codecsInstalled = 0;
+    for (const item of partition.codecs) {
+      try {
+        const installed = await installCodecArtifact(item.path, null);
+        codecsInstalled += 1;
+        summaryParts.push(
+          t('drop.codec_installed', {
+            id: installed.codec_id,
+            codec: installed.codec,
+            size: formatBytes(installed.byte_len),
+          })
+        );
+      } catch (err) {
+        errorParts.push(
+          t('drop.error', {
+            file: item.filename,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+      }
+    }
+
+    // 2. Import dropped/opened books (.rbk, .rbook, .epub, .pdf, .fb2, .cbz, .cbr, .djvu, .mobi, .azw3, .txt)
+    const importedBooks: CachedBookEntry[] = [];
+    for (const item of partition.books) {
+      try {
+        const added = await importLocalBook({
+          path: item.path,
+          title: null,
+          author: null,
+          language: null,
+          year: null,
+        });
+        importedBooks.push(added);
+      } catch (err) {
+        errorParts.push(
+          t('drop.error', {
+            file: item.filename,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+      }
+    }
+
+    if (importedBooks.length > 0 || codecsInstalled > 0) {
+      await refreshAll();
+    }
+
+    // 3. Open .rpk solid pack in RpkBrowserModal (or refresh an already-open RpkBrowserModal after codec install)
+    if (partition.rpks.length > 0) {
+      const targetPack = partition.rpks[0];
+      openReaderBook = null;
+      openReaderRpk = null;
+      rpkInitialPath = targetPack.path;
+      rpkRefreshNonce += 1;
+      showRpkModal = true;
+      summaryParts.push(t('drop.rpk_opened', { name: targetPack.filename }));
+    } else if (codecsInstalled > 0 && showRpkModal) {
+      rpkRefreshNonce += 1;
+    }
+
+    // 4. Single-book drop/double-click opens immediately in ReaderModal; batch drops land cleanly on Library shelf
+    if (importedBooks.length > 0) {
+      if (shouldAutoOpenSingleBook(partition) && importedBooks.length === 1) {
+        const book = importedBooks[0];
+        showRpkModal = false;
+        openReaderRpk = null;
+        openReaderBook = book;
+        summaryParts.push(
+          t('drop.imported_opened', {
+            title: book.title,
+            size: formatBytes(book.size_bytes),
+          })
+        );
+      } else {
+        if (partition.rpks.length === 0) {
+          activeTab = 'library';
+        }
+        summaryParts.push(t('drop.imported_batch', { count: importedBooks.length }));
+      }
+    }
+
+    if (partition.unsupported.length > 0) {
+      errorParts.push(
+        t('drop.unsupported', {
+          files: partition.unsupported.map((u) => u.filename).join(', '),
+        })
+      );
+    }
+
+    if (errorParts.length > 0 && summaryParts.length === 0) {
+      notice = { kind: 'error', text: errorParts.join(' · ') };
+    } else if (errorParts.length > 0) {
+      notice = { kind: 'info', text: `${summaryParts.join(' · ')} (${errorParts.join(' · ')})` };
+    } else if (summaryParts.length > 0) {
+      notice = { kind: 'info', text: summaryParts.join(' · ') };
+    }
+  }
+
   async function handleImportBook(ev: SubmitEvent) {
     ev.preventDefault();
     const trimmed = importPath.trim();
     if (!trimmed) return;
-    if (trimmed.toLowerCase().endsWith('.rpk')) {
+    const lower = trimmed.toLowerCase();
+    if (lower.endsWith('.rpk')) {
       rpkInitialPath = trimmed;
+      rpkRefreshNonce += 1;
       showRpkModal = true;
       importPath = '';
+      return;
+    }
+    if (lower.endsWith('.zdict') || lower.endsWith('.rnlm')) {
+      importPath = '';
+      importTitle = '';
+      await handleIncomingFilePaths([trimmed]);
       return;
     }
     notice = null;
@@ -1609,7 +1790,33 @@
     }
   }
 
+  function handleWindowDragOver(ev: DragEvent) {
+    ev.preventDefault();
+  }
+
+  function handleWindowDropPreventNav(ev: DragEvent) {
+    ev.preventDefault();
+    if (!isTauriRuntime() && ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
+      dragDropActive = false;
+      dragPreviewFiles = [];
+      const names = Array.from(ev.dataTransfer.files).map((f) => f.name);
+      void handleIncomingFilePaths(names);
+    }
+  }
+
+  function handleWindowBlur() {
+    if (dragDropActive) {
+      dragDropActive = false;
+      dragPreviewFiles = [];
+    }
+  }
+
   function handleGlobalKey(ev: KeyboardEvent) {
+    if (ev.key === 'Escape' && dragDropActive) {
+      dragDropActive = false;
+      dragPreviewFiles = [];
+      return;
+    }
     if (ev.key === 'Escape' && showUpdatePopover) {
       showUpdatePopover = false;
       return;
@@ -1624,6 +1831,9 @@
   onMount(async () => {
     window.addEventListener('keydown', handleGlobalKey);
     window.addEventListener('click', handleWindowClick);
+    window.addEventListener('dragover', handleWindowDragOver);
+    window.addEventListener('drop', handleWindowDropPreventNav);
+    window.addEventListener('blur', handleWindowBlur);
     await refreshAll();
     await runSearch();
 
@@ -1635,6 +1845,32 @@
       await openInvitePreview(pending[0]);
     }
 
+    unlistenOpenFiles = await listenOpenFiles((paths) => {
+      void handleIncomingFilePaths(paths);
+    });
+    const pendingFiles = await takePendingOpenFiles();
+    if (pendingFiles.length > 0) {
+      await handleIncomingFilePaths(pendingFiles);
+    }
+
+    unlistenFileDrop = await listenWindowFileDrop((ev) => {
+      if (ev.type === 'enter') {
+        dragDropActive = true;
+        dragPreviewFiles = partitionDroppedPaths(ev.paths).all;
+      } else if (ev.type === 'over') {
+        dragDropActive = true;
+      } else if (ev.type === 'drop') {
+        dragDropActive = false;
+        dragPreviewFiles = [];
+        if (ev.paths.length > 0) {
+          void handleIncomingFilePaths(ev.paths);
+        }
+      } else {
+        dragDropActive = false;
+        dragPreviewFiles = [];
+      }
+    });
+
     if (isTauriRuntime() && status?.settings.privacy_transport.mode !== 'i2p_sam') {
       autoUpdateTimer = setTimeout(() => {
         void handleCheckUpdates(true);
@@ -1645,7 +1881,12 @@
   onDestroy(() => {
     window.removeEventListener('keydown', handleGlobalKey);
     window.removeEventListener('click', handleWindowClick);
+    window.removeEventListener('dragover', handleWindowDragOver);
+    window.removeEventListener('drop', handleWindowDropPreventNav);
+    window.removeEventListener('blur', handleWindowBlur);
     unlistenDeepLinks?.();
+    unlistenOpenFiles?.();
+    unlistenFileDrop?.();
     if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
     if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
   });
@@ -2312,7 +2553,7 @@
             <input
               id="import-path"
               type="text"
-              placeholder="/path/to/book.rbk (.rpk, .epub, .fb2, .cbz, .pdf, .djvu, .mobi, .txt)"
+              placeholder="/path/to/book.rbk (.rpk, .epub, .pdf, .fb2, .cbz, .zdict, .rnlm)"
               bind:value={importPath}
             />
           </div>
@@ -2329,6 +2570,7 @@
             <button type="submit" class="btn btn-secondary">{t('library.import_btn')}</button>
           </div>
         </form>
+        <p class="library-drop-hint">{t('drop.library_hint')}</p>
       </section>
 
       {#if localBooks.length === 0}
@@ -2341,7 +2583,7 @@
         </div>
       {:else}
         <div class="book-list">
-          {#each localBooks as book (book.file_sha256)}
+          {#each localBooksWithMeta as { book, progress, progressPct, noteCount } (book.file_sha256)}
             <article class="book-row">
               <div class="book-info">
                 <h2 class="book-title">
@@ -2371,7 +2613,53 @@
                       {t('library.seeding_uploaded', { bytes: formatBytes(book.bytes_uploaded) })}
                     </span>
                   {/if}
+                  {#if noteCount > 0}
+                    <span class="tag tag-note">
+                      {t('library.notes_count', { count: noteCount })}
+                    </span>
+                  {/if}
                 </div>
+                {#if progress && (progressPct > 0 || progress.chapter_index > 0 || progress.pdf_page > 1)}
+                  <div class="library-progress-wrap">
+                    <div class="library-progress-meta">
+                      <span class={`library-progress-label ${progressPct >= 98 ? 'is-done' : ''}`}>
+                        {progressPct >= 98
+                          ? t('library.progress_finished')
+                          : t('library.progress_pct', { percent: progressPct })}
+                      </span>
+                      {#if progress.total_chapters && progress.total_chapters > 0}
+                        <span class="library-progress-pos">
+                          {t('library.progress_chapter', {
+                            current: Math.min(progress.chapter_index + 1, progress.total_chapters),
+                            total: progress.total_chapters,
+                          })}
+                        </span>
+                      {:else if progress.total_pages && progress.total_pages > 0}
+                        <span class="library-progress-pos">
+                          {t('library.progress_page', {
+                            current: Math.min(progress.pdf_page, progress.total_pages),
+                            total: progress.total_pages,
+                          })}
+                        </span>
+                      {/if}
+                    </div>
+                    <div
+                      class="library-progress-track"
+                      role="progressbar"
+                      aria-valuenow={progressPct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label={progressPct >= 98
+                        ? t('library.progress_finished')
+                        : t('library.progress_pct', { percent: progressPct })}
+                    >
+                      <div
+                        class={`library-progress-fill ${progressPct >= 98 ? 'is-done' : ''}`}
+                        style={`width: ${Math.max(4, Math.min(100, progressPct))}%;`}
+                      ></div>
+                    </div>
+                  </div>
+                {/if}
               </div>
               <div class="book-actions">
                 <div class="action-row" style="flex-wrap: wrap;">
@@ -3420,6 +3708,7 @@
     onclose={() => {
       openReaderBook = null;
       openReaderRpk = null;
+      void refreshReadingMetadata();
     }}
     onopenwifi={() => (showWifiModal = true)}
   />
@@ -3452,6 +3741,7 @@
 {#if showRpkModal}
   <RpkBrowserModal
     initialPath={rpkInitialPath}
+    refreshNonce={rpkRefreshNonce}
     locale={activeLocale}
     onclose={() => (showRpkModal = false)}
     onopenbook={(rpkPath, entry) => handleOpenBookFromRpk(rpkPath, entry)}
@@ -3499,4 +3789,34 @@
       showPublishModal = false;
     }}
   />
+{/if}
+
+{#if dragDropActive}
+  <div class="drop-overlay" role="status" aria-live="polite">
+    <div class="drop-overlay-card">
+      <div class="drop-overlay-icon" aria-hidden="true">↓</div>
+      <h2>{t('drop.overlay_title')}</h2>
+      <p>{t('drop.overlay_sub')}</p>
+      {#if dragPreviewFiles.length > 0}
+        <div class="drop-overlay-files">
+          {#each dragPreviewFiles.slice(0, 6) as item (item.path)}
+            <span class={`drop-file-pill ${item.kind === 'unsupported' ? 'is-unsupported' : ''}`}>
+              <span class="tag tag-format">{item.badgeLabel}</span>
+              <span class="drop-file-name">{item.filename}</span>
+            </span>
+          {/each}
+          {#if dragPreviewFiles.length > 6}
+            <span class="drop-file-pill">
+              {t('drop.overlay_files_count', { count: dragPreviewFiles.length })}
+            </span>
+          {/if}
+        </div>
+      {/if}
+      <div class="drop-format-chips">
+        {#each SUPPORTED_DROP_BADGES as badge (badge)}
+          <span class="tag tag-format">{badge}</span>
+        {/each}
+      </div>
+    </div>
+  </div>
 {/if}

@@ -3,6 +3,8 @@
   import * as pdfjsLib from 'pdfjs-dist';
   import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
   import {
+    deleteBookAnnotation,
+    exportBookAnnotations,
     exportBookEpub3,
     exportBookHtml,
     exportRpkBook,
@@ -11,19 +13,30 @@
     getReadingProgress,
     inspectCbzBook,
     isTauriRuntime,
+    listBookAnnotations,
     openBookExternal,
     openReadableBook,
     openRpkBook,
     pickExportSavePath,
     readCbzPageBase64,
     readPdfBase64,
+    saveBookAnnotation,
     saveReadingProgress,
   } from '../backend';
   import { formatBytes } from '../format';
   import { createTranslator, type UiLocaleCode } from '../i18n';
+  import { renderMathInChapterHtml } from '../math';
+  import {
+    HIGHLIGHT_COLORS,
+    applyReaderOverlays,
+    extractSelectionWithContext,
+    searchBookChapters,
+  } from '../readerTools';
   import type {
+    BookAnnotation,
     CachedBookEntry,
     FetchedFacsimilePage,
+    HighlightColor,
     ParsedComicBook,
     ParsedEpubBook,
     RpkReaderSource,
@@ -45,6 +58,7 @@
 
   type ReaderTheme = 'paper' | 'sepia' | 'night';
   type ReaderMode = 'reflowable' | 'pdf' | 'cbz' | 'external';
+  type SidebarTab = 'toc' | 'search' | 'notes';
 
   function detectMode(fmtRaw: string): ReaderMode {
     const fmt = fmtRaw.trim().toLowerCase();
@@ -69,11 +83,12 @@
   let theme = $state<ReaderTheme>('paper');
   let fontSize = $state<number>(18);
   let showToc = $state<boolean>(true);
+  let sidebarTab = $state<SidebarTab>('toc');
   let loading = $state<boolean>(true);
   let error = $state<string | null>(null);
   let externalFeedback = $state<string | null>(null);
   let launchingExternal = $state<boolean>(false);
-  let exportingFormat = $state<'epub' | 'html' | null>(null);
+  let exportingFormat = $state<'epub' | 'html' | 'md' | 'json' | null>(null);
   let exportFeedback = $state<string | null>(null);
   let mediaNotice = $state<string | null>(null);
   let mediaError = $state<string | null>(null);
@@ -82,6 +97,100 @@
   // Reflowable book state (RBK, EPUB, FB2, FB2.ZIP, TXT)
   let epub = $state<ParsedEpubBook | null>(null);
   let chapterIndex = $state<number>(0);
+  let readerStageEl = $state<HTMLElement | null>(null);
+  let proseEl = $state<HTMLElement | null>(null);
+  let scrollRatio = $state<number>(0);
+  let scrollSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let restoredInitialScroll = false;
+
+  const renderedChapterHtml = $derived(
+    epub && epub.chapters[chapterIndex]
+      ? renderMathInChapterHtml(epub.chapters[chapterIndex].body_html, {
+          copyLabel: t('modal.reader.math_copy_tex'),
+        })
+      : ''
+  );
+
+  // In-book full-text search state
+  let inBookSearchQuery = $state<string>('');
+  let searchInputEl = $state<HTMLInputElement | null>(null);
+  let activeSearchHitIndex = $state<number>(0);
+  let pendingScrollToSearch = $state<boolean>(false);
+
+  const inBookSearchResult = $derived(
+    epub ? searchBookChapters(epub.chapters, inBookSearchQuery) : null
+  );
+
+  const activeSearchOccurrenceInChapter = $derived.by(() => {
+    const res = inBookSearchResult;
+    if (!res || res.hits.length === 0) return null;
+    const hit = res.hits[activeSearchHitIndex];
+    if (!hit || hit.chapterIndex !== chapterIndex) return null;
+    return hit.occurrenceInChapter;
+  });
+
+  // Highlights & annotations state
+  let annotations = $state<BookAnnotation[]>([]);
+  let notesChapterOnly = $state<boolean>(false);
+  let activeAnnotationId = $state<string | null>(null);
+  let pendingScrollToAnnotation = $state<boolean>(false);
+  let editingAnnotationId = $state<string | null>(null);
+  let editingNoteText = $state<string>('');
+  let editingColor = $state<HighlightColor>('yellow');
+  let savingAnnotation = $state<boolean>(false);
+
+  interface PendingSelectionPopover {
+    quote: string;
+    prefixContext: string;
+    suffixContext: string;
+    top: number;
+    left: number;
+    showNoteInput: boolean;
+    color: HighlightColor;
+    note: string;
+  }
+  let selectionPopover = $state<PendingSelectionPopover | null>(null);
+
+  const chapterAnnotations = $derived(
+    annotations.filter((a) => a.chapter_index === chapterIndex)
+  );
+  const visibleNotes = $derived(notesChapterOnly ? chapterAnnotations : annotations);
+  const annotationCountsByChapter = $derived.by(() => {
+    const map: Record<number, number> = {};
+    for (const a of annotations) {
+      map[a.chapter_index] = (map[a.chapter_index] ?? 0) + 1;
+    }
+    return map;
+  });
+
+  // Keep saved highlights & live search match overlays synchronized on the rendered chapter DOM
+  $effect(() => {
+    const el = proseEl;
+    const _html = renderedChapterHtml;
+    const curAnns = chapterAnnotations;
+    const activeAnn = activeAnnotationId;
+    const query = inBookSearchQuery;
+    const activeOcc = activeSearchOccurrenceInChapter;
+    const wantScrollSearch = pendingScrollToSearch;
+    const wantScrollAnn = pendingScrollToAnnotation;
+    void _html;
+
+    if (!el || mode !== 'reflowable') return;
+    const { activeSearchEl, activeAnnotationEl } = applyReaderOverlays(
+      el,
+      curAnns,
+      activeAnn,
+      query,
+      activeOcc
+    );
+    if (wantScrollSearch && activeSearchEl) {
+      activeSearchEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      pendingScrollToSearch = false;
+    } else if (wantScrollAnn && activeAnnotationEl) {
+      activeAnnotationEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      pendingScrollToAnnotation = false;
+    }
+  });
 
   // Tier 3 original scan facsimile overlay state
   let facsimileOpen = $state<boolean>(false);
@@ -108,17 +217,257 @@
   let cbzPageLoading = $state<boolean>(false);
   const cbzPageCache = new Map<number, string>();
 
-  async function persistProgress() {
+  function computeCurrentProgressPercent(curScroll: number): number | null {
+    if (mode === 'pdf' && pdfTotalPages > 0) {
+      return Math.max(0, Math.min(100, (pdfPage / pdfTotalPages) * 100));
+    }
+    if (mode === 'cbz' && cbz && cbz.page_count > 0) {
+      return Math.max(0, Math.min(100, (cbzPage / cbz.page_count) * 100));
+    }
+    if (mode === 'reflowable' && epub && epub.chapters.length > 0) {
+      const clamped = Math.max(0, Math.min(1, curScroll));
+      const fraction =
+        epub.chapters.length === 1
+          ? Math.max(clamped, 0.05)
+          : (chapterIndex + clamped) / epub.chapters.length;
+      return Math.max(0, Math.min(100, fraction * 100));
+    }
+    return null;
+  }
+
+  async function persistProgress(explicitScroll?: number) {
     try {
+      const curScroll = explicitScroll !== undefined ? explicitScroll : scrollRatio;
+      const totalChapters = mode === 'reflowable' && epub ? epub.chapters.length : null;
+      const totalPages =
+        mode === 'pdf' && pdfTotalPages > 0
+          ? pdfTotalPages
+          : mode === 'cbz' && cbz && cbz.page_count > 0
+            ? cbz.page_count
+            : null;
       await saveReadingProgress({
         file_sha256: book.file_sha256,
         chapter_index: chapterIndex,
         pdf_page: mode === 'cbz' ? cbzPage : pdfPage,
-        scroll_ratio: 0,
+        scroll_ratio: curScroll,
+        total_chapters: totalChapters,
+        total_pages: totalPages,
+        progress_percent: computeCurrentProgressPercent(curScroll),
         updated_at: Math.floor(Date.now() / 1000),
       });
     } catch {
       // Non-fatal bookmark error
+    }
+  }
+
+  function handleStageScroll() {
+    if (mode !== 'reflowable' || !readerStageEl || !epub) return;
+    const maxScroll = Math.max(0, readerStageEl.scrollHeight - readerStageEl.clientHeight);
+    const ratio = maxScroll > 0 ? Math.max(0, Math.min(1, readerStageEl.scrollTop / maxScroll)) : 1;
+    scrollRatio = ratio;
+    if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = setTimeout(() => {
+      void persistProgress(ratio);
+    }, 350);
+  }
+
+  async function handleClose() {
+    if (scrollSaveTimer) {
+      clearTimeout(scrollSaveTimer);
+      scrollSaveTimer = null;
+    }
+    if (mode === 'reflowable' && epub) {
+      await persistProgress();
+    }
+    onclose();
+  }
+
+  function toggleSidebarTab(tab: SidebarTab) {
+    if (showToc && sidebarTab === tab) {
+      showToc = false;
+    } else {
+      sidebarTab = tab;
+      showToc = true;
+      if (tab === 'search') {
+        setTimeout(() => searchInputEl?.focus(), 20);
+      }
+    }
+  }
+
+  async function jumpToSearchHit(index: number) {
+    const res = inBookSearchResult;
+    if (!res || res.hits.length === 0) return;
+    const wrapped = ((index % res.hits.length) + res.hits.length) % res.hits.length;
+    activeSearchHitIndex = wrapped;
+    const hit = res.hits[wrapped];
+    pendingScrollToSearch = true;
+    if (hit.chapterIndex !== chapterIndex) {
+      await selectChapter(hit.chapterIndex, false);
+    }
+  }
+
+  function handleSearchInputChange() {
+    activeSearchHitIndex = 0;
+    const res = inBookSearchResult;
+    if (res && res.hits.length > 0) {
+      const sameChIdx = res.hits.findIndex((h) => h.chapterIndex === chapterIndex);
+      activeSearchHitIndex = sameChIdx >= 0 ? sameChIdx : 0;
+      pendingScrollToSearch = true;
+    }
+  }
+
+  function handleProseSelectionEnd() {
+    if (mode !== 'reflowable' || !proseEl) return;
+    const sel = window.getSelection();
+    if (!sel) return;
+    const extracted = extractSelectionWithContext(proseEl, sel);
+    if (!extracted) {
+      if (selectionPopover && !selectionPopover.showNoteInput) {
+        selectionPopover = null;
+      }
+      return;
+    }
+    const top = Math.max(64, extracted.rect.top - 52);
+    const left = Math.max(
+      140,
+      Math.min(window.innerWidth - 180, extracted.rect.left + extracted.rect.width / 2)
+    );
+    selectionPopover = {
+      quote: extracted.quote,
+      prefixContext: extracted.prefixContext,
+      suffixContext: extracted.suffixContext,
+      top,
+      left,
+      showNoteInput: false,
+      color: 'yellow',
+      note: '',
+    };
+  }
+
+  async function commitSelectionHighlight(color: HighlightColor, noteText: string) {
+    if (!selectionPopover || !epub || savingAnnotation) return;
+    savingAnnotation = true;
+    mediaError = null;
+    try {
+      const ch = epub.chapters[chapterIndex];
+      const saved = await saveBookAnnotation({
+        file_sha256: book.file_sha256,
+        chapter_index: chapterIndex,
+        chapter_title: ch?.title ?? `Chapter ${chapterIndex + 1}`,
+        quote: selectionPopover.quote,
+        prefix_context: selectionPopover.prefixContext,
+        suffix_context: selectionPopover.suffixContext,
+        color,
+        note: noteText,
+      });
+      annotations = await listBookAnnotations(book.file_sha256);
+      activeAnnotationId = saved.id;
+      selectionPopover = null;
+      window.getSelection()?.removeAllRanges();
+      mediaNotice = t('modal.reader.highlight_saved');
+    } catch (err) {
+      mediaError = err instanceof Error ? err.message : String(err);
+    } finally {
+      savingAnnotation = false;
+    }
+  }
+
+  function startEditAnnotation(ann: BookAnnotation) {
+    editingAnnotationId = ann.id;
+    editingNoteText = ann.note;
+    editingColor = ann.color;
+  }
+
+  async function saveEditedAnnotation(ann: BookAnnotation) {
+    if (savingAnnotation) return;
+    savingAnnotation = true;
+    mediaError = null;
+    try {
+      await saveBookAnnotation({
+        id: ann.id,
+        file_sha256: book.file_sha256,
+        chapter_index: ann.chapter_index,
+        chapter_title: ann.chapter_title,
+        quote: ann.quote,
+        prefix_context: ann.prefix_context,
+        suffix_context: ann.suffix_context,
+        color: editingColor,
+        note: editingNoteText,
+      });
+      annotations = await listBookAnnotations(book.file_sha256);
+      editingAnnotationId = null;
+      mediaNotice = t('modal.reader.highlight_saved');
+    } catch (err) {
+      mediaError = err instanceof Error ? err.message : String(err);
+    } finally {
+      savingAnnotation = false;
+    }
+  }
+
+  async function removeAnnotation(annId: string) {
+    mediaError = null;
+    try {
+      await deleteBookAnnotation(book.file_sha256, annId);
+      annotations = await listBookAnnotations(book.file_sha256);
+      if (activeAnnotationId === annId) activeAnnotationId = null;
+      if (editingAnnotationId === annId) editingAnnotationId = null;
+      mediaNotice = t('modal.reader.highlight_deleted');
+    } catch (err) {
+      mediaError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function jumpToAnnotation(ann: BookAnnotation) {
+    activeAnnotationId = ann.id;
+    pendingScrollToAnnotation = true;
+    if (ann.chapter_index !== chapterIndex) {
+      await selectChapter(ann.chapter_index, false);
+    }
+  }
+
+  async function handleExportNotes(fmt: 'md' | 'json') {
+    exportingFormat = fmt;
+    exportFeedback = null;
+    mediaError = null;
+    try {
+      const safeStem =
+        book.title
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 64) || 'book';
+      let chosenPath: string | null = null;
+      if (isTauriRuntime()) {
+        chosenPath = await pickExportSavePath(`${safeStem}_notes`, fmt);
+        if (chosenPath === null) return;
+      }
+      const res = await exportBookAnnotations(
+        book.file_sha256,
+        fmt,
+        chosenPath,
+        book.title,
+        book.author ?? null
+      );
+      if (!isTauriRuntime() && typeof document !== 'undefined') {
+        const mime = fmt === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
+        const blob = new Blob([res.content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${safeStem}_notes.${fmt}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
+      exportFeedback = t('modal.reader.notes_exported', {
+        count: res.annotation_count,
+        size: formatBytes(res.byte_len),
+        path: res.output_path,
+      });
+    } catch (err) {
+      mediaError = err instanceof Error ? err.message : String(err);
+    } finally {
+      exportingFormat = null;
     }
   }
 
@@ -170,10 +519,15 @@
     }
   }
 
-  async function selectChapter(idx: number) {
+  async function selectChapter(idx: number, resetScroll = true) {
     if (!epub) return;
     chapterIndex = Math.max(0, Math.min(idx, epub.chapters.length - 1));
-    await persistProgress();
+    selectionPopover = null;
+    if (resetScroll) {
+      scrollRatio = 0;
+      if (readerStageEl) readerStageEl.scrollTop = 0;
+    }
+    await persistProgress(resetScroll ? 0 : scrollRatio);
   }
 
   function inlineFetchedAssetIntoHtml(
@@ -363,6 +717,40 @@
 
     const activateTarget = (target: EventTarget | null) => {
       if (!(target instanceof HTMLElement)) return false;
+      const copyBtn = target.closest<HTMLButtonElement>('.rbook-math-copy-btn[data-copy-math]');
+      if (copyBtn) {
+        const block = copyBtn.closest<HTMLElement>('.rbook-math-block[data-math-source]');
+        const rawSource = block?.getAttribute('data-math-source');
+        if (rawSource) {
+          void navigator.clipboard
+            ?.writeText(rawSource)
+            .then(() => {
+              copyBtn.classList.add('is-copied');
+              copyBtn.textContent = '✓';
+              mediaError = null;
+              mediaNotice = t('modal.reader.math_copied');
+              setTimeout(() => {
+                copyBtn.classList.remove('is-copied');
+                copyBtn.textContent = 'TeX';
+              }, 1500);
+            })
+            .catch(() => {});
+          return true;
+        }
+      }
+      const hlMark = target.closest<HTMLElement>('mark.rbook-hl[data-annotation-id]');
+      if (hlMark) {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) {
+          const annId = hlMark.getAttribute('data-annotation-id');
+          if (annId) {
+            activeAnnotationId = annId;
+            sidebarTab = 'notes';
+            showToc = true;
+            return true;
+          }
+        }
+      }
       const lazyAsset = target.closest<HTMLElement>(
         '.rbook-figure-lazy[data-asset-sha256], .rbook-inline-img-lazy[data-asset-sha256]'
       );
@@ -391,6 +779,7 @@
       activateTarget(ev.target);
     };
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.target instanceof HTMLButtonElement) return;
       if (ev.key === 'Enter' || ev.key === ' ') {
         if (activateTarget(ev.target)) {
           ev.preventDefault();
@@ -398,16 +787,24 @@
       }
     };
 
+    const onSelectionEnd = () => {
+      handleProseSelectionEnd();
+    };
+
     const observer = new MutationObserver(decorate);
     observer.observe(node, { childList: true, subtree: true });
     decorate();
     node.addEventListener('click', onClick);
     node.addEventListener('keydown', onKeyDown);
+    node.addEventListener('mouseup', onSelectionEnd);
+    node.addEventListener('keyup', onSelectionEnd);
 
     return () => {
       observer.disconnect();
       node.removeEventListener('click', onClick);
       node.removeEventListener('keydown', onKeyDown);
+      node.removeEventListener('mouseup', onSelectionEnd);
+      node.removeEventListener('keyup', onSelectionEnd);
     };
   }
 
@@ -459,13 +856,37 @@
   }
 
   function handleKeydown(ev: KeyboardEvent) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f' && mode === 'reflowable' && epub) {
+      ev.preventDefault();
+      sidebarTab = 'search';
+      showToc = true;
+      setTimeout(() => {
+        searchInputEl?.focus();
+        searchInputEl?.select();
+      }, 20);
+      return;
+    }
+
     if (ev.key === 'Escape') {
+      if (selectionPopover) {
+        selectionPopover = null;
+        return;
+      }
       if (facsimileOpen) {
         closeFacsimileOverlay();
         return;
       }
-      onclose();
-    } else if (ev.key === 'ArrowRight' && !facsimileOpen) {
+      void handleClose();
+      return;
+    }
+
+    const isTyping =
+      ev.target instanceof HTMLInputElement ||
+      ev.target instanceof HTMLTextAreaElement ||
+      (ev.target instanceof HTMLElement && ev.target.isContentEditable);
+    if (isTyping || facsimileOpen) return;
+
+    if (ev.key === 'ArrowRight') {
       if (mode === 'pdf' && pdfPage < pdfTotalPages) {
         void renderPdfPage(pdfPage + 1);
       } else if (mode === 'cbz' && cbz && cbzPage < cbz.page_count) {
@@ -473,7 +894,7 @@
       } else if (mode === 'reflowable' && epub && chapterIndex < epub.chapters.length - 1) {
         void selectChapter(chapterIndex + 1);
       }
-    } else if (ev.key === 'ArrowLeft' && !facsimileOpen) {
+    } else if (ev.key === 'ArrowLeft') {
       if (mode === 'pdf' && pdfPage > 1) {
         void renderPdfPage(pdfPage - 1);
       } else if (mode === 'cbz' && cbz && cbzPage > 1) {
@@ -489,7 +910,12 @@
     loading = true;
     error = null;
     try {
-      const saved = await getReadingProgress(book.file_sha256);
+      const [saved, savedAnnotations] = await Promise.all([
+        getReadingProgress(book.file_sha256),
+        listBookAnnotations(book.file_sha256).catch(() => [] as BookAnnotation[]),
+      ]);
+      annotations = savedAnnotations;
+
       if (mode === 'pdf') {
         const b64 = await readPdfBase64(book.file_sha256);
         const binary = atob(b64);
@@ -519,7 +945,19 @@
         epub = parsed;
         chapterIndex =
           saved && saved.chapter_index < parsed.chapters.length ? saved.chapter_index : 0;
+        const initialRatio = saved && Number.isFinite(saved.scroll_ratio)
+          ? Math.max(0, Math.min(1, saved.scroll_ratio))
+          : 0;
+        scrollRatio = initialRatio;
         loading = false;
+        // Wait one tick for readerStageEl to mount & restore saved scroll ratio cleanly
+        await new Promise((r) => setTimeout(r, 20));
+        if (readerStageEl && !restoredInitialScroll && initialRatio > 0) {
+          const maxScroll = Math.max(0, readerStageEl.scrollHeight - readerStageEl.clientHeight);
+          readerStageEl.scrollTop = Math.round(maxScroll * initialRatio);
+          restoredInitialScroll = true;
+        }
+        await persistProgress(initialRatio);
       } else {
         loading = false;
       }
@@ -531,6 +969,11 @@
 
   onDestroy(() => {
     window.removeEventListener('keydown', handleKeydown);
+    if (scrollSaveTimer) {
+      clearTimeout(scrollSaveTimer);
+      scrollSaveTimer = null;
+      void persistProgress();
+    }
     cbzPageCache.clear();
     if (pdfDoc) {
       void pdfDoc.destroy();
@@ -546,8 +989,31 @@
 <div class={`reader-overlay theme-${theme}`} role="dialog" aria-label={book.title}>
   <header class="reader-toolbar">
     <div class="action-row" style="align-items: center;">
-      <button id="reader-close-btn" class="btn btn-secondary" onclick={onclose}>{t('modal.reader.back')}</button>
-      {#if (mode === 'reflowable' && epub) || (mode === 'cbz' && cbz)}
+      <button id="reader-close-btn" class="btn btn-secondary" onclick={() => void handleClose()}>{t('modal.reader.back')}</button>
+      {#if mode === 'reflowable' && epub}
+        <button
+          id="reader-tab-toc-btn"
+          class={`btn btn-sm ${showToc && sidebarTab === 'toc' ? 'btn-primary' : 'btn-ghost'}`}
+          onclick={() => toggleSidebarTab('toc')}
+        >
+          {t('modal.reader.contents')}
+        </button>
+        <button
+          id="reader-tab-search-btn"
+          class={`btn btn-sm ${showToc && sidebarTab === 'search' ? 'btn-primary' : 'btn-ghost'}`}
+          title="Ctrl+F"
+          onclick={() => toggleSidebarTab('search')}
+        >
+          {t('modal.reader.search_tab')}{#if inBookSearchResult && inBookSearchResult.totalHits > 0} ({inBookSearchResult.totalHits}){/if}
+        </button>
+        <button
+          id="reader-tab-notes-btn"
+          class={`btn btn-sm ${showToc && sidebarTab === 'notes' ? 'btn-primary' : 'btn-ghost'}`}
+          onclick={() => toggleSidebarTab('notes')}
+        >
+          {t('modal.reader.notes_tab')}{#if annotations.length > 0} ({annotations.length}){/if}
+        </button>
+      {:else if mode === 'cbz' && cbz}
         <button class="btn btn-ghost" onclick={() => (showToc = !showToc)}>
           {showToc ? t('modal.reader.hide_contents') : t('modal.reader.contents')}
         </button>
@@ -667,18 +1133,245 @@
 
   <div class="reader-body">
     {#if mode === 'reflowable' && epub && showToc}
-      <aside class="reader-toc" aria-label={t('modal.reader.contents')}>
-        <p style="margin: 0 0 10px; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.7;">
-          {t('modal.reader.chapters', { count: epub.chapters.length })}
-        </p>
-        {#each epub.chapters as ch (ch.id)}
+      <aside class="reader-toc reader-sidebar" aria-label={t('modal.reader.contents')}>
+        <div class="reader-sidebar-tabs" role="tablist">
           <button
-            class={ch.index === chapterIndex ? 'active' : ''}
-            onclick={() => void selectChapter(ch.index)}
+            type="button"
+            role="tab"
+            aria-selected={sidebarTab === 'toc'}
+            class={`reader-sidebar-tab ${sidebarTab === 'toc' ? 'active' : ''}`}
+            onclick={() => (sidebarTab = 'toc')}
           >
-            {ch.title}
+            {t('modal.reader.contents')}
           </button>
-        {/each}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarTab === 'search'}
+            class={`reader-sidebar-tab ${sidebarTab === 'search' ? 'active' : ''}`}
+            onclick={() => {
+              sidebarTab = 'search';
+              setTimeout(() => searchInputEl?.focus(), 20);
+            }}
+          >
+            {t('modal.reader.search_tab')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarTab === 'notes'}
+            class={`reader-sidebar-tab ${sidebarTab === 'notes' ? 'active' : ''}`}
+            onclick={() => (sidebarTab = 'notes')}
+          >
+            {t('modal.reader.notes_tab')}{#if annotations.length > 0} · {annotations.length}{/if}
+          </button>
+        </div>
+
+        {#if sidebarTab === 'toc'}
+          <p class="reader-sidebar-caption">
+            {t('modal.reader.chapters', { count: epub.chapters.length })}
+          </p>
+          {#each epub.chapters as ch (ch.id)}
+            <button
+              class={`reader-toc-item ${ch.index === chapterIndex ? 'active' : ''}`}
+              onclick={() => void selectChapter(ch.index)}
+            >
+              <span class="reader-toc-label">{ch.title}</span>
+              <span class="reader-toc-badges">
+                {#if inBookSearchResult?.hitsByChapter[ch.index]}
+                  <span class="reader-mini-badge is-search">{inBookSearchResult.hitsByChapter[ch.index]}</span>
+                {/if}
+                {#if annotationCountsByChapter[ch.index]}
+                  <span class="reader-mini-badge is-note">{annotationCountsByChapter[ch.index]}</span>
+                {/if}
+              </span>
+            </button>
+          {/each}
+        {:else if sidebarTab === 'search'}
+          <div class="reader-search-box">
+            <input
+              id="reader-inbook-search-input"
+              bind:this={searchInputEl}
+              class="reader-search-input"
+              type="search"
+              placeholder={t('modal.reader.search_placeholder')}
+              bind:value={inBookSearchQuery}
+              oninput={handleSearchInputChange}
+              onkeydown={(e) => {
+                if (e.key === 'Enter' && inBookSearchResult && inBookSearchResult.hits.length > 0) {
+                  e.preventDefault();
+                  void jumpToSearchHit(e.shiftKey ? activeSearchHitIndex - 1 : activeSearchHitIndex + 1);
+                }
+              }}
+            />
+            {#if inBookSearchQuery.trim().length > 0 && inBookSearchResult}
+              <div class="reader-search-controls">
+                <span class="mono" style="font-size: 0.78rem; opacity: 0.8;">
+                  {#if inBookSearchResult.totalHits > 0}
+                    {activeSearchHitIndex + 1} / {inBookSearchResult.hits.length} ({t('modal.reader.search_matches', { count: inBookSearchResult.totalHits })})
+                  {:else}
+                    {t('modal.reader.search_no_matches')}
+                  {/if}
+                </span>
+                {#if inBookSearchResult.hits.length > 0}
+                  <div class="action-row" style="gap: 4px;">
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      title={t('modal.reader.search_prev')}
+                      aria-label={t('modal.reader.search_prev')}
+                      onclick={() => void jumpToSearchHit(activeSearchHitIndex - 1)}>▲</button
+                    >
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      title={t('modal.reader.search_next')}
+                      aria-label={t('modal.reader.search_next')}
+                      onclick={() => void jumpToSearchHit(activeSearchHitIndex + 1)}>▼</button
+                    >
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+
+          {#if inBookSearchResult && inBookSearchResult.hits.length > 0}
+            <div class="reader-search-results">
+              {#each inBookSearchResult.hits as hit (hit.globalIndex)}
+                <button
+                  type="button"
+                  class={`reader-search-hit-card ${hit.globalIndex === activeSearchHitIndex ? 'active' : ''}`}
+                  onclick={() => void jumpToSearchHit(hit.globalIndex)}
+                >
+                  <span class="reader-hit-chapter">{hit.chapterTitle}</span>
+                  <span class="reader-hit-snippet">
+                    {hit.snippetBefore}<mark class="reader-hit-em">{hit.snippetMatch}</mark>{hit.snippetAfter}
+                  </span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        {:else if sidebarTab === 'notes'}
+          <div class="reader-notes-toolbar">
+            <div class="reader-notes-scope">
+              <button
+                type="button"
+                class={`btn btn-sm ${!notesChapterOnly ? 'btn-primary' : 'btn-ghost'}`}
+                onclick={() => (notesChapterOnly = false)}
+              >
+                {t('modal.reader.notes_all_chapters')}
+              </button>
+              <button
+                type="button"
+                class={`btn btn-sm ${notesChapterOnly ? 'btn-primary' : 'btn-ghost'}`}
+                onclick={() => (notesChapterOnly = true)}
+              >
+                {t('modal.reader.notes_this_chapter')}
+              </button>
+            </div>
+            {#if annotations.length > 0}
+              <div class="reader-notes-export-row">
+                <button
+                  id="reader-export-notes-md"
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  disabled={exportingFormat !== null}
+                  onclick={() => void handleExportNotes('md')}
+                >
+                  {t('modal.reader.notes_export_md')}
+                </button>
+                <button
+                  id="reader-export-notes-json"
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  disabled={exportingFormat !== null}
+                  onclick={() => void handleExportNotes('json')}
+                >
+                  {t('modal.reader.notes_export_json')}
+                </button>
+              </div>
+            {/if}
+          </div>
+
+          {#if visibleNotes.length === 0}
+            <p class="reader-notes-empty">{t('modal.reader.notes_empty')}</p>
+          {:else}
+            <div class="reader-notes-list">
+              {#each visibleNotes as ann (ann.id)}
+                <div
+                  class={`reader-note-card hl-border-${ann.color} ${ann.id === activeAnnotationId ? 'is-active' : ''}`}
+                >
+                  <button
+                    type="button"
+                    class="reader-note-jump"
+                    onclick={() => void jumpToAnnotation(ann)}
+                  >
+                    <span class="reader-note-ch">{ann.chapter_title || `Chapter ${ann.chapter_index + 1}`}</span>
+                    <span class="reader-note-quote">“{ann.quote}”</span>
+                  </button>
+
+                  {#if editingAnnotationId === ann.id}
+                    <div class="reader-note-editor">
+                      <div class="hl-swatch-row">
+                        {#each HIGHLIGHT_COLORS as col (col)}
+                          <button
+                            type="button"
+                            class={`hl-swatch hl-swatch-${col} ${editingColor === col ? 'is-selected' : ''}`}
+                            aria-label={col}
+                            onclick={() => (editingColor = col)}
+                          ></button>
+                        {/each}
+                      </div>
+                      <textarea
+                        class="reader-note-textarea"
+                        rows="3"
+                        placeholder={t('modal.reader.note_placeholder')}
+                        bind:value={editingNoteText}
+                      ></textarea>
+                      <div class="action-row" style="justify-content: flex-end; gap: 6px;">
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-sm"
+                          onclick={() => (editingAnnotationId = null)}
+                        >
+                          {t('modal.reader.note_cancel')}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-primary btn-sm"
+                          disabled={savingAnnotation}
+                          onclick={() => void saveEditedAnnotation(ann)}
+                        >
+                          {t('modal.reader.note_save')}
+                        </button>
+                      </div>
+                    </div>
+                  {:else}
+                    {#if ann.note.trim()}
+                      <p class="reader-note-body">{ann.note}</p>
+                    {/if}
+                    <div class="reader-note-actions">
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        onclick={() => startEditAnnotation(ann)}
+                      >
+                        {t('modal.reader.note_edit')}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        onclick={() => void removeAnnotation(ann.id)}
+                      >
+                        {t('modal.reader.note_delete')}
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {/if}
       </aside>
     {:else if mode === 'cbz' && cbz && showToc}
       <aside class="reader-toc" aria-label={t('modal.reader.contents')}>
@@ -696,7 +1389,11 @@
       </aside>
     {/if}
 
-    <main class="reader-stage">
+    <main
+      class="reader-stage"
+      bind:this={readerStageEl}
+      onscroll={handleStageScroll}
+    >
       {#if loading}
         <p style="text-align: center; opacity: 0.7;">{t('modal.reader.opening')}</p>
       {:else if error}
@@ -766,13 +1463,94 @@
         <article
           class="epub-prose"
           style={`font-size: ${fontSize}px;`}
+          bind:this={proseEl}
           {@attach bindInteractiveMedia}
         >
-          {@html epub.chapters[chapterIndex].body_html}
+          {@html renderedChapterHtml}
         </article>
       {/if}
     </main>
   </div>
+
+  {#if selectionPopover}
+    <div
+      class="reader-hl-popover"
+      style={`top: ${selectionPopover.top}px; left: ${selectionPopover.left}px;`}
+      role="toolbar"
+      aria-label={t('modal.reader.notes_tab')}
+    >
+      {#if !selectionPopover.showNoteInput}
+        <div class="hl-swatch-row">
+          {#each HIGHLIGHT_COLORS as col (col)}
+            <button
+              type="button"
+              class={`hl-swatch hl-swatch-${col}`}
+              aria-label={col}
+              disabled={savingAnnotation}
+              onclick={() => void commitSelectionHighlight(col, '')}
+            ></button>
+          {/each}
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            onclick={() => {
+              if (selectionPopover) selectionPopover = { ...selectionPopover, showNoteInput: true };
+            }}
+          >
+            {t('modal.reader.highlight_add_note')}
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            aria-label={t('modal.reader.note_cancel')}
+            onclick={() => (selectionPopover = null)}
+          >✕</button>
+        </div>
+      {:else}
+        <div class="reader-hl-popover-note">
+          <div class="hl-swatch-row" style="margin-bottom: 6px;">
+            {#each HIGHLIGHT_COLORS as col (col)}
+              <button
+                type="button"
+                class={`hl-swatch hl-swatch-${col} ${selectionPopover.color === col ? 'is-selected' : ''}`}
+                aria-label={col}
+                onclick={() => {
+                  if (selectionPopover) selectionPopover = { ...selectionPopover, color: col };
+                }}
+              ></button>
+            {/each}
+          </div>
+          <textarea
+            class="reader-note-textarea"
+            rows="3"
+            placeholder={t('modal.reader.note_placeholder')}
+            bind:value={selectionPopover.note}
+          ></textarea>
+          <div class="action-row" style="justify-content: flex-end; gap: 6px; margin-top: 6px;">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              onclick={() => (selectionPopover = null)}
+            >
+              {t('modal.reader.note_cancel')}
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={savingAnnotation}
+              onclick={() => {
+                if (selectionPopover) {
+                  void commitSelectionHighlight(selectionPopover.color, selectionPopover.note);
+                }
+              }}
+            >
+              {t('modal.reader.note_save')}
+            </button>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {/if}
 
   {#if facsimileOpen}
     <div

@@ -41,13 +41,20 @@ pub struct CachedBookEntry {
     pub source_tier: String,
 }
 
-/// Persisted reading bookmark for a local EPUB or PDF book.
+/// Persisted reading bookmark for a local EPUB, RBK, FB2, CBZ, or PDF book.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReadingProgress {
     pub file_sha256: String,
     pub chapter_index: usize,
     pub pdf_page: u32,
     pub scroll_ratio: f64,
+    #[serde(default)]
+    pub total_chapters: Option<usize>,
+    #[serde(default)]
+    pub total_pages: Option<u32>,
+    /// Computed completion percentage in `0.0..=100.0` for Library card progress bars.
+    #[serde(default)]
+    pub progress_percent: Option<f32>,
     pub updated_at: u64,
 }
 
@@ -497,6 +504,25 @@ impl RollingCacheManager {
 
     pub fn save_progress(&mut self, mut p: ReadingProgress) -> Result<ReadingProgress, ReaderCoreError> {
         p.file_sha256 = p.file_sha256.to_ascii_lowercase();
+        p.scroll_ratio = if p.scroll_ratio.is_finite() {
+            p.scroll_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(pct) = p.progress_percent {
+            p.progress_percent = Some(if pct.is_finite() {
+                pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            });
+        } else if let Some(total_p) = p.total_pages.filter(|&t| t > 0) {
+            let pct = ((p.pdf_page.min(total_p) as f64 / total_p as f64) * 100.0).clamp(0.0, 100.0);
+            p.progress_percent = Some(pct as f32);
+        } else if let Some(total_c) = p.total_chapters.filter(|&t| t > 0) {
+            let ch = p.chapter_index.min(total_c.saturating_sub(1)) as f64;
+            let pct = (((ch + p.scroll_ratio) / total_c as f64) * 100.0).clamp(0.0, 100.0);
+            p.progress_percent = Some(pct as f32);
+        }
         p.updated_at = now_unix_secs();
         self.progress.insert(p.file_sha256.clone(), p.clone());
         let file = ProgressIndexFile {
@@ -511,6 +537,10 @@ impl RollingCacheManager {
 
     pub fn get_progress(&self, file_sha256: &str) -> Option<ReadingProgress> {
         self.progress.get(&file_sha256.to_ascii_lowercase()).cloned()
+    }
+
+    pub fn list_progress(&self) -> HashMap<String, ReadingProgress> {
+        self.progress.clone()
     }
 
     fn refresh_upload_stats(&mut self, session: &LibtorrentSession) {

@@ -46,6 +46,10 @@ use tantivy_p2p_vfs::{
 };
 use tracing::{info, warn};
 
+use crate::annotations::{
+    write_annotations_export_file, AnnotationsStore, BookAnnotation, ExportedAnnotationsResult,
+    SaveAnnotationRequest,
+};
 use crate::canonical::{
     discover_adjacent_asset_pools, ext_candidates_for_mime, ext_for_asset_mime,
     extract_rbk_from_rpk, infer_asset_mime_and_kind, inspect_rpk_pack,
@@ -270,6 +274,7 @@ pub struct ReaderEngine {
     settings: Mutex<ReaderSettings>,
     session: Mutex<Arc<LibtorrentSession>>,
     cache: Mutex<RollingCacheManager>,
+    annotations: Mutex<AnnotationsStore>,
     subscriptions: Mutex<CuratorSubscriptionStore>,
     opds_catalogs: Mutex<OpdsCatalogStore>,
     nostr_relays: Mutex<NostrRelayStore>,
@@ -289,6 +294,7 @@ impl ReaderEngine {
         let nostr_relays_path = data_dir.join("nostr_relays.json");
         let nostr_identity_path = data_dir.join("nostr_identity.json");
         let watermarks_path = data_dir.join("watermarks.json");
+        let annotations_path = data_dir.join("annotations.json");
 
         let fallback = if loopback_mode {
             ReaderSettings::loopback_defaults()
@@ -307,6 +313,7 @@ impl ReaderEngine {
         )?;
         cache.restore_background_seeds(&session);
 
+        let annotations = AnnotationsStore::open(annotations_path)?;
         let subscriptions = CuratorSubscriptionStore::load_or_default(&subs_path)?;
         let opds_catalogs = OpdsCatalogStore::load_or_default(&opds_path)?;
         let nostr_relays = NostrRelayStore::load_or_default(&nostr_relays_path)?;
@@ -322,6 +329,7 @@ impl ReaderEngine {
             settings: Mutex::new(settings),
             session: Mutex::new(session),
             cache: Mutex::new(cache),
+            annotations: Mutex::new(annotations),
             subscriptions: Mutex::new(subscriptions),
             opds_catalogs: Mutex::new(opds_catalogs),
             nostr_relays: Mutex::new(nostr_relays),
@@ -4314,6 +4322,91 @@ impl ReaderEngine {
         self.cache.lock().unwrap().get_progress(file_sha256)
     }
 
+    /// Returns all saved per-book reading progress bookmarks keyed by lowercase `file_sha256`.
+    pub fn list_reading_progress(&self) -> HashMap<String, ReadingProgress> {
+        self.cache.lock().unwrap().list_progress()
+    }
+
+    /// Returns all saved passage highlights and notes for `file_sha256`, sorted by chapter order.
+    pub fn list_book_annotations(&self, file_sha256: &str) -> Vec<BookAnnotation> {
+        self.annotations.lock().unwrap().list_for_book(file_sha256)
+    }
+
+    /// Returns per-book highlight/note counts keyed by lowercase `file_sha256` for Library cards.
+    pub fn list_annotation_counts(&self) -> HashMap<String, usize> {
+        self.annotations.lock().unwrap().counts_by_book()
+    }
+
+    /// Creates a new highlight/annotation or updates an existing one by `id`.
+    pub fn save_book_annotation(
+        &self,
+        req: SaveAnnotationRequest,
+    ) -> Result<BookAnnotation, ReaderCoreError> {
+        self.annotations.lock().unwrap().upsert(req)
+    }
+
+    /// Deletes a single annotation by `(file_sha256, annotation_id)`.
+    pub fn delete_book_annotation(
+        &self,
+        file_sha256: &str,
+        annotation_id: &str,
+    ) -> Result<bool, ReaderCoreError> {
+        self.annotations
+            .lock()
+            .unwrap()
+            .delete(file_sha256, annotation_id)
+    }
+
+    /// Exports all highlights and notes for a book as Markdown (`.md`) or structured JSON (`.json`).
+    pub fn export_book_annotations(
+        &self,
+        file_sha256: &str,
+        format: &str,
+        output_path: Option<&Path>,
+        title_override: Option<&str>,
+        author_override: Option<&str>,
+    ) -> Result<ExportedAnnotationsResult, ReaderCoreError> {
+        let cached = self.cache.lock().unwrap().get(file_sha256).cloned();
+        let title = title_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| cached.as_ref().map(|b| b.title.clone()))
+            .unwrap_or_else(|| "Untitled Book".to_owned());
+        let author = author_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| cached.and_then(|b| b.author));
+
+        let annotations = self.annotations.lock().unwrap().list_for_book(file_sha256);
+        let norm_ext = match format.trim().to_ascii_lowercase().as_str() {
+            "json" => "json",
+            "md" | "markdown" => "md",
+            other => {
+                return Err(ReaderCoreError::InvalidRequest(format!(
+                    "unsupported annotations export format '{other}' (expected 'md' or 'json')"
+                )));
+            }
+        };
+        let target_path = match output_path {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let stem = sanitize_export_stem(&title);
+                self.exports_dir().join(format!("{stem}_notes.{norm_ext}"))
+            }
+        };
+
+        write_annotations_export_file(
+            file_sha256,
+            &title,
+            author.as_deref(),
+            &annotations,
+            norm_ext,
+            &target_path,
+        )
+    }
+
     /// Starts the local KOReader / OPDS 1.2 + E-Ink HTML Wi-Fi Sync server (synthesizing EPUB 3.3
     /// and HTML5 on the fly for cached `.rbk` canonical books with local Tier 2 assets).
     pub fn start_wifi_sync(
@@ -5749,6 +5842,9 @@ mod tests {
                 chapter_index: 1,
                 pdf_page: 0,
                 scroll_ratio: 0.42,
+                total_chapters: Some(2),
+                total_pages: None,
+                progress_percent: None,
                 updated_at: 0,
             })
             .unwrap();
@@ -6809,6 +6905,87 @@ mod tests {
         assert_eq!(profiles[0].last_sequence, 2);
         assert_eq!(profiles[0].pkarr_uri, res1.pkarr_uri);
     }
+
+    #[test]
+    fn reading_progress_and_annotations_persist_across_reopen_and_export_cleanly() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("app-data");
+        let sha = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+        {
+            let engine = ReaderEngine::open(&data_dir, true).unwrap();
+            engine
+                .save_reading_progress(ReadingProgress {
+                    file_sha256: sha.to_owned(),
+                    chapter_index: 2,
+                    pdf_page: 1,
+                    scroll_ratio: 0.5,
+                    total_chapters: Some(5),
+                    total_pages: None,
+                    progress_percent: None,
+                    updated_at: 1700000100,
+                })
+                .unwrap();
+
+            let all_prog = engine.list_reading_progress();
+            let prog = all_prog.get(&sha.to_lowercase()).unwrap();
+            assert_eq!(prog.total_chapters, Some(5));
+            assert!((prog.progress_percent.unwrap() - 50.0).abs() < 0.01);
+
+            let ann = engine
+                .save_book_annotation(crate::annotations::SaveAnnotationRequest {
+                    id: None,
+                    file_sha256: sha.to_owned(),
+                    chapter_index: 1,
+                    chapter_title: "Chapter 2: Channel Capacity".to_owned(),
+                    quote: "The fundamental problem of communication is that of reproducing at one point a message selected at another point.".to_owned(),
+                    prefix_context: "Introduction: ".to_owned(),
+                    suffix_context: " Frequently the messages have meaning.".to_owned(),
+                    color: crate::annotations::HighlightColor::Green,
+                    note: "Classic opening thesis.".to_owned(),
+                })
+                .unwrap();
+            assert!(!ann.id.is_empty());
+            assert_eq!(
+                engine.list_annotation_counts().get(&sha.to_lowercase()),
+                Some(&1)
+            );
+        }
+
+        // Reopen engine from disk to verify atomic persistence of both stores
+        let reopened = ReaderEngine::open(&data_dir, true).unwrap();
+        let loaded_prog = reopened.list_reading_progress();
+        assert!(loaded_prog.contains_key(&sha.to_lowercase()));
+        let loaded_anns = reopened.list_book_annotations(sha);
+        assert_eq!(loaded_anns.len(), 1);
+        assert_eq!(loaded_anns[0].note, "Classic opening thesis.");
+
+        let md_path = tmp.path().join("notes.md");
+        let md = reopened
+            .export_book_annotations(
+                sha,
+                "md",
+                Some(&md_path),
+                Some("A Mathematical Theory of Communication"),
+                Some("Claude E. Shannon"),
+            )
+            .unwrap();
+        assert_eq!(md.annotation_count, 1);
+        assert!(md_path.is_file());
+        assert!(md.content.contains("A Mathematical Theory of Communication"));
+        assert!(md.content.contains("Classic opening thesis."));
+
+        let json_path = tmp.path().join("notes.json");
+        let js = reopened
+            .export_book_annotations(sha, "json", Some(&json_path), Some("Shannon"), None)
+            .unwrap();
+        assert_eq!(js.format, "json");
+        assert!(json_path.is_file());
+        let parsed: serde_json::Value = serde_json::from_str(&js.content).unwrap();
+        assert_eq!(parsed["annotations"].as_array().unwrap().len(), 1);
+
+        assert!(reopened.delete_book_annotation(sha, &loaded_anns[0].id).unwrap());
+        assert!(reopened.list_book_annotations(sha).is_empty());
+        assert!(reopened.list_annotation_counts().is_empty());
+    }
 }
-
-

@@ -1,12 +1,12 @@
 [Desktop Entry]
 Name=Raivo Archive
 Comment=Zero-chokepoint decentralized digital library reader
-Exec=reader-tauri %u
+Exec=reader-tauri %U
 Icon=org.raivoarchive.reader
 Terminal=false
 Type=Application
 Categories=Education;Literature;Network;Office;
-Keywords=books;library;epub;pdf;fb2;cbz;bittorrent;opds;nostr;decentralized;
-MimeType=x-scheme-handler/raivo;
+Keywords=books;library;rbk;rpk;epub;pdf;fb2;cbz;bittorrent;opds;nostr;decentralized;
+MimeType=x-scheme-handler/raivo;application/x-raivo-book;application/x-raivo-pack;application/x-raivo-zdict;application/x-raivo-rnlm;application/epub+zip;application/pdf;application/x-fictionbook+xml;application/vnd.comicbook+zip;
 StartupNotify=true
 StartupWMClass=reader-tauri

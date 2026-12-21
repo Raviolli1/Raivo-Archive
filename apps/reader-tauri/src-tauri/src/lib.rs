@@ -5,6 +5,7 @@
 //! - Linux, macOS, and Windows Desktop via `src/main.rs`
 //! - Android (SDK >= 24) and iOS (>= 15.0) via `#[cfg_attr(mobile, tauri::mobile_entry_point)]`
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,14 +19,15 @@ use manifest::{
 };
 use pin_daemon::PinCatalogFile;
 use reader_core::{
-    build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, ComicPagePayload,
-    CuratorSyncSummary, DownloadJob, DownloadRequest, ExportedBookFile, FetchedFacsimilePage,
-    FetchedTier2Asset, InstalledCodecInfo, NostrDirectoryRefreshReport, NostrIdentityView,
-    NostrPublishReport, NostrRelayPreset, NostrRelaySubscription, OpdsCatalogPreset,
-    OpdsCatalogView, PackImportReport, ParsedComicBook, ParsedEpubBook, PublishPreview,
-    PublishShardRequest, PublishShardResult, PublishedShardProfile, ReaderEngine,
-    ReaderSearchRequest, ReaderSettings, ReadingProgress, RpkPackOverview, StorageLocationUpdate,
-    SwarmTrackerImportReport, SwarmTrackerPreview, UpdateCheckResult, WifiSyncStatus,
+    build_minimal_epub_bytes, AppStatusSnapshot, BookAnnotation, CachedBookEntry, ComicPagePayload,
+    CuratorSyncSummary, DownloadJob, DownloadRequest, ExportedAnnotationsResult, ExportedBookFile,
+    FetchedFacsimilePage, FetchedTier2Asset, InstalledCodecInfo, NostrDirectoryRefreshReport,
+    NostrIdentityView, NostrPublishReport, NostrRelayPreset, NostrRelaySubscription,
+    OpdsCatalogPreset, OpdsCatalogView, PackImportReport, ParsedComicBook, ParsedEpubBook,
+    PublishPreview, PublishShardRequest, PublishShardResult, PublishedShardProfile, ReaderEngine,
+    ReaderSearchRequest, ReaderSettings, ReadingProgress, RpkPackOverview, SaveAnnotationRequest,
+    StorageLocationUpdate, SwarmTrackerImportReport, SwarmTrackerPreview, UpdateCheckResult,
+    WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -49,6 +51,7 @@ pub const STARTER_CATALOG_PACK_URL: &str =
 pub struct AppState {
     pub engine: Arc<ReaderEngine>,
     pub pending_deep_links: Mutex<Vec<String>>,
+    pub pending_open_files: Mutex<Vec<String>>,
 }
 
 /// Metadata exposed to the UI for the opt-in, 1-click removable Public-Domain Starter Catalog.
@@ -248,6 +251,12 @@ fn remove_curator_subscription(
 #[tauri::command]
 fn take_pending_deep_links(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let mut guard = state.pending_deep_links.lock().unwrap();
+    Ok(std::mem::take(&mut *guard))
+}
+
+#[tauri::command]
+fn take_pending_open_files(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let mut guard = state.pending_open_files.lock().unwrap();
     Ok(std::mem::take(&mut *guard))
 }
 
@@ -761,6 +770,75 @@ fn get_reading_progress(
 }
 
 #[tauri::command]
+fn list_reading_progress(
+    state: State<'_, AppState>,
+) -> Result<HashMap<String, ReadingProgress>, String> {
+    Ok(state.engine.list_reading_progress())
+}
+
+#[tauri::command]
+fn list_book_annotations(
+    state: State<'_, AppState>,
+    file_sha256: String,
+) -> Result<Vec<BookAnnotation>, String> {
+    Ok(state.engine.list_book_annotations(&file_sha256))
+}
+
+#[tauri::command]
+fn list_annotation_counts(state: State<'_, AppState>) -> Result<HashMap<String, usize>, String> {
+    Ok(state.engine.list_annotation_counts())
+}
+
+#[tauri::command]
+fn save_book_annotation(
+    state: State<'_, AppState>,
+    request: SaveAnnotationRequest,
+) -> Result<BookAnnotation, String> {
+    state
+        .engine
+        .save_book_annotation(request)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_book_annotation(
+    state: State<'_, AppState>,
+    file_sha256: String,
+    annotation_id: String,
+) -> Result<bool, String> {
+    state
+        .engine
+        .delete_book_annotation(&file_sha256, &annotation_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_book_annotations(
+    state: State<'_, AppState>,
+    file_sha256: String,
+    format: String,
+    output_path: Option<String>,
+    title_override: Option<String>,
+    author_override: Option<String>,
+) -> Result<ExportedAnnotationsResult, String> {
+    let out = output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    state
+        .engine
+        .export_book_annotations(
+            &file_sha256,
+            &format,
+            out.as_deref(),
+            title_override.as_deref(),
+            author_override.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn start_wifi_sync(
     state: State<'_, AppState>,
     port: Option<u16>,
@@ -1040,6 +1118,8 @@ async fn pick_export_save_path(
         let (title, filter_name, ext) = match clean_fmt.as_str() {
             "html" | "htm" => ("Export Standalone HTML5 Book", "HTML Document", "html"),
             "rbk" | "rbook" => ("Export Canonical Raivo Book (.rbk)", "Raivo Canonical Book", "rbk"),
+            "md" | "markdown" => ("Export Reading Notes (Markdown)", "Markdown Notes", "md"),
+            "json" => ("Export Reading Notes (JSON)", "JSON Notes", "json"),
             _ => ("Export EPUB 3.3 Book", "EPUB 3.3 Ebook", "epub"),
         };
         let suggested = if default_name.trim().is_empty() {
@@ -1974,6 +2054,121 @@ pub fn build_minimal_pdf_bytes(title: &str, subtitle: &str, body: &str) -> Vec<u
     pdf
 }
 
+/// Supported extensions for OS double-click ("Open With") and CLI launch arguments.
+const SUPPORTED_OPEN_FILE_EXTS: &[&str] = &[
+    "rbk", "rbook", "rpk", "epub", "pdf", "fb2", "cbz", "cbr", "djvu", "mobi", "azw3", "txt",
+    "zdict", "rnlm",
+];
+
+/// Returns `true` when `path` carries a supported Raivo Archive book, solid pack, or codec extension.
+pub fn is_supported_open_file_path(path: &Path) -> bool {
+    let lower_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower_name.ends_with(".fb2.zip") {
+        return true;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower_ext = ext.to_ascii_lowercase();
+    SUPPORTED_OPEN_FILE_EXTS
+        .iter()
+        .any(|supported| *supported == lower_ext)
+}
+
+/// Parses a single OS launch argument or `file://` URL into an existing, supported local file path.
+pub fn extract_openable_file_path(raw: &str, cwd: Option<&Path>) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("raivo://") {
+        return None;
+    }
+
+    let candidate: PathBuf = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let parsed = tauri::Url::parse(trimmed).ok()?;
+        parsed.to_file_path().ok()?
+    } else {
+        let p = PathBuf::from(trimmed);
+        if p.is_relative() {
+            if let Some(base) = cwd {
+                base.join(p)
+            } else {
+                p
+            }
+        } else {
+            p
+        }
+    };
+
+    if !is_supported_open_file_path(&candidate) || !candidate.is_file() {
+        return None;
+    }
+
+    let resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
+    Some(resolved.to_string_lossy().into_owned())
+}
+
+/// Splits raw CLI / single-instance arguments into deduplicated `(raivo_deep_links, open_file_paths)`.
+pub fn collect_launch_items_from_args<I, S>(
+    args: I,
+    cwd: Option<&Path>,
+) -> (Vec<String>, Vec<String>)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut deep_links = Vec::new();
+    let mut open_files = Vec::new();
+    for raw in args {
+        let s = raw.as_ref().trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.len() >= 8 && s[..8].eq_ignore_ascii_case("raivo://") {
+            if !deep_links.iter().any(|existing| existing == s) {
+                deep_links.push(s.to_owned());
+            }
+        } else if let Some(file_path) = extract_openable_file_path(s, cwd) {
+            if !open_files.iter().any(|existing| existing == &file_path) {
+                open_files.push(file_path);
+            }
+        }
+    }
+    (deep_links, open_files)
+}
+
+fn push_unique_paths(dest: &mut Vec<String>, incoming: &[String]) {
+    for item in incoming {
+        if !dest.iter().any(|existing| existing == item) {
+            dest.push(item.clone());
+        }
+    }
+}
+
+fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn enqueue_and_emit_open_files(app: &tauri::AppHandle, files: Vec<String>) {
+    if files.is_empty() {
+        return;
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        let mut guard = state.pending_open_files.lock().unwrap();
+        push_unique_paths(&mut guard, &files);
+    }
+    let _ = app.emit("raivo-open-files", &files);
+    focus_main_window(app);
+}
+
 /// Starts the Tauri v2 native desktop or mobile application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -1988,10 +2183,18 @@ pub fn run() {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let cwd_path = if cwd.trim().is_empty() {
+                None
+            } else {
+                Some(Path::new(&cwd))
+            };
+            let (_links, open_files) =
+                collect_launch_items_from_args(args.iter().skip(1), cwd_path);
+            if !open_files.is_empty() {
+                enqueue_and_emit_open_files(app, open_files);
+            } else {
+                focus_main_window(app);
             }
         }));
     }
@@ -2008,30 +2211,36 @@ pub fn run() {
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
             let mut initial_links = Vec::new();
+            let mut initial_open_files = Vec::new();
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for u in urls {
                     let s = u.to_string();
                     if s.len() >= 8 && s[..8].eq_ignore_ascii_case("raivo://") {
-                        initial_links.push(s);
+                        if !initial_links.iter().any(|existing| existing == &s) {
+                            initial_links.push(s);
+                        }
+                    } else if u.scheme() == "file" {
+                        if let Some(fp) = extract_openable_file_path(&s, None) {
+                            push_unique_paths(&mut initial_open_files, &[fp]);
+                        }
                     }
                 }
             }
-            for arg in std::env::args().skip(1) {
-                if arg.len() >= 8
-                    && arg[..8].eq_ignore_ascii_case("raivo://")
-                    && !initial_links.iter().any(|existing| existing == &arg)
-                {
-                    initial_links.push(arg);
-                }
-            }
+            let cwd = std::env::current_dir().ok();
+            let (arg_links, arg_files) =
+                collect_launch_items_from_args(std::env::args().skip(1), cwd.as_deref());
+            push_unique_paths(&mut initial_links, &arg_links);
+            push_unique_paths(&mut initial_open_files, &arg_files);
 
             app.manage(AppState {
                 engine: Arc::new(engine),
                 pending_deep_links: Mutex::new(initial_links),
+                pending_open_files: Mutex::new(initial_open_files),
             });
 
             let app_handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
+                let mut opened_files = Vec::new();
                 for url in event.urls() {
                     let s = url.to_string();
                     if s.len() >= 8 && s[..8].eq_ignore_ascii_case("raivo://") {
@@ -2039,11 +2248,15 @@ pub fn run() {
                             state.pending_deep_links.lock().unwrap().push(s.clone());
                         }
                         let _ = app_handle.emit("raivo-deep-link", &s);
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
+                        focus_main_window(&app_handle);
+                    } else if url.scheme() == "file" {
+                        if let Some(fp) = extract_openable_file_path(&s, None) {
+                            push_unique_paths(&mut opened_files, &[fp]);
                         }
                     }
+                }
+                if !opened_files.is_empty() {
+                    enqueue_and_emit_open_files(&app_handle, opened_files);
                 }
             });
 
@@ -2059,6 +2272,7 @@ pub fn run() {
             add_curator_subscription,
             remove_curator_subscription,
             take_pending_deep_links,
+            take_pending_open_files,
             preview_curator_input,
             confirm_subscribe_invite,
             confirm_import_curator_pack,
@@ -2109,6 +2323,12 @@ pub fn run() {
             read_pdf_base64,
             save_reading_progress,
             get_reading_progress,
+            list_reading_progress,
+            list_book_annotations,
+            list_annotation_counts,
+            save_book_annotation,
+            delete_book_annotation,
+            export_book_annotations,
             start_wifi_sync,
             stop_wifi_sync,
             get_wifi_sync_status,
@@ -2211,6 +2431,53 @@ mod tests {
         let sha = shannon_hits.hits[0].doc.file_sha256.as_deref().unwrap();
         let b64 = engine.read_pdf_base64(sha).unwrap();
         assert!(b64.starts_with("JVBERi0xLjQ")); // "%PDF-1.4" in Base64!
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_arg_parser_extracts_supported_files_file_urls_and_deep_links() {
+        let dir = std::env::temp_dir().join(format!(
+            "raivo-open-file-args-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let rbk_path = dir.join("Shannon 1948.rbk");
+        let rpk_path = dir.join("starter.rpk");
+        let zdict_path = dir.join("en-prose.zdict");
+        let fb2zip_path = dir.join("tolstoy.fb2.zip");
+        let exe_path = dir.join("ignored.exe");
+        for p in [&rbk_path, &rpk_path, &zdict_path, &fb2zip_path, &exe_path] {
+            fs::write(p, b"test-bytes").unwrap();
+        }
+
+        let file_url = tauri::Url::from_file_path(&rbk_path).unwrap().to_string();
+        let args = vec![
+            "--devtools".to_owned(),
+            "raivo://subscribe?alias=Test&pk=pk:abc".to_owned(),
+            file_url,
+            "starter.rpk".to_owned(),
+            zdict_path.to_string_lossy().into_owned(),
+            fb2zip_path.to_string_lossy().into_owned(),
+            exe_path.to_string_lossy().into_owned(),
+            dir.join("missing.epub").to_string_lossy().into_owned(),
+            // Duplicate path should be deduplicated cleanly
+            rpk_path.to_string_lossy().into_owned(),
+        ];
+
+        let (links, files) = collect_launch_items_from_args(&args, Some(&dir));
+        assert_eq!(links, vec!["raivo://subscribe?alias=Test&pk=pk:abc".to_owned()]);
+        assert_eq!(files.len(), 4);
+        assert!(files.iter().any(|p| p.ends_with("Shannon 1948.rbk")));
+        assert!(files.iter().any(|p| p.ends_with("starter.rpk")));
+        assert!(files.iter().any(|p| p.ends_with("en-prose.zdict")));
+        assert!(files.iter().any(|p| p.ends_with("tolstoy.fb2.zip")));
+
+        assert!(is_supported_open_file_path(Path::new("model.RNLM")));
+        assert!(is_supported_open_file_path(Path::new("manga.cbz")));
+        assert!(!is_supported_open_file_path(Path::new("archive.tar.gz")));
 
         let _ = fs::remove_dir_all(&dir);
     }

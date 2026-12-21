@@ -352,7 +352,46 @@ export interface ReadingProgress {
   chapter_index: number;
   pdf_page: number;
   scroll_ratio: number;
+  total_chapters?: number | null;
+  total_pages?: number | null;
+  progress_percent?: number | null;
   updated_at: number;
+}
+
+export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink';
+
+export interface BookAnnotation {
+  id: string;
+  file_sha256: string;
+  chapter_index: number;
+  chapter_title: string;
+  quote: string;
+  prefix_context: string;
+  suffix_context: string;
+  color: HighlightColor;
+  note: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SaveAnnotationRequest {
+  id?: string | null;
+  file_sha256: string;
+  chapter_index: number;
+  chapter_title: string;
+  quote: string;
+  prefix_context: string;
+  suffix_context: string;
+  color: HighlightColor;
+  note: string;
+}
+
+export interface ExportedAnnotationsResult {
+  format: string;
+  output_path: string;
+  byte_len: number;
+  annotation_count: number;
+  content: string;
 }
 
 export interface SampleBootstrapResult {

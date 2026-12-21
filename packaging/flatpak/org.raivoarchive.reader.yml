@@ -23,6 +23,7 @@ modules:
       - install -d /app/lib
       - cp -a libs/*.so* /app/lib/
       - install -Dm644 org.raivoarchive.reader.desktop /app/share/applications/org.raivoarchive.reader.desktop
+      - install -Dm644 org.raivoarchive.reader.xml /app/share/mime/packages/org.raivoarchive.reader.xml
       - install -Dm644 org.raivoarchive.reader.metainfo.xml /app/share/metainfo/org.raivoarchive.reader.metainfo.xml
       - install -Dm644 icons/32x32.png /app/share/icons/hicolor/32x32/apps/org.raivoarchive.reader.png
       - install -Dm644 icons/128x128.png /app/share/icons/hicolor/128x128/apps/org.raivoarchive.reader.png
@@ -36,6 +37,8 @@ modules:
         dest: libs
       - type: file
         path: org.raivoarchive.reader.desktop
+      - type: file
+        path: org.raivoarchive.reader.xml
       - type: file
         path: org.raivoarchive.reader.metainfo.xml
       - type: dir

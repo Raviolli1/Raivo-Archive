@@ -4,8 +4,10 @@ import {
   addNostrRelay,
   addOpdsCatalog,
   checkForUpdates,
+  deleteBookAnnotation,
   discoverNostrDirectory,
   enableStarterCatalog,
+  exportBookAnnotations,
   exportBookEpub3,
   exportBookHtml,
   exportSwarmTrackerPinCatalog,
@@ -13,13 +15,17 @@ import {
   getNostrIdentity,
   getStarterCatalogInfo,
   importSwarmTrackerCatalog,
+  installCodecArtifact,
   installLatestUpdate,
+  listAnnotationCounts,
+  listBookAnnotations,
   listInstalledCodecs,
   listLocalLibrary,
   listNostrRelayPresets,
   listNostrRelays,
   listOpdsCatalogs,
   listOpdsPresets,
+  listReadingProgress,
   openEpubBook,
   pickBooksStorageFolder,
   previewSwarmTracker,
@@ -27,12 +33,15 @@ import {
   publishCuratorToNostr,
   removeNostrRelay,
   removeOpdsCatalog,
+  saveBookAnnotation,
+  saveReadingProgress,
   searchCatalog,
   setBooksStorageDir,
   startDownload,
   startWifiSync,
   stopWifiSync,
   syncCurators,
+  takePendingOpenFiles,
   toggleOpdsCatalog,
   togglePinBook,
   updateNostrRelay,
@@ -161,13 +170,74 @@ describe('dual-mode reader backend contract', () => {
     const epub = await openEpubBook(shelf[0].file_sha256);
     expect(epub.chapters.length).toBeGreaterThanOrEqual(2);
 
+    // Reading progress map + annotations CRUD & Markdown/JSON export lifecycle
+    const targetSha = shelf[0].file_sha256;
+    await saveReadingProgress({
+      file_sha256: targetSha,
+      chapter_index: 1,
+      pdf_page: 1,
+      scroll_ratio: 0.4,
+      total_chapters: epub.chapters.length,
+      total_pages: null,
+      progress_percent: 70,
+      updated_at: 1700000100,
+    });
+    const allProg = await listReadingProgress();
+    expect(allProg[targetSha.toLowerCase()]?.progress_percent).toBe(70);
+
+    const savedAnn = await saveBookAnnotation({
+      file_sha256: targetSha,
+      chapter_index: 0,
+      chapter_title: epub.chapters[0].title,
+      quote: 'Information entropy measures uncertainty.',
+      prefix_context: 'In section 1, ',
+      suffix_context: ' across discrete channels.',
+      color: 'yellow',
+      note: 'Key foundational definition',
+    });
+    expect(savedAnn.id).toBeTruthy();
+    expect(await listBookAnnotations(targetSha)).toHaveLength(1);
+    expect((await listAnnotationCounts())[targetSha.toLowerCase()]).toBe(1);
+
+    const updatedAnn = await saveBookAnnotation({
+      id: savedAnn.id,
+      file_sha256: targetSha,
+      chapter_index: 0,
+      chapter_title: epub.chapters[0].title,
+      quote: savedAnn.quote,
+      prefix_context: savedAnn.prefix_context,
+      suffix_context: savedAnn.suffix_context,
+      color: 'blue',
+      note: 'Revised note',
+    });
+    expect(updatedAnn.id).toBe(savedAnn.id);
+    expect(updatedAnn.color).toBe('blue');
+
+    const mdExport = await exportBookAnnotations(targetSha, 'md', null, shelf[0].title, shelf[0].author);
+    expect(mdExport.format).toBe('md');
+    expect(mdExport.annotation_count).toBe(1);
+    expect(mdExport.content).toContain('> Information entropy measures uncertainty.');
+    expect(mdExport.content).toContain('Revised note');
+
+    const jsonExport = await exportBookAnnotations(targetSha, 'json', null, shelf[0].title, shelf[0].author);
+    expect(jsonExport.format).toBe('json');
+    expect(JSON.parse(jsonExport.content).annotations).toHaveLength(1);
+
+    expect(await deleteBookAnnotation(targetSha, savedAnn.id)).toBe(true);
+    expect(await listBookAnnotations(targetSha)).toHaveLength(0);
+
     const exportedEpub = await exportBookEpub3(shelf[0].file_sha256);
     expect(exportedEpub.format).toBe('epub');
     expect(exportedEpub.output_path.endsWith('.epub')).toBe(true);
     const exportedHtml = await exportBookHtml(shelf[0].file_sha256);
     expect(exportedHtml.format).toBe('html');
     expect(exportedHtml.output_path.endsWith('.html')).toBe(true);
-    expect(Array.isArray(await listInstalledCodecs())).toBe(true);
+    expect(await takePendingOpenFiles()).toEqual([]);
+    const zdict = await installCodecArtifact('/codecs/raivo-dict-en-prose-v1.zdict');
+    expect(zdict.codec).toBe('zstd_dict');
+    const rnlm = await installCodecArtifact('/codecs/raivo-rwkv-int8-v1.rnlm');
+    expect(rnlm.codec).toBe('neural_ans');
+    expect((await listInstalledCodecs()).length).toBeGreaterThanOrEqual(2);
 
     const sync = await startWifiSync(8088, true);
     expect(sync.running).toBe(true);
@@ -189,5 +259,3 @@ describe('dual-mode reader backend contract', () => {
     expect(install.mode).toBe('opened_release_page');
   });
 });
-
-
