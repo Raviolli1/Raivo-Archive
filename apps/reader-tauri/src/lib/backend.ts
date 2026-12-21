@@ -61,6 +61,7 @@ let previewSettings: ReaderSettings = {
   offline_sqlite_path: null,
   wifi_sync_port: 8088,
   wifi_sync_require_pin: true,
+  ui_locale: 'auto',
 };
 
 let previewWifi: WifiSyncStatus | null = null;
@@ -196,6 +197,69 @@ const previewCatalog: CatalogDocument[] = [
     oa_pdf_url: null,
     retrieval_json: null,
   },
+  {
+    work_cluster_id: 'W-QUIJOTE-1605',
+    title: 'Don Quijote de la Mancha',
+    author: 'Miguel de Cervantes Saavedra',
+    isbn13: null,
+    doi: null,
+    language: 'es',
+    format: 'epub',
+    year: 1605,
+    is_stem: false,
+    filesize: 985_200,
+    demand_score: 88,
+    file_sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccdde001',
+    file_md5: null,
+    bt2_merkle_root: null,
+    v1_infohash: null,
+    v2_infohash: null,
+    collection_name: 'world-classics-es',
+    oa_pdf_url: null,
+    retrieval_json: null,
+  },
+  {
+    work_cluster_id: 'W-MISERABLES-1862',
+    title: 'Les Misérables',
+    author: 'Victor Hugo',
+    isbn13: null,
+    doi: null,
+    language: 'fr',
+    format: 'epub',
+    year: 1862,
+    is_stem: false,
+    filesize: 1_510_400,
+    demand_score: 84,
+    file_sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccdde002',
+    file_md5: null,
+    bt2_merkle_root: null,
+    v1_infohash: null,
+    v2_infohash: null,
+    collection_name: 'world-classics-fr',
+    oa_pdf_url: null,
+    retrieval_json: null,
+  },
+  {
+    work_cluster_id: 'W-DAODEJING',
+    title: '道德經 — 量子與古典哲學注釋',
+    author: '老子',
+    isbn13: null,
+    doi: null,
+    language: 'zh',
+    format: 'epub',
+    year: 1920,
+    is_stem: false,
+    filesize: 320_000,
+    demand_score: 79,
+    file_sha256: 'a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccdde003',
+    file_md5: null,
+    bt2_merkle_root: null,
+    v1_infohash: null,
+    v2_infohash: null,
+    collection_name: 'world-classics-zh',
+    oa_pdf_url: null,
+    retrieval_json: null,
+  },
 ];
 
 let previewOpdsCatalogs: OpdsCatalogView[] = [];
@@ -205,6 +269,13 @@ const previewNostrIdentity: NostrIdentityView = {
   short_pubkey: 'a1b2c3d4…ddeeff',
 };
 
+function foldPreviewText(s: string): string {
+  return s
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
 export async function getAppStatus(): Promise<AppStatusSnapshot> {
   if (isTauriRuntime()) {
     return invoke<AppStatusSnapshot>('get_app_status');
@@ -212,7 +283,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
   const used = previewBooks.reduce((a, b) => a + b.size_bytes, 0);
   const uploaded = previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
   return {
-    app_version: '0.7.0',
+    app_version: '0.8.0',
     data_dir: '~/.local/share/org.raivoarchive.reader',
     effective_books_dir:
       previewSettings.books_storage_dir ?? '~/.local/share/org.raivoarchive.reader/books',
@@ -239,16 +310,43 @@ export async function searchCatalog(request: ReaderSearchRequest): Promise<Feder
   if (isTauriRuntime()) {
     return invoke<FederatedSearchResponse>('search_catalog', { request });
   }
-  const q = request.text.trim().toLowerCase();
-  const filtered = previewCatalog.filter((doc) => {
-    if (q && !`${doc.title} ${doc.author ?? ''}`.toLowerCase().includes(q)) return false;
-    if (request.format && doc.format.toLowerCase() !== request.format.toLowerCase()) return false;
-    if (request.language && (doc.language ?? '').toLowerCase() !== request.language.toLowerCase()) return false;
+  const q = foldPreviewText(request.text.trim());
+  const matchesBase = (doc: CatalogDocument, includeLang: boolean, includeFmt: boolean) => {
+    if (q && !foldPreviewText(`${doc.title} ${doc.author ?? ''}`).includes(q)) return false;
+    if (includeFmt && request.format && doc.format.toLowerCase() !== request.format.toLowerCase())
+      return false;
+    if (
+      includeLang &&
+      request.language &&
+      (doc.language ?? '').toLowerCase() !== request.language.toLowerCase()
+    )
+      return false;
     if (request.is_stem !== null && doc.is_stem !== request.is_stem) return false;
     if (request.year_min !== null && (doc.year ?? 0) < request.year_min) return false;
     if (request.year_max !== null && (doc.year ?? 9999) > request.year_max) return false;
     return true;
-  });
+  };
+  const filtered = previewCatalog.filter((doc) => matchesBase(doc, true, true));
+
+  const langCounts = new Map<string, number>();
+  for (const doc of previewCatalog.filter((d) => matchesBase(d, false, true))) {
+    if (doc.language) {
+      const code = doc.language.toLowerCase();
+      langCounts.set(code, (langCounts.get(code) ?? 0) + 1);
+    }
+  }
+  const fmtCounts = new Map<string, number>();
+  for (const doc of previewCatalog.filter((d) => matchesBase(d, true, false))) {
+    const code = doc.format.toLowerCase();
+    fmtCounts.set(code, (fmtCounts.get(code) ?? 0) + 1);
+  }
+  const language_facets = [...langCounts.entries()]
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  const format_facets = [...fmtCounts.entries()]
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+
   return {
     hits: filtered.map((doc) => {
       const primary =
@@ -325,6 +423,8 @@ export async function searchCatalog(request: ReaderSearchRequest): Promise<Feder
       remote_bytes_fetched: 393_216,
       total_index_bytes: 1_572_864,
     },
+    language_facets,
+    format_facets,
   };
 }
 
@@ -551,6 +651,14 @@ export async function updateSettings(settings: ReaderSettings): Promise<AppStatu
     return invoke<AppStatusSnapshot>('update_settings', { settings });
   }
   previewSettings = settings;
+  return getAppStatus();
+}
+
+export async function setUiLocale(locale: string): Promise<AppStatusSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<AppStatusSnapshot>('set_ui_locale', { locale });
+  }
+  previewSettings = { ...previewSettings, ui_locale: locale || 'auto' };
   return getAppStatus();
 }
 

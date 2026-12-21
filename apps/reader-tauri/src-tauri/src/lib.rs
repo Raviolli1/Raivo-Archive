@@ -519,6 +519,14 @@ async fn update_settings(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+fn set_ui_locale(state: State<'_, AppState>, locale: String) -> Result<AppStatusSnapshot, String> {
+    state
+        .engine
+        .set_ui_locale(&locale)
+        .map_err(|e| e.to_string())
+}
+
 /// Outcome returned after launching a verified installer update or opening the GitHub Release page.
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateInstallOutcome {
@@ -1535,6 +1543,7 @@ pub fn run() {
             stop_wifi_sync,
             get_wifi_sync_status,
             update_settings,
+            set_ui_locale,
             set_books_storage_dir,
             pick_books_storage_folder,
             open_books_folder,

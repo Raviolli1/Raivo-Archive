@@ -1,17 +1,31 @@
 //! Multi-shard Tantivy searcher over Base + Incremental Delta shards with
-//! tombstone filtering, work deduplication (newer delta wins), and demand-boosted BM25.
+//! tombstone filtering, work deduplication (newer delta wins), demand-boosted BM25,
+//! multilingual query parsing with automatic typo-tolerant fallback, and zero-allocation
+//! dynamic language/format facet aggregation.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use tantivy::collector::TopDocs;
-use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery};
+use tantivy::collector::{Collector, SegmentCollector, TopDocs};
+use tantivy::columnar::StrColumn;
+use tantivy::query::{
+    AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, QueryParser, RangeQuery,
+    TermQuery,
+};
 use tantivy::schema::{IndexRecordOption, Value};
-use tantivy::{Index, IndexReader, ReloadPolicy, TantivyDocument, Term};
+use tantivy::{
+    DocId, Index, IndexReader, ReloadPolicy, Score, SegmentOrdinal, SegmentReader,
+    TantivyDocument, Term,
+};
 use thiserror::Error;
 
 use crate::schema::{
-    CatalogDocument, CatalogSchema, SearchHit, SearchQuery, SearchResponse, TelemetrySnapshot,
+    CatalogDocument, CatalogSchema, FacetBucket, SearchHit, SearchQuery, SearchResponse,
+    TelemetrySnapshot,
+};
+use crate::tokenizer::{
+    contains_cjk, language_code_variants, normalize_language_code, register_multilingual_tokenizer,
+    tokenize_multilingual,
 };
 use crate::vfs::{ChunkedVfsDirectory, VfsTelemetry};
 
@@ -31,6 +45,174 @@ struct OpenedShard {
     reader: IndexReader,
     telemetry: Arc<VfsTelemetry>,
     tombstones: Vec<String>,
+}
+
+/// Aggregated fast-field facet counts + exact matched document count from a shard query.
+#[derive(Debug, Default, Clone)]
+struct ShardFacetTotals {
+    matched_docs: u64,
+    languages: HashMap<String, u64>,
+    formats: HashMap<String, u64>,
+}
+
+/// Zero-allocation-per-doc Tantivy collector counting fast-field `language` and/or `format`
+/// term ordinals directly over [`StrColumn`]s, resolving ordinal strings once per segment.
+struct FastFacetCollector {
+    collect_language: bool,
+    collect_format: bool,
+}
+
+impl FastFacetCollector {
+    fn language_only() -> Self {
+        Self {
+            collect_language: true,
+            collect_format: false,
+        }
+    }
+
+    fn format_only() -> Self {
+        Self {
+            collect_language: false,
+            collect_format: true,
+        }
+    }
+}
+
+struct FastFacetSegmentCollector {
+    matched_docs: u64,
+    lang_col: Option<StrColumn>,
+    lang_counts: Vec<u64>,
+    fmt_col: Option<StrColumn>,
+    fmt_counts: Vec<u64>,
+}
+
+impl Collector for FastFacetCollector {
+    type Fruit = ShardFacetTotals;
+    type Child = FastFacetSegmentCollector;
+
+    fn for_segment(
+        &self,
+        _segment_local_id: SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let lang_col = if self.collect_language {
+            segment.fast_fields().str("language")?
+        } else {
+            None
+        };
+        let lang_len = lang_col.as_ref().map(|c| c.num_terms()).unwrap_or(0);
+
+        let fmt_col = if self.collect_format {
+            segment.fast_fields().str("format")?
+        } else {
+            None
+        };
+        let fmt_len = fmt_col.as_ref().map(|c| c.num_terms()).unwrap_or(0);
+
+        Ok(FastFacetSegmentCollector {
+            matched_docs: 0,
+            lang_col,
+            lang_counts: vec![0u64; lang_len],
+            fmt_col,
+            fmt_counts: vec![0u64; fmt_len],
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
+        let mut merged = ShardFacetTotals::default();
+        for f in segment_fruits {
+            merged.matched_docs += f.matched_docs;
+            for (k, v) in f.languages {
+                *merged.languages.entry(k).or_insert(0) += v;
+            }
+            for (k, v) in f.formats {
+                *merged.formats.entry(k).or_insert(0) += v;
+            }
+        }
+        Ok(merged)
+    }
+}
+
+impl SegmentCollector for FastFacetSegmentCollector {
+    type Fruit = ShardFacetTotals;
+
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        self.matched_docs += 1;
+        if let Some(ref col) = self.lang_col {
+            if let Some(ord) = col.ords().first(doc) {
+                let idx = ord as usize;
+                if idx < self.lang_counts.len() {
+                    self.lang_counts[idx] += 1;
+                }
+            }
+        }
+        if let Some(ref col) = self.fmt_col {
+            if let Some(ord) = col.ords().first(doc) {
+                let idx = ord as usize;
+                if idx < self.fmt_counts.len() {
+                    self.fmt_counts[idx] += 1;
+                }
+            }
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        let mut out = ShardFacetTotals {
+            matched_docs: self.matched_docs,
+            languages: HashMap::new(),
+            formats: HashMap::new(),
+        };
+
+        if let Some(col) = self.lang_col {
+            let mut buf = String::new();
+            for (ord, count) in self.lang_counts.into_iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                buf.clear();
+                if col.ord_to_str(ord as u64, &mut buf).unwrap_or(false) {
+                    if let Some(norm) = normalize_language_code(&buf) {
+                        *out.languages.entry(norm).or_insert(0) += count;
+                    }
+                }
+            }
+        }
+
+        if let Some(col) = self.fmt_col {
+            let mut buf = String::new();
+            for (ord, count) in self.fmt_counts.into_iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                buf.clear();
+                if col.ord_to_str(ord as u64, &mut buf).unwrap_or(false) {
+                    let norm = buf.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        *out.formats.entry(norm).or_insert(0) += count;
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+
+/// Converts a raw facet count map into sorted [`FacetBucket`]s (descending by count,
+/// tie-broken alphabetically by value).
+pub fn sort_facet_buckets(counts: HashMap<String, u64>, max_buckets: usize) -> Vec<FacetBucket> {
+    let mut out: Vec<FacetBucket> = counts
+        .into_iter()
+        .filter(|(k, v)| !k.trim().is_empty() && *v > 0)
+        .map(|(value, count)| FacetBucket { value, count })
+        .collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+    out.truncate(max_buckets);
+    out
 }
 
 /// Searches across an immutable Base Tantivy shard plus zero or more incremental
@@ -59,6 +241,7 @@ impl MultiShardSearcher {
             }
             let telemetry = dir.telemetry();
             let index = Index::open(dir)?;
+            register_multilingual_tokenizer(&index);
             let reader = index
                 .reader_builder()
                 .reload_policy(ReloadPolicy::Manual)
@@ -83,24 +266,93 @@ impl MultiShardSearcher {
         })
     }
 
-    /// Executes a structured + full-text search across all shards, fetching ONLY
-    /// the `128 KiB` index chunks touched by this query.
+    /// Executes a structured + multilingual full-text search across all shards, fetching
+    /// ONLY the `128 KiB` index chunks touched by this query. Automatically falls back to
+    /// edit-distance-1 typo-tolerant fuzzy matching when an exact text query finds no hits,
+    /// and returns live disjunctive language & format facet counts.
     pub fn search(&self, q: &SearchQuery) -> Result<SearchResponse, SearchError> {
+        let mut resp = self.execute_search(q, false)?;
+
+        // Automatic typo / transliteration rescue: only incur fuzzy FST expansion when
+        // the exact query matched zero hits on a non-empty free-text query!
+        if resp.hits.is_empty() && !q.text.trim().is_empty() {
+            let fuzzy_resp = self.execute_search(q, true)?;
+            if !fuzzy_resp.hits.is_empty() {
+                resp = fuzzy_resp;
+            }
+        }
+
+        Ok(resp)
+    }
+
+    fn execute_search(
+        &self,
+        q: &SearchQuery,
+        fuzzy_fallback: bool,
+    ) -> Result<SearchResponse, SearchError> {
         let limit = q.effective_limit();
         let per_shard_fetch = (limit + q.offset).saturating_mul(2).max(50);
+
+        let has_lang_filter = q
+            .language
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_fmt_filter = q.format.as_deref().is_some_and(|s| !s.trim().is_empty());
 
         // Track best hit per `work_cluster_id`: newer delta supersedes older base/delta.
         let mut merged: HashMap<String, (usize, SearchHit)> = HashMap::new();
         let mut total_candidates = 0usize;
+        let mut combined_lang_facets: HashMap<String, u64> = HashMap::new();
+        let mut combined_fmt_facets: HashMap<String, u64> = HashMap::new();
 
         for shard in &self.shards {
             let searcher = shard.reader.searcher();
-            let tantivy_query = self.build_query(searcher.index(), q)?;
-            let top_docs = searcher.search(
+            let index = searcher.index();
+            let tantivy_query = self.build_query(index, q, true, true, fuzzy_fallback)?;
+
+            // Collect TopDocs + whichever facets are NOT filtered on the main pass in ONE sweep!
+            let primary_facets_collector = FastFacetCollector {
+                collect_language: !has_lang_filter,
+                collect_format: !has_fmt_filter,
+            };
+
+            let (top_docs, primary_facets) = searcher.search(
                 &tantivy_query,
-                &TopDocs::with_limit(per_shard_fetch).order_by_score(),
+                &(
+                    TopDocs::with_limit(per_shard_fetch).order_by_score(),
+                    primary_facets_collector,
+                ),
             )?;
-            total_candidates += top_docs.len();
+            total_candidates += primary_facets.matched_docs as usize;
+
+            for (lang, cnt) in primary_facets.languages {
+                *combined_lang_facets.entry(lang).or_insert(0) += cnt;
+            }
+            for (fmt, cnt) in primary_facets.formats {
+                *combined_fmt_facets.entry(fmt).or_insert(0) += cnt;
+            }
+
+            // Disjunctive sibling language facets: keep all sibling language counts visible
+            // even while the user is filtering by a specific language!
+            if has_lang_filter {
+                let lang_query = self.build_query(index, q, false, true, fuzzy_fallback)?;
+                let lang_facets =
+                    searcher.search(&lang_query, &FastFacetCollector::language_only())?;
+                for (lang, cnt) in lang_facets.languages {
+                    *combined_lang_facets.entry(lang).or_insert(0) += cnt;
+                }
+            }
+
+            // Disjunctive sibling format facets: keep all sibling format counts visible
+            // while filtering by a specific format.
+            if has_fmt_filter {
+                let fmt_query = self.build_query(index, q, true, false, fuzzy_fallback)?;
+                let fmt_facets =
+                    searcher.search(&fmt_query, &FastFacetCollector::format_only())?;
+                for (fmt, cnt) in fmt_facets.formats {
+                    *combined_fmt_facets.entry(fmt).or_insert(0) += cnt;
+                }
+            }
 
             for (bm25_score, doc_addr) in top_docs {
                 let retrieved: TantivyDocument = searcher.doc(doc_addr)?;
@@ -173,6 +425,8 @@ impl MultiShardSearcher {
             hits,
             total_candidates_matched: total_candidates,
             telemetry: self.combined_telemetry(),
+            language_facets: sort_facet_buckets(combined_lang_facets, 64),
+            format_facets: sort_facet_buckets(combined_fmt_facets, 32),
         })
     }
 
@@ -190,45 +444,95 @@ impl MultiShardSearcher {
         agg
     }
 
-    fn build_query(&self, index: &Index, q: &SearchQuery) -> Result<Box<dyn Query>, SearchError> {
+    fn build_query(
+        &self,
+        index: &Index,
+        q: &SearchQuery,
+        include_language: bool,
+        include_format: bool,
+        fuzzy_fallback: bool,
+    ) -> Result<Box<dyn Query>, SearchError> {
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
         let trimmed = q.text.trim();
         if !trimmed.is_empty() {
-            let mut parser = QueryParser::for_index(index, vec![self.fields.title, self.fields.author]);
-            parser.set_field_boost(self.fields.title, 3.0);
-            parser.set_field_boost(self.fields.author, 2.0);
-            let parsed = parser.parse_query(trimmed)?;
-            clauses.push((Occur::Must, parsed));
+            if fuzzy_fallback {
+                if let Some(fuzzy_q) = self.build_fuzzy_text_query(trimmed) {
+                    clauses.push((Occur::Must, fuzzy_q));
+                } else {
+                    let mut parser =
+                        QueryParser::for_index(index, vec![self.fields.title, self.fields.author]);
+                    parser.set_field_boost(self.fields.title, 3.0);
+                    parser.set_field_boost(self.fields.author, 2.0);
+                    let (parsed, _errs) = parser.parse_query_lenient(trimmed);
+                    clauses.push((Occur::Must, parsed));
+                }
+            } else {
+                let mut parser =
+                    QueryParser::for_index(index, vec![self.fields.title, self.fields.author]);
+                parser.set_field_boost(self.fields.title, 3.0);
+                parser.set_field_boost(self.fields.author, 2.0);
+                let (parsed, _errs) = parser.parse_query_lenient(trimmed);
+                clauses.push((Occur::Must, parsed));
+            }
         }
 
         if let Some(ref isbn) = q.isbn13 {
-            let term = Term::from_field_text(self.fields.isbn13, isbn);
-            clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
+            let cleaned = isbn.trim();
+            if !cleaned.is_empty() {
+                let term = Term::from_field_text(self.fields.isbn13, cleaned);
+                clauses.push((
+                    Occur::Must,
+                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                ));
+            }
         }
         if let Some(ref doi) = q.doi {
-            let term = Term::from_field_text(self.fields.doi, &doi.to_ascii_lowercase());
-            clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
+            let cleaned = doi.trim().to_ascii_lowercase();
+            if !cleaned.is_empty() {
+                let term = Term::from_field_text(self.fields.doi, &cleaned);
+                clauses.push((
+                    Occur::Must,
+                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                ));
+            }
         }
-        if let Some(ref fmt) = q.format {
-            let term = Term::from_field_text(self.fields.format, &fmt.to_ascii_lowercase());
-            clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
+        if include_format {
+            if let Some(ref fmt) = q.format {
+                let cleaned = fmt.trim().to_ascii_lowercase();
+                if !cleaned.is_empty() {
+                    let term = Term::from_field_text(self.fields.format, &cleaned);
+                    clauses.push((
+                        Occur::Must,
+                        Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                    ));
+                }
+            }
         }
-        if let Some(ref lang) = q.language {
-            let term = Term::from_field_text(self.fields.language, &lang.to_ascii_lowercase());
-            clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
+        if include_language {
+            if let Some(ref lang) = q.language {
+                let variants = language_code_variants(lang);
+                if variants.len() == 1 {
+                    let term = Term::from_field_text(self.fields.language, &variants[0]);
+                    clauses.push((
+                        Occur::Must,
+                        Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+                    ));
+                } else if variants.len() > 1 {
+                    let sub: Vec<(Occur, Box<dyn Query>)> = variants
+                        .into_iter()
+                        .map(|v| {
+                            let term = Term::from_field_text(self.fields.language, &v);
+                            (
+                                Occur::Should,
+                                Box::new(TermQuery::new(term, IndexRecordOption::Basic))
+                                    as Box<dyn Query>,
+                            )
+                        })
+                        .collect();
+                    clauses.push((Occur::Must, Box::new(BooleanQuery::new(sub))));
+                }
+            }
         }
         if let Some(stem) = q.is_stem {
             let term = Term::from_field_bool(self.fields.is_stem, stem);
@@ -253,6 +557,64 @@ impl MultiShardSearcher {
             Ok(Box::new(AllQuery))
         } else {
             Ok(Box::new(BooleanQuery::new(clauses)))
+        }
+    }
+
+    /// Builds a bounded edit-distance-1 fuzzy + prefix fallback query for misspelled words
+    /// and international author transliterations (e.g. `Dostoyevsky` ↔ `Dostoevsky`,
+    /// `Feyman` ↔ `Feynman`, `Qantum` ↔ `Quantum`).
+    fn build_fuzzy_text_query(&self, raw: &str) -> Option<Box<dyn Query>> {
+        let tokens = tokenize_multilingual(raw);
+        let mut term_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        let mut seen = HashSet::new();
+
+        for tok in tokens {
+            if !seen.insert(tok.clone()) {
+                continue;
+            }
+            let char_len = tok.chars().count();
+            let dist: u8 = if contains_cjk(&tok) || char_len < 4 {
+                0
+            } else {
+                1
+            };
+
+            let title_term = Term::from_field_text(self.fields.title, &tok);
+            let author_term = Term::from_field_text(self.fields.author, &tok);
+
+            if dist > 0 {
+                let title_q: Box<dyn Query> = Box::new(BoostQuery::new(
+                    Box::new(FuzzyTermQuery::new(title_term, dist, true)),
+                    3.0,
+                ));
+                let author_q: Box<dyn Query> = Box::new(BoostQuery::new(
+                    Box::new(FuzzyTermQuery::new(author_term, dist, true)),
+                    2.0,
+                ));
+                term_clauses.push((Occur::Should, title_q));
+                term_clauses.push((Occur::Should, author_q));
+            } else {
+                let title_q: Box<dyn Query> = Box::new(BoostQuery::new(
+                    Box::new(TermQuery::new(title_term, IndexRecordOption::Basic)),
+                    3.0,
+                ));
+                let author_q: Box<dyn Query> = Box::new(BoostQuery::new(
+                    Box::new(TermQuery::new(author_term, IndexRecordOption::Basic)),
+                    2.0,
+                ));
+                term_clauses.push((Occur::Should, title_q));
+                term_clauses.push((Occur::Should, author_q));
+            }
+
+            if seen.len() >= 6 {
+                break;
+            }
+        }
+
+        if term_clauses.is_empty() {
+            None
+        } else {
+            Some(Box::new(BooleanQuery::new(term_clauses)))
         }
     }
 

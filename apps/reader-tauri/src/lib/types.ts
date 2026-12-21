@@ -55,11 +55,18 @@ export interface TelemetrySnapshot {
   total_index_bytes: number;
 }
 
+export interface FacetBucket {
+  value: string;
+  count: number;
+}
+
 export interface FederatedSearchResponse {
   hits: FederatedSearchHit[];
   curators_queried: number;
   total_candidates_matched: number;
   telemetry: TelemetrySnapshot;
+  language_facets?: FacetBucket[];
+  format_facets?: FacetBucket[];
 }
 
 export interface ReaderSearchRequest {
@@ -148,6 +155,7 @@ export interface ReaderSettings {
   offline_sqlite_path: string | null;
   wifi_sync_port: number;
   wifi_sync_require_pin: boolean;
+  ui_locale?: string;
 }
 
 export interface WifiSyncStatus {

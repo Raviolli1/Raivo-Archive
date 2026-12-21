@@ -32,12 +32,13 @@ use pin_daemon::{pin_catalog_from_swarm_tracker_entries, PinCatalogFile, Privacy
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tantivy_p2p_vfs::{
-    CatalogDocument, ChunkedVfsDirectory, HttpChunkFetcher, LocalChunkFetcher, MultiShardSearcher,
-    OfflineSqliteSearcher, SearchQuery, ShardIndexManifest, TelemetrySnapshot,
+    normalize_language_code, searcher::sort_facet_buckets, CatalogDocument, ChunkedVfsDirectory,
+    HttpChunkFetcher, LocalChunkFetcher, MultiShardSearcher, OfflineSqliteSearcher, SearchQuery,
+    ShardIndexManifest, TelemetrySnapshot,
 };
 use tracing::{info, warn};
 
-use crate::config::ReaderSettings;
+use crate::config::{normalize_ui_locale, ReaderSettings};
 use crate::epub::{parse_epub_file, ParsedEpubBook};
 use crate::error::ReaderCoreError;
 use crate::nostr::{
@@ -694,9 +695,10 @@ impl ReaderEngine {
         )
     }
 
-    /// Updates rolling cache budget, upload rate cap, background seeding toggle, storage dir, or privacy mode.
+    /// Updates rolling cache budget, upload rate cap, background seeding toggle, storage dir, locale, or privacy mode.
     pub fn update_settings(&self, mut new_settings: ReaderSettings) -> Result<AppStatusSnapshot, ReaderCoreError> {
         new_settings.books_storage_dir = normalize_optional_dir(new_settings.books_storage_dir);
+        new_settings.ui_locale = normalize_ui_locale(&new_settings.ui_locale);
         let target_books_dir = new_settings
             .books_storage_dir
             .clone()
@@ -754,6 +756,20 @@ impl ReaderEngine {
         }
 
         self.refresh_wifi_sync_catalog();
+        Ok(self.status_snapshot())
+    }
+
+    /// Persists the preferred UI display locale (`"auto"`, `"en"`, `"es"`, `"zh"`, `"ar"`, etc.)
+    /// atomically without interrupting active downloads or Hot v2 seeding.
+    pub fn set_ui_locale(&self, locale: &str) -> Result<AppStatusSnapshot, ReaderCoreError> {
+        let normalized = normalize_ui_locale(locale);
+        {
+            let mut settings_guard = self.settings.lock().unwrap();
+            if settings_guard.ui_locale != normalized {
+                settings_guard.ui_locale = normalized;
+                settings_guard.save_atomic(&self.settings_path)?;
+            }
+        }
         Ok(self.status_snapshot())
     }
 
@@ -1313,6 +1329,8 @@ impl ReaderEngine {
         let mut total_candidates = 0usize;
         let mut sources_queried = 0usize;
         let mut telemetry = TelemetrySnapshot::default();
+        let mut combined_lang_facets: HashMap<String, u64> = HashMap::new();
+        let mut combined_fmt_facets: HashMap<String, u64> = HashMap::new();
 
         if fed.curator_count() > 0 {
             let mut curator_query = query.clone();
@@ -1322,6 +1340,12 @@ impl ReaderEngine {
             sources_queried += resp.curators_queried;
             total_candidates += resp.total_candidates_matched;
             telemetry = resp.telemetry;
+            for bucket in resp.language_facets {
+                *combined_lang_facets.entry(bucket.value).or_insert(0) += bucket.count;
+            }
+            for bucket in resp.format_facets {
+                *combined_fmt_facets.entry(bucket.value).or_insert(0) += bucket.count;
+            }
             combined_hits.extend(resp.hits);
         }
 
@@ -1389,6 +1413,20 @@ impl ReaderEngine {
                         match res {
                             Ok(hits) => {
                                 total_candidates += hits.len();
+                                for h in &hits {
+                                    if let Some(norm) = h
+                                        .doc
+                                        .language
+                                        .as_deref()
+                                        .and_then(normalize_language_code)
+                                    {
+                                        *combined_lang_facets.entry(norm).or_insert(0) += 1;
+                                    }
+                                    let fmt = h.doc.format.trim().to_ascii_lowercase();
+                                    if !fmt.is_empty() {
+                                        *combined_fmt_facets.entry(fmt).or_insert(0) += 1;
+                                    }
+                                }
                                 combined_hits.extend(hits);
                                 if let Some(c) = store.find_mut(&cat_id) {
                                     if c.last_error.is_some() {
@@ -1420,6 +1458,20 @@ impl ReaderEngine {
                         match res {
                             Ok(hits) => {
                                 total_candidates += hits.len();
+                                for h in &hits {
+                                    if let Some(norm) = h
+                                        .doc
+                                        .language
+                                        .as_deref()
+                                        .and_then(normalize_language_code)
+                                    {
+                                        *combined_lang_facets.entry(norm).or_insert(0) += 1;
+                                    }
+                                    let fmt = h.doc.format.trim().to_ascii_lowercase();
+                                    if !fmt.is_empty() {
+                                        *combined_fmt_facets.entry(fmt).or_insert(0) += 1;
+                                    }
+                                }
                                 combined_hits.extend(hits);
                                 if let Some(r) = store.find_mut(&relay_id) {
                                     r.last_checked_at = Some(checked_at);
@@ -1453,6 +1505,8 @@ impl ReaderEngine {
                 curators_queried: sources_queried,
                 total_candidates_matched: total_candidates,
                 telemetry,
+                language_facets: sort_facet_buckets(combined_lang_facets, 64),
+                format_facets: sort_facet_buckets(combined_fmt_facets, 32),
             });
         }
 
@@ -1462,6 +1516,9 @@ impl ReaderEngine {
             if sqlite_path.is_file() {
                 let sqlite = OfflineSqliteSearcher::open(&sqlite_path)?;
                 let resp = sqlite.search(&query)?;
+                let language_facets = resp.language_facets;
+                let format_facets = resp.format_facets;
+                let total_matched = resp.total_candidates_matched;
                 let converted: Vec<FederatedSearchHit> = resp
                     .hits
                     .into_iter()
@@ -1479,12 +1536,13 @@ impl ReaderEngine {
                         }
                     })
                     .collect();
-                let count = converted.len();
                 return Ok(FederatedSearchResponse {
                     hits: converted,
                     curators_queried: 1,
-                    total_candidates_matched: count,
+                    total_candidates_matched: total_matched,
                     telemetry: TelemetrySnapshot::default(),
+                    language_facets,
+                    format_facets,
                 });
             }
         }
@@ -1494,6 +1552,8 @@ impl ReaderEngine {
             curators_queried: 0,
             total_candidates_matched: 0,
             telemetry: TelemetrySnapshot::default(),
+            language_facets: Vec::new(),
+            format_facets: Vec::new(),
         })
     }
 
@@ -3986,6 +4046,125 @@ mod tests {
             pin_catalog.candidates[0].infohash,
             "0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn ui_locale_persists_and_search_returns_multilingual_dynamic_facets() {
+        let tmp = tempdir().unwrap();
+
+        // Persist UI locale atomically and verify it survives engine restart
+        {
+            let engine = ReaderEngine::open(tmp.path(), true).unwrap();
+            assert_eq!(engine.status_snapshot().settings.ui_locale, "auto");
+            let updated = engine.set_ui_locale("AR").unwrap();
+            assert_eq!(updated.settings.ui_locale, "ar");
+        }
+        let engine = ReaderEngine::open(tmp.path(), true).unwrap();
+        assert_eq!(engine.status_snapshot().settings.ui_locale, "ar");
+
+        // Build a small multilingual local shard and subscribe to it
+        let shard_dir = tmp.path().join("intl_curator_shard");
+        let docs = vec![
+            CatalogDocument {
+                work_cluster_id: "intl-es".into(),
+                title: "Cien años de soledad".into(),
+                author: Some("Gabriel García Márquez".into()),
+                isbn13: None,
+                doi: None,
+                language: Some("spa".into()),
+                format: "epub".into(),
+                year: Some(1967),
+                is_stem: false,
+                filesize: 420_000,
+                demand_score: 90.0,
+                file_sha256: Some("11".repeat(32)),
+                file_md5: None,
+                bt2_merkle_root: None,
+                v1_infohash: None,
+                v2_infohash: None,
+                collection_name: Some("intl".into()),
+                oa_pdf_url: None,
+                retrieval_json: None,
+            },
+            CatalogDocument {
+                work_cluster_id: "intl-zh".into(),
+                title: "三体全集".into(),
+                author: Some("刘慈欣".into()),
+                isbn13: None,
+                doi: None,
+                language: Some("zh-Hans".into()),
+                format: "pdf".into(),
+                year: Some(2008),
+                is_stem: true,
+                filesize: 1_200_000,
+                demand_score: 95.0,
+                file_sha256: Some("22".repeat(32)),
+                file_md5: None,
+                bt2_merkle_root: None,
+                v1_infohash: None,
+                v2_infohash: None,
+                collection_name: Some("intl".into()),
+                oa_pdf_url: None,
+                retrieval_json: None,
+            },
+        ];
+        compile_tantivy_shard(
+            &docs,
+            &shard_dir,
+            &ShardCompileOptions {
+                shard_id: "intl-base".into(),
+                chunk_size: 16_384,
+                build_torrent: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let kp = CuratorKeypair::generate().unwrap();
+        engine
+            .upsert_curator(
+                "World Literature".into(),
+                GovernancePolicy::single_key(&kp.public_key_bytes()),
+                90,
+                Some(shard_dir),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap();
+
+        // Diacritic-stripped Spanish search succeeds
+        let es_res = engine
+            .search(ReaderSearchRequest {
+                text: "Garcia Marquez".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(es_res.hits.len(), 1);
+        assert_eq!(es_res.hits[0].doc.work_cluster_id, "intl-es");
+        assert!(es_res.language_facets.iter().any(|b| b.value == "es" && b.count == 1));
+
+        // CJK bigram search succeeds
+        let zh_res = engine
+            .search(ReaderSearchRequest {
+                text: "三体".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(zh_res.hits.len(), 1);
+        assert_eq!(zh_res.hits[0].doc.work_cluster_id, "intl-zh");
+        assert!(zh_res.language_facets.iter().any(|b| b.value == "zh" && b.count == 1));
+        assert!(zh_res.format_facets.iter().any(|b| b.value == "pdf" && b.count == 1));
+
+        // Empty query filtered by language="es" still returns both sibling language facets
+        let all_es = engine
+            .search(ReaderSearchRequest {
+                language: Some("es".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all_es.hits.len(), 1);
+        assert_eq!(all_es.language_facets.len(), 2);
     }
 }
 

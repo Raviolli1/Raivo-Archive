@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tantivy_p2p_vfs::{
-    CatalogDocument, MultiShardSearcher, SearchQuery, TelemetrySnapshot,
+    searcher::sort_facet_buckets, CatalogDocument, FacetBucket, MultiShardSearcher, SearchQuery,
+    TelemetrySnapshot,
 };
 
 use crate::bep44::BEP44_DEFAULT_SALT;
@@ -412,6 +413,10 @@ pub struct FederatedSearchResponse {
     pub curators_queried: usize,
     pub total_candidates_matched: usize,
     pub telemetry: TelemetrySnapshot,
+    #[serde(default)]
+    pub language_facets: Vec<FacetBucket>,
+    #[serde(default)]
+    pub format_facets: Vec<FacetBucket>,
 }
 
 struct AttachedCurator {
@@ -460,7 +465,8 @@ impl FederatedCatalogSearcher {
 
     /// Queries every subscribed curator locally, deduplicates by normalized `file_sha256`
     /// (falling back to `work_cluster_id` when `file_sha256` is absent), preserves all
-    /// `curators_vouching` and `sources`, and lets higher `trust_priority` win metadata errata overrides.
+    /// `curators_vouching` and `sources`, aggregates dynamic language/format facet counts,
+    /// and lets higher `trust_priority` win metadata errata overrides.
     pub fn search(&self, query: &SearchQuery) -> Result<FederatedSearchResponse, ManifestError> {
         let limit = query.effective_limit();
         let mut per_curator_query = query.clone();
@@ -480,11 +486,19 @@ impl FederatedCatalogSearcher {
         let mut merged: HashMap<String, MergedEntry> = HashMap::new();
         let mut total_candidates = 0usize;
         let mut combined_telemetry = TelemetrySnapshot::default();
+        let mut combined_lang_facets: HashMap<String, u64> = HashMap::new();
+        let mut combined_fmt_facets: HashMap<String, u64> = HashMap::new();
 
         for curator in &self.curators {
             let resp = curator.searcher.search(&per_curator_query)?;
             total_candidates += resp.total_candidates_matched;
             add_telemetry(&mut combined_telemetry, &resp.telemetry);
+            for bucket in resp.language_facets {
+                *combined_lang_facets.entry(bucket.value).or_insert(0) += bucket.count;
+            }
+            for bucket in resp.format_facets {
+                *combined_fmt_facets.entry(bucket.value).or_insert(0) += bucket.count;
+            }
 
             for hit in resp.hits {
                 let dedup_key = hit
@@ -582,6 +596,8 @@ impl FederatedCatalogSearcher {
             curators_queried: self.curators.len(),
             total_candidates_matched: total_candidates,
             telemetry: combined_telemetry,
+            language_facets: sort_facet_buckets(combined_lang_facets, 64),
+            format_facets: sort_facet_buckets(combined_fmt_facets, 32),
         })
     }
 }

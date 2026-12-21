@@ -1,17 +1,21 @@
 <script lang="ts">
   import QRCode from 'qrcode';
   import { startWifiSync, stopWifiSync } from '../backend';
+  import { createTranslator, type UiLocaleCode } from '../i18n';
   import type { WifiSyncStatus } from '../types';
 
   interface Props {
     status: WifiSyncStatus | null;
     defaultPort: number;
     defaultRequirePin: boolean;
+    locale?: UiLocaleCode;
     onstatuschange: (next: WifiSyncStatus | null) => void;
     onclose: () => void;
   }
 
-  let { status, defaultPort, defaultRequirePin, onstatuschange, onclose }: Props = $props();
+  let { status, defaultPort, defaultRequirePin, locale = 'en', onstatuschange, onclose }: Props = $props();
+
+  const t = $derived(createTranslator(locale));
 
   let portInput = $state<number>(0);
   let requirePin = $state<boolean>(true);
@@ -99,13 +103,13 @@
     role="dialog"
     aria-modal="true"
     tabindex="-1"
-    aria-label="Send to eReader and KOReader Wi-Fi Sync"
+    aria-label={t('modal.wifi.title')}
   >
     <div class="modal-header">
       <div>
-        <h2>Send to eReader / KOReader</h2>
+        <h2>{t('modal.wifi.title')}</h2>
         <p class="panel-sub" style="margin-bottom: 0;">
-          Serve your downloaded books over local Wi-Fi via standard OPDS 1.2 or E-Ink browser — zero cloud accounts.
+          {t('modal.wifi.sub')}
         </p>
       </div>
       <button id="wifi-sync-close-btn" class="btn btn-ghost" onclick={onclose}>✕</button>
@@ -117,70 +121,70 @@
 
     {#if status && status.running}
       <div class="sync-layout">
-        <div class="qr-box" aria-label="QR code for local eReader portal">
+        <div class="qr-box" aria-label="QR code">
           {#if qrSvg}
             {@html qrSvg}
           {:else}
-            <span class="mono">Generating QR…</span>
+            <span class="mono">QR…</span>
           {/if}
         </div>
         <div>
-          <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px;">
-            <span class="tag tag-sage">Live on Local Wi-Fi</span>
-            <span class="tag">{status.books_available} book{status.books_available === 1 ? '' : 's'} ready</span>
+          <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap;">
+            <span class="tag tag-sage">{t('modal.wifi.live')}</span>
+            <span class="tag">{t('modal.wifi.books_ready', { count: status.books_available })}</span>
             {#if status.pin}
               <span class="tag tag-accent mono">PIN: {status.pin}</span>
             {/if}
           </div>
 
           <p style="margin: 0 0 4px; font-size: 0.82rem; font-weight: 600; color: var(--ink-secondary);">
-            KOReader / Moon+ / PocketBook OPDS Catalog URL
+            {t('modal.wifi.opds_label')}
           </p>
           <div class="url-box">
-            <code>{status.opds_url}</code>
+            <code dir="ltr">{status.opds_url}</code>
             <button class="btn btn-secondary" onclick={() => void copyText('opds', status.opds_url)}>
-              {copiedField === 'opds' ? 'Copied' : 'Copy'}
+              {copiedField === 'opds' ? t('modal.copied') : t('modal.copy')}
             </button>
           </div>
 
           <p style="margin: 0 0 4px; font-size: 0.82rem; font-weight: 600; color: var(--ink-secondary);">
-            Kindle / Kobo / Phone Browser Shelf
+            {t('modal.wifi.portal_label')}
           </p>
           <div class="url-box">
-            <code>{status.portal_url}</code>
+            <code dir="ltr">{status.portal_url}</code>
             <button class="btn btn-secondary" onclick={() => void copyText('portal', status.portal_url)}>
-              {copiedField === 'portal' ? 'Copied' : 'Copy'}
+              {copiedField === 'portal' ? t('modal.copied') : t('modal.copy')}
             </button>
           </div>
 
           <p style="margin: 8px 0 0; font-size: 0.83rem; color: var(--ink-muted);">
-            In <strong>KOReader</strong>: open <em>Search → OPDS catalog → Add catalog</em> and enter the OPDS URL above while on the same Wi-Fi network.
+            {t('modal.wifi.koreader_tip')}
           </p>
         </div>
       </div>
 
       <div class="action-row" style="justify-content: flex-end; margin-top: 12px;">
         <button id="wifi-sync-stop-btn" class="btn btn-danger" disabled={busy} onclick={handleStop}>
-          Stop Wi-Fi Sync Server
+          {t('modal.wifi.stop')}
         </button>
       </div>
     {:else}
       <div class="form-grid" style="margin-top: 14px;">
         <div class="field">
-          <label for="wifi-port-input">Local TCP Port (0 = automatic)</label>
+          <label for="wifi-port-input">{t('modal.wifi.port_label')}</label>
           <input id="wifi-port-input" type="number" min="0" max="65535" bind:value={portInput} />
         </div>
         <div class="field" style="justify-content: flex-end;">
           <label class="facet-toggle" style="cursor: pointer;">
             <input type="checkbox" bind:checked={requirePin} />
-            Require 6-digit pairing PIN (recommended on shared Wi-Fi)
+            {t('modal.wifi.pin_toggle')}
           </label>
         </div>
       </div>
 
       <div class="action-row" style="justify-content: flex-end;">
         <button id="wifi-sync-start-btn" class="btn btn-primary" disabled={busy} onclick={handleStart}>
-          {busy ? 'Starting…' : 'Start Local Wi-Fi Sync'}
+          {busy ? t('modal.wifi.starting') : t('modal.wifi.start')}
         </button>
       </div>
     {/if}

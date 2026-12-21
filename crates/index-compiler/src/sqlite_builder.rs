@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tantivy_p2p_vfs::CatalogDocument;
+use tantivy_p2p_vfs::{normalize_language_code, tokenize_multilingual, CatalogDocument};
 use thiserror::Error;
 use tracing::info;
 
@@ -49,7 +49,7 @@ pub struct CompiledOfflineCatalog {
     pub manifest: OfflineBundleManifest,
 }
 
-/// Builds `core_catalog.sqlite` (FTS5 unicode61 + B-tree identifier indexes),
+/// Builds `core_catalog.sqlite` (contentless multilingual FTS5 + B-tree identifier/facet indexes),
 /// trains a domain-specific Zstandard dictionary over SQLite pages, and writes
 /// `core_catalog.sqlite.zst` + `catalog.zdict` + `offline_bundle_manifest.json`.
 pub fn build_offline_sqlite_bundle(
@@ -100,8 +100,7 @@ pub fn build_offline_sqlite_bundle(
                 author,
                 isbn13,
                 doi,
-                content='catalog_docs',
-                content_rowid='rowid',
+                content='',
                 tokenize='unicode61 remove_diacritics 2'
             );
             ",
@@ -117,15 +116,20 @@ pub fn build_offline_sqlite_bundle(
                     collection_name, oa_pdf_url, retrieval_json
                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )?;
+            let mut fts_stmt = tx.prepare(
+                "INSERT INTO catalog_fts (rowid, title, author, isbn13, doi) VALUES (?, ?, ?, ?, ?)",
+            )?;
             for doc in docs {
+                let norm_lang = doc.language.as_deref().and_then(normalize_language_code);
+                let norm_fmt = doc.format.trim().to_ascii_lowercase();
                 stmt.execute(params![
                     doc.work_cluster_id,
                     doc.title,
                     doc.author,
                     doc.isbn13,
                     doc.doi,
-                    doc.language,
-                    doc.format,
+                    norm_lang,
+                    norm_fmt,
                     doc.year,
                     if doc.is_stem { 1i64 } else { 0i64 },
                     doc.filesize as i64,
@@ -139,14 +143,27 @@ pub fn build_offline_sqlite_bundle(
                     doc.oa_pdf_url,
                     doc.retrieval_json,
                 ])?;
+                let rowid = tx.last_insert_rowid();
+                let fts_title = tokenize_multilingual(&doc.title).join(" ");
+                let fts_author = doc
+                    .author
+                    .as_deref()
+                    .map(|a| tokenize_multilingual(a).join(" "))
+                    .unwrap_or_default();
+                fts_stmt.execute(params![
+                    rowid,
+                    fts_title,
+                    fts_author,
+                    doc.isbn13.as_deref().unwrap_or(""),
+                    doc.doi.as_deref().unwrap_or(""),
+                ])?;
             }
         }
         tx.commit()?;
 
-        // Populate and optimize FTS5 index + B-tree lookup indexes, then compact via VACUUM.
+        // Optimize FTS5 inverted index + B-tree lookup indexes, then compact via VACUUM.
         conn.execute_batch(
             "
-            INSERT INTO catalog_fts(catalog_fts) VALUES('rebuild');
             INSERT INTO catalog_fts(catalog_fts) VALUES('optimize');
             CREATE INDEX idx_docs_work ON catalog_docs(work_cluster_id);
             CREATE INDEX idx_docs_isbn13 ON catalog_docs(isbn13) WHERE isbn13 IS NOT NULL;

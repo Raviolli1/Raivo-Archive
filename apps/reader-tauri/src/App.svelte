@@ -41,6 +41,7 @@
     searchCatalog,
     seedSampleCatalog,
     setBooksStorageDir,
+    setUiLocale,
     startDownload,
     subscribeRecommendedCurator,
     syncCurators,
@@ -51,6 +52,19 @@
     updateSettings,
   } from './lib/backend';
   import { formatBytes, governanceLabel, shortHash, sourceTierLabel } from './lib/format';
+  import {
+    SUPPORTED_UI_LOCALES,
+    applyDocumentLocale,
+    createTranslator,
+    detectSystemUiLocale,
+    formatCatalogLanguage,
+    formatCount,
+    getLocaleDirection,
+    getLocaleMeta,
+    resolveUiLocale,
+    shortCatalogLanguageName,
+    type UiLocaleCode,
+  } from './lib/i18n';
   import CuratorImportModal from './lib/components/CuratorImportModal.svelte';
   import ReaderModal from './lib/components/ReaderModal.svelte';
   import WifiSyncModal from './lib/components/WifiSyncModal.svelte';
@@ -63,6 +77,7 @@
     CuratorPack,
     CuratorSubscription,
     DiscoveredCurator,
+    FacetBucket,
     FederatedSearchResponse,
     NostrDirectoryCurator,
     NostrDirectoryRefreshReport,
@@ -174,7 +189,8 @@
   let importPath = $state<string>('');
   let importTitle = $state<string>('');
 
-  // Settings & storage location draft
+  // Settings, UI locale & storage location draft
+  let uiLocalePref = $state<string>('auto');
   let booksStorageDirDraft = $state<string>('');
   let migrateExistingBooks = $state<boolean>(true);
   let savingStorage = $state<boolean>(false);
@@ -189,16 +205,74 @@
   let wgInterface = $state<string>('wg0');
   let offlineSqlitePath = $state<string>('');
 
+  const systemDetectedLocale = detectSystemUiLocale();
+  const activeLocale = $derived<UiLocaleCode>(resolveUiLocale(uiLocalePref));
+  const activeLocaleDir = $derived(getLocaleDirection(activeLocale));
+  const t = $derived(createTranslator(activeLocale));
+
+  $effect(() => {
+    applyDocumentLocale(activeLocale);
+  });
+
+  async function handleChangeUiLocale(nextPref: string) {
+    uiLocalePref = nextPref;
+    try {
+      const updated = await setUiLocale(nextPref);
+      status = updated;
+      uiLocalePref = updated.settings.ui_locale ?? nextPref;
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  const dynamicLanguageFacets = $derived.by<FacetBucket[]>(() => {
+    const raw = searchResult?.language_facets ?? [];
+    if (raw.length > 0) {
+      if (filterLanguage && !raw.some((b) => b.value === filterLanguage)) {
+        return [{ value: filterLanguage, count: 0 }, ...raw];
+      }
+      return raw;
+    }
+    return [
+      { value: 'en', count: 0 },
+      { value: 'es', count: 0 },
+      { value: 'fr', count: 0 },
+      { value: 'de', count: 0 },
+      { value: 'zh', count: 0 },
+      { value: 'ru', count: 0 },
+      { value: 'ar', count: 0 },
+      { value: 'ja', count: 0 },
+    ];
+  });
+
+  const dynamicFormatFacets = $derived.by<FacetBucket[]>(() => {
+    const raw = searchResult?.format_facets ?? [];
+    if (raw.length > 0) {
+      if (filterFormat && !raw.some((b) => b.value === filterFormat)) {
+        return [{ value: filterFormat, count: 0 }, ...raw];
+      }
+      return raw;
+    }
+    return [
+      { value: 'epub', count: 0 },
+      { value: 'pdf', count: 0 },
+    ];
+  });
+
+  const totalLanguageFacetDocs = $derived(
+    (searchResult?.language_facets ?? []).reduce((sum, b) => sum + b.count, 0)
+  );
+
   const versionTooltip = $derived.by(() => {
-    const cur = status?.app_version ?? '0.7.0';
-    if (checkingUpdates) return `Raivo Archive v${cur} — Checking GitHub Releases…`;
+    const version = status?.app_version ?? '0.8.0';
+    if (checkingUpdates) return t('version.tooltip.checking', { version });
     if (updateInfo?.update_available) {
-      return `Raivo Archive v${cur} — Update available: ${updateInfo.latest_tag} (click to update)`;
+      return t('version.tooltip.available', { version, tag: updateInfo.latest_tag });
     }
     if (updateInfo) {
-      return `Raivo Archive v${cur} — Up to date (latest ${updateInfo.latest_tag}). Click to check again.`;
+      return t('version.tooltip.uptodate', { version, tag: updateInfo.latest_tag });
     }
-    return `Raivo Archive v${cur} — Click for version info & GitHub updates`;
+    return t('version.tooltip.default', { version });
   });
 
   const enabledOpdsCount = $derived(opdsCatalogs.filter((c) => c.enabled).length);
@@ -279,6 +353,7 @@
   );
 
   function syncSettingsForm(s: ReaderSettings) {
+    uiLocalePref = s.ui_locale ?? 'auto';
     booksStorageDirDraft = s.books_storage_dir ?? '';
     cacheBudgetGb = Math.max(1, Math.round(s.rolling_cache_budget_bytes / (1024 * 1024 * 1024)));
     uploadLimitKbps = s.upload_rate_limit_kbps;
@@ -820,6 +895,7 @@
         background_seeding_enabled: backgroundSeeding,
         privacy_transport: transport,
         offline_sqlite_path: offlineSqlitePath.trim() || null,
+        ui_locale: uiLocalePref,
       });
       await refreshAll();
       notice = { kind: 'info', text: 'Seeding budget, upload cap, and privacy transport updated.' };
@@ -1253,22 +1329,22 @@
           >
             <span class={`version-dot ${updateInfo?.update_available ? 'update' : ''}`}></span>
             {#if checkingUpdates}
-              Checking…
+              {t('version.checking_btn')}
             {:else if updateInfo?.update_available}
-              Update {updateInfo.latest_tag}
+              {t('version.update_available', { tag: updateInfo.latest_tag })}
             {:else}
-              v{status?.app_version ?? '0.7.0'}
+              v{status?.app_version ?? '0.8.0'}
             {/if}
           </button>
 
           {#if showUpdatePopover}
-            <div class="version-popover" role="dialog" aria-label="Raivo Archive Version and Updates">
+            <div class="version-popover" role="dialog" aria-label={t('version.panel_title')}>
               <div class="version-popover-head">
-                <strong>Raivo Archive v{status?.app_version ?? '0.7.0'}</strong>
+                <strong>{t('app.name')} v{status?.app_version ?? '0.8.0'}</strong>
                 {#if updateInfo?.update_available}
-                  <span class="tag tag-accent">{updateInfo.latest_tag} ready</span>
+                  <span class="tag tag-accent">{t('version.update_available', { tag: updateInfo.latest_tag })}</span>
                 {:else if updateInfo}
-                  <span class="tag tag-sage">Up to date</span>
+                  <span class="tag tag-sage">{t('version.up_to_date')}</span>
                 {/if}
               </div>
 
@@ -1278,23 +1354,18 @@
                 </p>
               {:else if updateInfo?.update_available}
                 <p style="margin: 4px 0 6px; font-size: 0.82rem; color: var(--ink-secondary);">
-                  GitHub Release <strong>{updateInfo.latest_tag}</strong> is available{#if updateInfo.installer_size_bytes} ({formatBytes(updateInfo.installer_size_bytes)}){/if}.
-                  {#if updateInfo.direct_install_supported}
-                    Verified against <code>SHA256SUMS.txt</code> before launch.
-                  {/if}
+                  {t('version.update_available', { tag: updateInfo.latest_tag })}{#if updateInfo.installer_size_bytes} ({formatBytes(updateInfo.installer_size_bytes)}){/if}.
                 </p>
                 {#if updateInfo.release_notes}
                   <div class="version-popover-notes">{updateInfo.release_notes.slice(0, 600)}</div>
                 {/if}
               {:else if updateInfo}
                 <p style="margin: 4px 0 10px; font-size: 0.82rem; color: var(--ink-secondary);">
-                  Running the latest GitHub Release ({updateInfo.latest_tag}).
+                  {t('version.up_to_date')} ({updateInfo.latest_tag})
                 </p>
               {:else}
                 <p style="margin: 4px 0 10px; font-size: 0.82rem; color: var(--ink-secondary);">
-                  {checkingUpdates
-                    ? 'Checking GitHub Releases for a newer version…'
-                    : 'Check GitHub Releases for newer builds and SHA-256 verified installers.'}
+                  {checkingUpdates ? t('version.checking_github') : t('version.panel_sub')}
                 </p>
               {/if}
 
@@ -1308,11 +1379,11 @@
                     onclick={() => void handleInstallUpdate()}
                   >
                     {#if installingUpdate}
-                      Downloading &amp; Verifying…
+                      {t('version.downloading')}
                     {:else if updateInfo.direct_install_supported}
-                      Download &amp; Install {updateInfo.latest_tag}
+                      {t('version.install_direct', { tag: updateInfo.latest_tag })}
                     {:else}
-                      Open {updateInfo.latest_tag} on GitHub
+                      {t('version.open_release', { tag: updateInfo.latest_tag })}
                     {/if}
                   </button>
                 {/if}
@@ -1323,14 +1394,14 @@
                   disabled={checkingUpdates || installingUpdate}
                   onclick={() => void handleCheckUpdates(false)}
                 >
-                  {checkingUpdates ? 'Checking…' : 'Check for Updates'}
+                  {checkingUpdates ? t('version.checking_btn') : t('version.check_btn')}
                 </button>
                 <button
                   type="button"
                   class="btn btn-ghost"
                   onclick={() => void handleOpenReleases()}
                 >
-                  Releases
+                  {t('version.releases_btn')}
                 </button>
               </div>
             </div>
@@ -1351,7 +1422,7 @@
           bind:this={searchInputEl}
           class="search-input"
           type="search"
-          placeholder="Search titles, authors, ISBN, DOI across subscribed curators…"
+          placeholder={t('topbar.search_placeholder')}
           bind:value={queryText}
           oninput={() => {
             if (activeTab === 'discover') scheduleSearch();
@@ -1360,32 +1431,46 @@
         <span class="search-shortcut">/</span>
       </form>
 
-      <nav class="nav-tabs" aria-label="Primary Navigation">
+      <nav class="nav-tabs" aria-label={t('nav.aria')}>
         <button
           id="tab-discover"
           class={`nav-tab ${activeTab === 'discover' ? 'active' : ''}`}
-          onclick={() => (activeTab = 'discover')}>Discover</button
+          onclick={() => (activeTab = 'discover')}>{t('nav.discover')}</button
         >
         <button
           id="tab-library"
           class={`nav-tab ${activeTab === 'library' ? 'active' : ''}`}
           onclick={() => (activeTab = 'library')}
         >
-          Library ({localBooks.length})
+          {t('nav.library', { count: localBooks.length })}
         </button>
         <button
           id="tab-curators"
           class={`nav-tab ${activeTab === 'curators' ? 'active' : ''}`}
           onclick={() => (activeTab = 'curators')}
         >
-          Sources ({totalSourceCount})
+          {t('nav.sources', { count: totalSourceCount })}
         </button>
         <button
           id="tab-settings"
           class={`nav-tab ${activeTab === 'settings' ? 'active' : ''}`}
-          onclick={() => (activeTab = 'settings')}>Settings</button
+          onclick={() => (activeTab = 'settings')}>{t('nav.settings')}</button
         >
       </nav>
+
+      <select
+        id="topbar-locale-select"
+        class="locale-select"
+        aria-label={t('topbar.language_aria')}
+        title={t('topbar.language_aria')}
+        value={uiLocalePref}
+        onchange={(e) => void handleChangeUiLocale((e.currentTarget as HTMLSelectElement).value)}
+      >
+        <option value="auto">🌐 Auto ({getLocaleMeta(systemDetectedLocale).nativeName})</option>
+        {#each SUPPORTED_UI_LOCALES as loc (loc.code)}
+          <option value={loc.code}>{loc.nativeName}</option>
+        {/each}
+      </select>
 
       <button
         id="open-wifi-sync-btn"
@@ -1393,7 +1478,7 @@
         onclick={() => (showWifiModal = true)}
       >
         <span class={`dot ${wifiSync?.running ? 'live' : ''}`}></span>
-        {wifiSync?.running ? `Wi-Fi Sync :${wifiSync.port}` : 'Send to eReader'}
+        {wifiSync?.running ? t('topbar.wifi_sync_live', { port: wifiSync.port }) : t('topbar.send_to_ereader')}
       </button>
     </div>
   </header>
@@ -1402,38 +1487,42 @@
     {#if notice}
       <div class={`notice ${notice.kind === 'error' ? 'notice-error' : 'notice-info'}`}>
         <span>{notice.text}</span>
-        <button class="btn btn-ghost" onclick={() => (notice = null)}>Dismiss</button>
+        <button class="btn btn-ghost" onclick={() => (notice = null)}>{t('topbar.dismiss')}</button>
       </div>
     {/if}
 
     {#if activeTab === 'discover'}
-      <section class="facet-bar" aria-label="Search Facet Filters">
+      <section class="facet-bar" aria-label={t('discover.facets_aria')}>
         <div class="facet-group">
-          <label for="facet-format">Format</label>
+          <label for="facet-format">{t('discover.format')}</label>
           <select id="facet-format" bind:value={filterFormat} onchange={() => void runSearch()}>
-            <option value="">All</option>
-            <option value="epub">EPUB</option>
-            <option value="pdf">PDF</option>
+            <option value="">{t('discover.format_all')}</option>
+            {#each dynamicFormatFacets as bucket (bucket.value)}
+              <option value={bucket.value}>
+                {bucket.value.toUpperCase()}{bucket.count > 0 ? ` (${formatCount(bucket.count, activeLocale)})` : ''}
+              </option>
+            {/each}
           </select>
         </div>
 
         <div class="facet-group">
-          <label for="facet-lang">Language</label>
+          <label for="facet-lang">{t('discover.language')}</label>
           <select id="facet-lang" bind:value={filterLanguage} onchange={() => void runSearch()}>
-            <option value="">Any</option>
-            <option value="en">English</option>
-            <option value="de">German</option>
-            <option value="fr">French</option>
-            <option value="es">Spanish</option>
+            <option value="">{t('discover.language_any')}</option>
+            {#each dynamicLanguageFacets as bucket (bucket.value)}
+              <option value={bucket.value}>
+                {formatCatalogLanguage(bucket.value, activeLocale)}{bucket.count > 0 ? ` (${formatCount(bucket.count, activeLocale)})` : ''}
+              </option>
+            {/each}
           </select>
         </div>
 
         <div class="facet-group">
-          <label for="facet-year-min">Years</label>
+          <label for="facet-year-min">{t('discover.years')}</label>
           <input
             id="facet-year-min"
             type="number"
-            placeholder="From"
+            placeholder={t('discover.year_from')}
             bind:value={filterYearMin}
             onchange={() => void runSearch()}
           />
@@ -1441,7 +1530,7 @@
           <input
             id="facet-year-max"
             type="number"
-            placeholder="To"
+            placeholder={t('discover.year_to')}
             bind:value={filterYearMax}
             onchange={() => void runSearch()}
           />
@@ -1454,14 +1543,14 @@
             bind:checked={filterStemOnly}
             onchange={() => void runSearch()}
           />
-          STEM / Vector PDF
+          {t('discover.stem_only')}
         </label>
 
         {#if totalSourceCount > 1}
           <div class="facet-group">
-            <label for="facet-curator">Source</label>
+            <label for="facet-curator">{t('discover.source')}</label>
             <select id="facet-curator" bind:value={filterCurator} onchange={() => void runSearch()}>
-              <option value="">All ({totalSourceCount})</option>
+              <option value="">{t('discover.source_all', { count: totalSourceCount })}</option>
               {#each curators as c (c.alias)}
                 <option value={c.alias}>✓ {c.alias}</option>
               {/each}
@@ -1477,24 +1566,64 @@
 
         <div class="facet-meta">
           {#if searching}
-            Querying sources…
+            {t('discover.querying')}
           {:else if searchResult}
-            {searchResult.hits.length} result{searchResult.hits.length === 1 ? '' : 's'} ·
-            {searchResult.curators_queried} source{searchResult.curators_queried === 1 ? '' : 's'} ·
-            {formatBytes(searchResult.telemetry.remote_bytes_fetched)} fetched
+            {#if searchResult.total_candidates_matched > searchResult.hits.length}
+              {t('discover.stats_total', {
+                results: formatCount(searchResult.hits.length, activeLocale),
+                total: formatCount(searchResult.total_candidates_matched, activeLocale),
+                sources: searchResult.curators_queried,
+                bytes: formatBytes(searchResult.telemetry.remote_bytes_fetched),
+              })}
+            {:else}
+              {t('discover.stats', {
+                results: formatCount(searchResult.hits.length, activeLocale),
+                sources: searchResult.curators_queried,
+                bytes: formatBytes(searchResult.telemetry.remote_bytes_fetched),
+              })}
+            {/if}
           {/if}
         </div>
       </section>
 
+      {#if (searchResult?.language_facets?.length ?? 0) > 1 || (filterLanguage && dynamicLanguageFacets.length > 0)}
+        <div class="lang-facet-strip" role="group" aria-label={t('discover.language_strip_aria')}>
+          <button
+            type="button"
+            class={`lang-facet-pill ${filterLanguage === '' ? 'active' : ''}`}
+            onclick={() => {
+              if (filterLanguage !== '') {
+                filterLanguage = '';
+                void runSearch();
+              }
+            }}
+          >
+            <span>{t('discover.language_all_pill')}</span>
+            {#if totalLanguageFacetDocs > 0}
+              <span class="lang-facet-count">{formatCount(totalLanguageFacetDocs, activeLocale)}</span>
+            {/if}
+          </button>
+          {#each dynamicLanguageFacets.slice(0, 12) as bucket (bucket.value)}
+            <button
+              type="button"
+              class={`lang-facet-pill ${filterLanguage === bucket.value ? 'active' : ''}`}
+              title={formatCatalogLanguage(bucket.value, activeLocale)}
+              onclick={() => {
+                filterLanguage = filterLanguage === bucket.value ? '' : bucket.value;
+                void runSearch();
+              }}
+            >
+              <span>{shortCatalogLanguageName(bucket.value, activeLocale)}</span>
+              <span class="lang-facet-count">{formatCount(bucket.count, activeLocale)}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+
       {#if totalSourceCount === 0 && !status?.settings.offline_sqlite_path}
         <div class="empty-state">
-          <h2>Zero-Backend Local Search Ready</h2>
-          <p>
-            Connect the opt-in signed <strong>Public-Domain &amp; Open-Access Starter Catalog</strong>
-            (Project Gutenberg EPUBs, Internet Archive BitTorrent swarms, OAPEN academic books, arXiv STEM PDFs,
-            and Standard Ebooks — 1-click removable anytime), connect live <strong>OPDS 1.2 / 2.0</strong> libraries
-            or <strong>Nostr NIP-35</strong> relays &amp; Community Directory, or load the offline 3-book demo.
-          </p>
+          <h2>{t('discover.empty_title')}</h2>
+          <p>{t('discover.empty_body')}</p>
           <div class="action-row" style="justify-content: center; flex-wrap: wrap;">
             <button
               id="enable-starter-catalog-btn"
@@ -1502,20 +1631,20 @@
               disabled={enablingStarter}
               onclick={() => void handleEnableStarterCatalog()}
             >
-              {enablingStarter ? 'Verifying & Syncing…' : 'Connect Public-Domain Starter Catalog'}
+              {enablingStarter ? t('discover.connecting_starter') : t('discover.connect_starter')}
             </button>
             <button class="btn btn-secondary" onclick={() => (activeTab = 'curators')}>
-              Connect OPDS, Nostr &amp; Curators
+              {t('discover.connect_sources_btn')}
             </button>
             <button id="bootstrap-sample-btn" class="btn btn-secondary" onclick={handleBootstrapSample}>
-              Load Offline 3-Book Demo
+              {t('discover.load_demo_btn')}
             </button>
           </div>
         </div>
       {:else if searchResult && searchResult.hits.length === 0}
         <div class="empty-state">
-          <h2>No matching works</h2>
-          <p>Try broadening your query or clearing one of the format, language, or year filters.</p>
+          <h2>{t('discover.no_matches_title')}</h2>
+          <p>{t('discover.no_matches_body')}</p>
           <button
             class="btn btn-secondary"
             onclick={() => {
@@ -1527,7 +1656,7 @@
               filterStemOnly = false;
               filterCurator = '';
               void runSearch();
-            }}>Clear Filters</button
+            }}>{t('discover.clear_filters')}</button
           >
         </div>
       {:else if searchResult}
@@ -1536,14 +1665,16 @@
             <article class="book-row">
               <div class="book-info">
                 <h2 class="book-title">{hit.doc.title}</h2>
-                <p class="book-author">{hit.doc.author ?? 'Unknown Author'}</p>
+                <p class="book-author">{hit.doc.author ?? t('discover.unknown_author')}</p>
                 <div class="meta-line">
                   <span class="tag tag-format">{hit.doc.format}</span>
                   {#if hit.doc.year}
                     <span>{hit.doc.year}</span>
                   {/if}
                   {#if hit.doc.language}
-                    <span>{hit.doc.language.toUpperCase()}</span>
+                    <span class="tag" title={formatCatalogLanguage(hit.doc.language, activeLocale)}>
+                      {shortCatalogLanguageName(hit.doc.language, activeLocale)}
+                    </span>
                   {/if}
                   {#if hit.doc.filesize > 0}
                     <span>{formatBytes(hit.doc.filesize)}</span>
@@ -1552,7 +1683,7 @@
                     <span class="tag tag-amber">STEM</span>
                   {/if}
                   {#if (hit.sources?.length ?? 0) > 1}
-                    <span class="tag tag-accent">{hit.sources?.length} sources merged</span>
+                    <span class="tag tag-accent">{t('discover.sources_merged', { count: hit.sources?.length ?? 0 })}</span>
                   {/if}
                   {#each hit.curators_vouching as voucher}
                     <span class="tag tag-sage">✓ {voucher}</span>
@@ -1569,7 +1700,7 @@
                         type="button"
                         class={`mirror-chip ${mirrorChipKind(mirror)}`}
                         disabled={busy}
-                        title={`Download from ${mirror.source_label}${mirror.trackers?.length ? ` (${mirror.trackers.length} tracker${mirror.trackers.length === 1 ? '' : 's'})` : ''} with automatic fallback to remaining sources`}
+                        title={`${mirror.source_label}${mirror.trackers?.length ? ` (${mirror.trackers.length})` : ''}`}
                         onclick={() => void handleDownloadPreferredMirror(hit.doc, mirror, hit.sources ?? [])}
                       >
                         {mirrorChipLabel(mirror)}
@@ -1583,14 +1714,14 @@
                 {#if cached}
                   <div class="action-row">
                     <button class="btn btn-primary" onclick={() => (openReaderBook = cached)}>
-                      Read {cached.format.toUpperCase()}
+                      {t('discover.read_format', { format: cached.format.toUpperCase() })}
                     </button>
                     <button class="btn btn-secondary" onclick={() => (showWifiModal = true)}>
-                      eReader
+                      {t('discover.ereader_btn')}
                     </button>
                   </div>
                   <span class="tag tag-sage">
-                    {cached.seeding_active ? 'Cached · Seeding Hot v2' : 'Saved Locally'}
+                    {cached.seeding_active ? t('discover.cached_seeding') : t('discover.saved_locally')}
                   </span>
                 {:else}
                   <button
@@ -1598,7 +1729,7 @@
                     disabled={busy}
                     onclick={() => void handleDownload(hit.doc, hit.sources ?? [])}
                   >
-                    {busy ? 'Fetching…' : '1-Click Download'}
+                    {busy ? t('discover.fetching') : t('discover.one_click_download')}
                   </button>
                   <span style="font-size: 0.78rem; color: var(--ink-muted);">
                     {transportHint(hit.doc, hit.sources)}
@@ -1614,15 +1745,25 @@
         <section class="panel">
           <div class="meter-header">
             <div>
-              <strong>Rolling Hot-Tier Cache</strong>
-              <span style="margin-left: 8px; color: var(--ink-secondary);">
-                {formatBytes(status.cache.used_bytes)} of {formatBytes(status.cache.budget_bytes)}
+              <strong>{t('library.cache_title')}</strong>
+              <span style="margin-inline-start: 8px; color: var(--ink-secondary);">
+                {t('library.cache_of', {
+                  used: formatBytes(status.cache.used_bytes),
+                  budget: formatBytes(status.cache.budget_bytes),
+                })}
               </span>
             </div>
             <div class="meta-line">
-              <span class="tag tag-sage">{status.cache.active_seeds} active Hot v2 seed{status.cache.active_seeds === 1 ? '' : 's'}</span>
-              <span>Uploaded {formatBytes(status.cache.total_uploaded_bytes)}</span>
-              <span>Cap {status.settings.upload_rate_limit_kbps === 0 ? 'Unlimited' : `${status.settings.upload_rate_limit_kbps} KiB/s`}</span>
+              <span class="tag tag-sage">{t('library.active_seeds', { count: status.cache.active_seeds })}</span>
+              <span>{t('library.uploaded', { bytes: formatBytes(status.cache.total_uploaded_bytes) })}</span>
+              <span>
+                {t('library.cap', {
+                  limit:
+                    status.settings.upload_rate_limit_kbps === 0
+                      ? t('library.unlimited')
+                      : `${status.settings.upload_rate_limit_kbps} KiB/s`,
+                })}
+              </span>
             </div>
           </div>
           <div class="meter-track">
@@ -1632,31 +1773,34 @@
       {/if}
 
       <section class="panel">
-        <h2>Import Local EPUB / PDF</h2>
-        <p class="panel-sub">
-          Add a verified local book to your shelf, promote it to a BitTorrent v2 Hot swarm, and make it immediately available over KOReader Wi-Fi Sync.
-        </p>
+        <h2>{t('library.import_title')}</h2>
+        <p class="panel-sub">{t('library.import_sub')}</p>
         <form class="form-grid" onsubmit={handleImportBook}>
           <div class="field">
-            <label for="import-path">Local File Path (.epub or .pdf)</label>
+            <label for="import-path">{t('library.import_path_label')}</label>
             <input id="import-path" type="text" placeholder="/path/to/book.epub" bind:value={importPath} />
           </div>
           <div class="field">
-            <label for="import-title">Optional Title Override</label>
-            <input id="import-title" type="text" placeholder="Auto-detected for EPUB" bind:value={importTitle} />
+            <label for="import-title">{t('library.import_title_label')}</label>
+            <input
+              id="import-title"
+              type="text"
+              placeholder={t('library.import_title_placeholder')}
+              bind:value={importTitle}
+            />
           </div>
           <div class="field" style="justify-content: flex-end;">
-            <button type="submit" class="btn btn-secondary">Import &amp; Seed</button>
+            <button type="submit" class="btn btn-secondary">{t('library.import_btn')}</button>
           </div>
         </form>
       </section>
 
       {#if localBooks.length === 0}
         <div class="empty-state">
-          <h2>Your shelf is empty</h2>
-          <p>Download any work from Discover or load the public-domain sample library to begin reading offline.</p>
+          <h2>{t('library.empty_title')}</h2>
+          <p>{t('library.empty_body')}</p>
           <button class="btn btn-primary" onclick={handleBootstrapSample}>
-            Load Public-Domain Sample Books
+            {t('library.load_sample_btn')}
           </button>
         </div>
       {:else}
@@ -1665,37 +1809,47 @@
             <article class="book-row">
               <div class="book-info">
                 <h2 class="book-title">{book.title}</h2>
-                <p class="book-author">{book.author ?? 'Unknown Author'}</p>
+                <p class="book-author">{book.author ?? t('discover.unknown_author')}</p>
                 <div class="meta-line">
                   <span class="tag tag-format">{book.format}</span>
+                  {#if book.language}
+                    <span class="tag" title={formatCatalogLanguage(book.language, activeLocale)}>
+                      {shortCatalogLanguageName(book.language, activeLocale)}
+                    </span>
+                  {/if}
                   <span>{formatBytes(book.size_bytes)}</span>
                   <span class="tag">{sourceTierLabel(book.source_tier)}</span>
                   {#if book.pinned_by_user}
-                    <span class="tag tag-accent">Pinned Favorite</span>
+                    <span class="tag tag-accent">{t('library.pinned_favorite')}</span>
                   {/if}
                   {#if book.seeding_active}
-                    <span class="tag tag-sage">Seeding · ↑ {formatBytes(book.bytes_uploaded)}</span>
+                    <span class="tag tag-sage">
+                      {t('library.seeding_uploaded', { bytes: formatBytes(book.bytes_uploaded) })}
+                    </span>
                   {/if}
                 </div>
               </div>
               <div class="book-actions">
                 <div class="action-row" style="flex-wrap: wrap;">
-                  <button class="btn btn-primary" onclick={() => (openReaderBook = book)}>Open Reader</button>
+                  <button class="btn btn-primary" onclick={() => (openReaderBook = book)}>
+                    {t('library.open_reader')}
+                  </button>
                   {#if book.v2_infohash && enabledNostrNip35Count > 0}
                     <button
                       type="button"
                       class="btn btn-secondary"
                       disabled={publishingBookSha === book.file_sha256}
-                      title="Announce this Hot BitTorrent v2 book as a signed NIP-35 event on your enabled Nostr relays"
                       onclick={() => void handlePublishBookToNostr(book)}
                     >
-                      {publishingBookSha === book.file_sha256 ? 'Sharing…' : 'Share NIP-35'}
+                      {publishingBookSha === book.file_sha256 ? t('library.sharing') : t('library.share_nip35')}
                     </button>
                   {/if}
                   <button class="btn btn-secondary" onclick={() => void handleTogglePin(book)}>
-                    {book.pinned_by_user ? 'Unpin' : 'Pin'}
+                    {book.pinned_by_user ? t('library.unpin') : t('library.pin')}
                   </button>
-                  <button class="btn btn-danger" onclick={() => void handleDeleteBook(book)}>Remove</button>
+                  <button class="btn btn-danger" onclick={() => void handleDeleteBook(book)}>
+                    {t('library.remove')}
+                  </button>
                 </div>
               </div>
             </article>
@@ -1704,10 +1858,8 @@
       {/if}
     {:else if activeTab === 'curators'}
       <section class="panel">
-        <h2>Add Curator by Invite Link or Pack</h2>
-        <p class="panel-sub">
-          Paste any clickable <code>raivo://subscribe?...</code> invite link, a community Curator Pack URL (<code>https://.../pack.json</code>), or load a local <code>.json</code> Curator Pack—no raw keys required.
-        </p>
+        <h2>{t('sources.invite_title')}</h2>
+        <p class="panel-sub">{t('sources.invite_sub')}</p>
         <form
           class="form-grid"
           onsubmit={(e) => {
@@ -1716,10 +1868,11 @@
           }}
         >
           <div class="field" style="grid-column: 1 / -1;">
-            <label for="invite-or-pack-input">Invite Link or Curator Pack URL / JSON</label>
+            <label for="invite-or-pack-input">{t('sources.invite_input_label')}</label>
             <input
               id="invite-or-pack-input"
               type="text"
+              dir="ltr"
               placeholder="raivo://subscribe?alias=...&pk=... or https://example.org/starter-pack.json"
               bind:value={inviteOrPackInput}
             />
@@ -1732,10 +1885,10 @@
                 class="btn btn-primary"
                 disabled={previewLoading || !inviteOrPackInput.trim()}
               >
-                {previewLoading ? 'Checking…' : 'Preview & Subscribe'}
+                {previewLoading ? t('sources.checking') : t('sources.preview_subscribe')}
               </button>
               <label class="btn btn-secondary" style="cursor: pointer; display: inline-flex; align-items: center;">
-                Import Pack (.json)
+                {t('sources.import_pack_btn')}
                 <input
                   type="file"
                   accept=".json,application/json"
@@ -1753,10 +1906,10 @@
                   disabled={syncingCurators}
                   onclick={() => void handleSyncCurators()}
                 >
-                  {syncingCurators ? 'Syncing…' : 'Sync Curators'}
+                  {syncingCurators ? t('sources.syncing') : t('sources.sync_curators')}
                 </button>
                 <button type="button" class="btn btn-secondary" onclick={() => void handleExportPack()}>
-                  Export My Pack (.json)
+                  {t('sources.export_pack_btn')}
                 </button>
               </div>
             {/if}
@@ -1766,13 +1919,13 @@
 
       {#if starterInfo && !starterInfo.already_subscribed}
         <section class="panel">
-          <h2>Public-Domain Starter Catalog (Opt-In)</h2>
+          <h2>{t('sources.starter_title')}</h2>
           <p class="panel-sub">
             {starterInfo.invite.description}
           </p>
           <div class="meta-line" style="margin-bottom: 12px;">
             <span class="tag tag-sage">{governanceLabel(starterInfo.invite.governance)}</span>
-            <span class="mono">{starterInfo.invite.mirror_urls[0]}</span>
+            <span class="mono" dir="ltr">{starterInfo.invite.mirror_urls[0]}</span>
           </div>
           <div class="action-row">
             <button
@@ -1780,7 +1933,7 @@
               disabled={enablingStarter}
               onclick={() => void handleEnableStarterCatalog()}
             >
-              {enablingStarter ? 'Verifying & Syncing…' : '1-Click Subscribe to Starter Catalog'}
+              {enablingStarter ? t('discover.connecting_starter') : t('sources.subscribe_starter_btn')}
             </button>
           </div>
         </section>
@@ -1788,10 +1941,8 @@
 
       {#if recommendedCurators.length > 0}
         <section class="panel">
-          <h2>Recommended by Your Curators</h2>
-          <p class="panel-sub">
-            Peer curators cryptographically vouched for inside your subscribed curators' signed manifests (Web of Trust).
-          </p>
+          <h2>{t('sources.recommended_title')}</h2>
+          <p class="panel-sub">{t('sources.recommended_sub')}</p>
           <div class="book-list">
             {#each recommendedCurators as rec (rec.canonical_id)}
               <article class="book-row">
@@ -1801,20 +1952,20 @@
                     <p class="book-author" style="margin-top: 2px;">{rec.description}</p>
                   {/if}
                   <div class="meta-line" style="margin-top: 6px;">
-                    <span class="tag tag-sage">✓ Vouched by {rec.recommended_by.join(', ')}</span>
+                    <span class="tag tag-sage">{t('sources.vouched_by', { names: rec.recommended_by.join(', ') })}</span>
                     <span class="tag">{governanceLabel(rec.governance)}</span>
-                    <span class="tag">Priority {rec.suggested_priority}</span>
+                    <span class="tag">{t('sources.priority', { priority: rec.suggested_priority })}</span>
                   </div>
                 </div>
                 <div class="book-actions">
                   {#if rec.already_subscribed}
-                    <span class="tag tag-sage">Subscribed</span>
+                    <span class="tag tag-sage">{t('sources.subscribed')}</span>
                   {:else}
                     <button
                       class="btn btn-primary"
                       onclick={() => void handleSubscribeRecommended(rec)}
                     >
-                      1-Click Subscribe
+                      {t('sources.one_click_subscribe')}
                     </button>
                   {/if}
                 </div>
@@ -1831,10 +1982,10 @@
               <h2 class="book-title">{cur.alias}</h2>
               <div class="meta-line" style="margin-top: 6px;">
                 <span class="tag tag-sage">{governanceLabel(cur.governance)}</span>
-                <span class="tag">Priority {cur.trust_priority}</span>
+                <span class="tag">{t('sources.priority', { priority: cur.trust_priority })}</span>
                 <span class="mono">seq:{cur.last_seen_sequence}</span>
                 {#if cur.local_shard_dir}
-                  <span class="mono">{cur.local_shard_dir}</span>
+                  <span class="mono" dir="ltr">{cur.local_shard_dir}</span>
                 {/if}
               </div>
             </div>
@@ -1844,21 +1995,20 @@
                   class="btn btn-secondary"
                   onclick={() => void handleCopyInviteLink(cur.alias)}
                 >
-                  {copiedInviteAlias === cur.alias ? 'Copied Link' : 'Copy Invite Link'}
+                  {copiedInviteAlias === cur.alias ? t('sources.copied_link') : t('sources.copy_invite')}
                 </button>
                 {#if enabledNostrDirectoryCount > 0}
                   <button
                     type="button"
                     class="btn btn-secondary"
                     disabled={publishingCuratorAlias === cur.alias}
-                    title="Announce this curator invite to your enabled Nostr Community Directory relays (NIP-78 kind: 30078)"
                     onclick={() => void handlePublishCuratorToNostr(cur.alias)}
                   >
-                    {publishingCuratorAlias === cur.alias ? 'Publishing…' : 'Publish to Nostr'}
+                    {publishingCuratorAlias === cur.alias ? t('sources.publishing') : t('sources.publish_nostr')}
                   </button>
                 {/if}
                 <button class="btn btn-danger" onclick={() => void handleRemoveCurator(cur.alias)}>
-                  Unsubscribe
+                  {t('sources.unsubscribe')}
                 </button>
               </div>
             </div>
@@ -1867,12 +2017,8 @@
       </div>
 
       <section class="panel" style="margin-top: 16px;">
-        <h2>External OPDS 1.2 / 2.0 Libraries</h2>
-        <p class="panel-sub">
-          Connect open digital libraries or any self-hosted <strong>Calibre-Web</strong>, <strong>Kavita</strong>,
-          <strong>Komga</strong>, or Tor <code>.onion</code> OPDS catalog. Search results merge automatically with your
-          Raivo Curators into unified multi-source book cards, and downloaded books promote into your Hot BitTorrent v2 swarm.
-        </p>
+        <h2>{t('sources.opds_title')}</h2>
+        <p class="panel-sub">{t('sources.opds_sub')}</p>
 
         {#if opdsPresets.length > 0}
           <div class="preset-grid">
@@ -1892,7 +2038,7 @@
                 </div>
                 <div class="action-row">
                   {#if preset.already_added}
-                    <span class="tag tag-sage">✓ Connected</span>
+                    <span class="tag tag-sage">{t('sources.opds_connected')}</span>
                   {:else}
                     <button
                       type="button"
@@ -1900,7 +2046,7 @@
                       disabled={addingOpds}
                       onclick={() => void handleAddOpdsPreset(preset)}
                     >
-                      {preset.requires_auth ? 'Configure Auth…' : '1-Click Connect'}
+                      {preset.requires_auth ? t('sources.opds_configure_auth') : t('sources.opds_connect')}
                     </button>
                   {/if}
                 </div>
@@ -1917,22 +2063,22 @@
                   <h3 class="book-title" style="font-size: 1rem;">{cat.alias}</h3>
                   <div class="meta-line" style="margin-top: 6px;">
                     <span class={`tag ${cat.enabled ? 'tag-sage' : ''}`}>
-                      {cat.enabled ? 'Active' : 'Paused'}
+                      {cat.enabled ? t('sources.opds_active') : t('sources.opds_paused')}
                     </span>
                     <span class="tag">{cat.feed_format.toUpperCase()}</span>
                     {#if cat.search_template}
-                      <span class="tag tag-sage">Live Search</span>
+                      <span class="tag tag-sage">{t('sources.opds_live_search')}</span>
                     {:else}
-                      <span class="tag">Static Feed</span>
+                      <span class="tag">{t('sources.opds_static_feed')}</span>
                     {/if}
                     {#if cat.has_credentials}
                       <span class="tag tag-amber">Auth: {cat.username}</span>
                     {/if}
-                    <span class="mono">{cat.url}</span>
+                    <span class="mono" dir="ltr">{cat.url}</span>
                   </div>
                   {#if cat.last_error}
                     <p style="margin: 6px 0 0; font-size: 0.8rem; color: var(--danger);">
-                      Last query note: {cat.last_error}
+                      {cat.last_error}
                     </p>
                   {/if}
                 </div>
@@ -1943,14 +2089,14 @@
                       class="btn btn-secondary"
                       onclick={() => void handleToggleOpds(cat)}
                     >
-                      {cat.enabled ? 'Pause' : 'Enable'}
+                      {cat.enabled ? t('sources.opds_pause') : t('sources.opds_enable')}
                     </button>
                     <button
                       type="button"
                       class="btn btn-danger"
                       onclick={() => void handleRemoveOpds(cat)}
                     >
-                      Remove
+                      {t('library.remove')}
                     </button>
                   </div>
                 </div>
@@ -1962,26 +2108,27 @@
         <form onsubmit={handleAddCustomOpds}>
           <div class="form-grid">
             <div class="field" style="grid-column: 1 / -1;">
-              <label for="opds-url">Custom OPDS 1.2 / 2.0 Feed URL (http://, https://, or .onion over SOCKS5)</label>
+              <label for="opds-url">{t('sources.opds_url_label')}</label>
               <input
                 id="opds-url"
                 type="url"
+                dir="ltr"
                 required
-                placeholder="https://books.example.org/opds or https://manybooks.net/opds/index.php"
+                placeholder="https://books.example.org/opds"
                 bind:value={newOpdsUrl}
               />
             </div>
             <div class="field">
-              <label for="opds-alias">Display Name (optional — auto-detected)</label>
-              <input id="opds-alias" type="text" placeholder="e.g. Home Calibre-Web" bind:value={newOpdsAlias} />
+              <label for="opds-alias">{t('sources.opds_alias_label')}</label>
+              <input id="opds-alias" type="text" placeholder="Calibre-Web" bind:value={newOpdsAlias} />
             </div>
             <div class="field">
-              <label for="opds-user">Username / Email (optional Basic Auth)</label>
-              <input id="opds-user" type="text" placeholder="Optional" bind:value={newOpdsUsername} />
+              <label for="opds-user">{t('sources.opds_user_label')}</label>
+              <input id="opds-user" type="text" bind:value={newOpdsUsername} />
             </div>
             <div class="field">
-              <label for="opds-pass">Password (optional — kept strictly local)</label>
-              <input id="opds-pass" type="password" placeholder="Optional" bind:value={newOpdsPassword} />
+              <label for="opds-pass">{t('sources.opds_pass_label')}</label>
+              <input id="opds-pass" type="password" bind:value={newOpdsPassword} />
             </div>
           </div>
           <button
@@ -1990,7 +2137,7 @@
             class="btn btn-primary"
             disabled={addingOpds || !newOpdsUrl.trim()}
           >
-            {addingOpds ? 'Probing OPDS Feed…' : 'Connect OPDS Library'}
+            {addingOpds ? t('sources.opds_probing') : t('sources.opds_add_btn')}
           </button>
         </form>
       </section>
@@ -1998,11 +2145,11 @@
       <section class="panel" style="margin-top: 16px;">
         <div class="meter-header" style="margin-bottom: 6px;">
           <div>
-            <h2 style="margin: 0;">Nostr Community Directory &amp; NIP-35 Torrent Feeds</h2>
+            <h2 style="margin: 0;">{t('sources.nostr_title')}</h2>
           </div>
           <div class="meta-line">
             {#if nostrIdentity}
-              <span class="mono" title={`Local BIP-340 Nostr publisher key: ${nostrIdentity.pubkey_hex}`}>
+              <span class="mono" dir="ltr" title={nostrIdentity.pubkey_hex}>
                 nostr:{nostrIdentity.short_pubkey}
               </span>
             {/if}
@@ -2014,17 +2161,12 @@
                 disabled={refreshingNostrDir}
                 onclick={() => void handleRefreshNostrDirectory()}
               >
-                {refreshingNostrDir ? 'Querying Relays…' : 'Browse Community Directory'}
+                {refreshingNostrDir ? t('sources.nostr_querying') : t('sources.nostr_browse_dir')}
               </button>
             {/if}
           </div>
         </div>
-        <p class="panel-sub">
-          Connect public, self-hosted, or Tor <code>.onion</code> Nostr relays (<code>wss://</code> / <code>ws://</code>)
-          with zero central directory server. Verified <strong>NIP-35</strong> (<code>kind: 2003</code>) book torrents
-          merge live into Discover search cards alongside your Curators and OPDS libraries, while
-          <strong>NIP-78</strong> (<code>kind: 30078</code>) lets anyone discover or publish signed Raivo Curators.
-        </p>
+        <p class="panel-sub">{t('sources.nostr_sub')}</p>
 
         {#if nostrPresets.length > 0}
           <div class="preset-grid">
@@ -2034,9 +2176,9 @@
                   <div class="meta-line" style="margin-bottom: 6px;">
                     <span class="tag">NIP-35 + DIR</span>
                     {#if preset.supports_nip50}
-                      <span class="tag tag-accent">NIP-50 Search</span>
+                      <span class="tag tag-accent">NIP-50</span>
                     {:else}
-                      <span class="tag tag-sage">Public Relay</span>
+                      <span class="tag tag-sage">Relay</span>
                     {/if}
                   </div>
                   <h3>{preset.alias}</h3>
@@ -2044,7 +2186,7 @@
                 </div>
                 <div class="action-row">
                   {#if preset.already_added}
-                    <span class="tag tag-sage">✓ Connected</span>
+                    <span class="tag tag-sage">{t('sources.opds_connected')}</span>
                   {:else}
                     <button
                       type="button"
@@ -2052,7 +2194,7 @@
                       disabled={addingNostr}
                       onclick={() => void handleAddNostrPreset(preset)}
                     >
-                      1-Click Connect
+                      {t('sources.opds_connect')}
                     </button>
                   {/if}
                 </div>
@@ -2069,25 +2211,22 @@
                   <h3 class="book-title" style="font-size: 1rem;">{relay.alias}</h3>
                   <div class="meta-line" style="margin-top: 6px;">
                     <span class={`tag ${relay.enabled ? 'tag-sage' : ''}`}>
-                      {relay.enabled ? 'Active' : 'Paused'}
+                      {relay.enabled ? t('sources.opds_active') : t('sources.opds_paused')}
                     </span>
                     {#if relay.supports_nip50}
-                      <span class="tag tag-accent">NIP-50 Search</span>
+                      <span class="tag tag-accent">NIP-50</span>
                     {/if}
                     <span class={`tag ${relay.nip35_enabled ? 'tag-sage' : ''}`}>
-                      {relay.nip35_enabled ? 'NIP-35 On' : 'NIP-35 Off'}
+                      {relay.nip35_enabled ? 'NIP-35 ✓' : 'NIP-35 ✗'}
                     </span>
                     <span class={`tag ${relay.directory_enabled ? 'tag-sage' : ''}`}>
-                      {relay.directory_enabled ? 'Directory On' : 'Directory Off'}
+                      {relay.directory_enabled ? 'NIP-78 ✓' : 'NIP-78 ✗'}
                     </span>
-                    <span class="tag">
-                      {relay.books_only ? 'Books Filter' : 'All Torrents'}
-                    </span>
-                    <span class="mono">{relay.url}</span>
+                    <span class="mono" dir="ltr">{relay.url}</span>
                   </div>
                   {#if relay.last_error}
                     <p style="margin: 6px 0 0; font-size: 0.8rem; color: var(--danger);">
-                      Last relay note: {relay.last_error}
+                      {relay.last_error}
                     </p>
                   {/if}
                 </div>
@@ -2098,12 +2237,11 @@
                       class="btn btn-secondary"
                       onclick={() => void handleUpdateNostrRelay(relay, { enabled: !relay.enabled })}
                     >
-                      {relay.enabled ? 'Pause' : 'Enable'}
+                      {relay.enabled ? t('sources.opds_pause') : t('sources.opds_enable')}
                     </button>
                     <button
                       type="button"
                       class="btn btn-ghost"
-                      title="Toggle NIP-35 torrent search on this relay"
                       onclick={() =>
                         void handleUpdateNostrRelay(relay, { nip35_enabled: !relay.nip35_enabled })}
                     >
@@ -2112,7 +2250,6 @@
                     <button
                       type="button"
                       class="btn btn-ghost"
-                      title="Toggle book/academic filter vs all NIP-35 torrents"
                       onclick={() =>
                         void handleUpdateNostrRelay(relay, { books_only: !relay.books_only })}
                     >
@@ -2123,7 +2260,7 @@
                       class="btn btn-danger"
                       onclick={() => void handleRemoveNostrRelay(relay)}
                     >
-                      Remove
+                      {t('library.remove')}
                     </button>
                   </div>
                 </div>
@@ -2135,17 +2272,15 @@
         {#if nostrDirectory}
           <div style="margin-bottom: 16px; padding-top: 12px; border-top: 1px solid var(--border-hairline);">
             <div class="meter-header" style="margin-bottom: 8px;">
-              <strong>Community Curators Found on Nostr ({nostrDirectory.curators.length})</strong>
+              <strong>{t('sources.nostr_found_title', { count: nostrDirectory.curators.length })}</strong>
               <span style="font-size: 0.82rem; color: var(--ink-secondary);">
-                {nostrDirectory.relays_succeeded}/{nostrDirectory.relays_queried} relays responded
+                {t('sources.nostr_relays_responded', {
+                  ok: nostrDirectory.relays_succeeded,
+                  total: nostrDirectory.relays_queried,
+                })}
               </span>
             </div>
-            {#if nostrDirectory.curators.length === 0}
-              <p class="panel-sub" style="margin-bottom: 0;">
-                No community curators announced on your selected relays yet. Click
-                <strong>Publish to Nostr</strong> on any subscribed curator above to seed the directory!
-              </p>
-            {:else}
+            {#if nostrDirectory.curators.length > 0}
               <div class="book-list">
                 {#each nostrDirectory.curators as entry (entry.canonical_id)}
                   <article class="book-row">
@@ -2155,26 +2290,23 @@
                         <p class="book-author" style="margin-top: 2px;">{entry.invite.description}</p>
                       {/if}
                       <div class="meta-line" style="margin-top: 6px;">
-                        <span class="tag tag-sage">
-                          Announced by {entry.announced_by_pubkeys.length} Nostr key{entry.announced_by_pubkeys.length === 1 ? '' : 's'}
-                        </span>
+                        <span class="tag tag-sage">Nostr ×{entry.announced_by_pubkeys.length}</span>
                         <span class="tag">{governanceLabel(entry.invite.governance)}</span>
-                        <span class="tag">Relays: {entry.relays_seen_on.join(', ')}</span>
                         {#if entry.invite.mirror_urls.length > 0}
-                          <span class="mono">{entry.invite.mirror_urls[0]}</span>
+                          <span class="mono" dir="ltr">{entry.invite.mirror_urls[0]}</span>
                         {/if}
                       </div>
                     </div>
                     <div class="book-actions">
                       {#if entry.already_subscribed}
-                        <span class="tag tag-sage">Subscribed</span>
+                        <span class="tag tag-sage">{t('sources.subscribed')}</span>
                       {:else}
                         <button
                           type="button"
                           class="btn btn-primary"
                           onclick={() => handlePreviewNostrDirectoryCurator(entry)}
                         >
-                          Preview &amp; Subscribe
+                          {t('sources.preview_subscribe')}
                         </button>
                       {/if}
                     </div>
@@ -2188,31 +2320,32 @@
         <form onsubmit={handleAddCustomNostr}>
           <div class="form-grid">
             <div class="field" style="grid-column: 1 / -1;">
-              <label for="nostr-url">Custom Nostr Relay URL (wss://, ws://, or .onion over SOCKS5)</label>
+              <label for="nostr-url">{t('sources.nostr_url_label')}</label>
               <input
                 id="nostr-url"
                 type="text"
+                dir="ltr"
                 required
-                placeholder="wss://relay.ditto.pub or wss://nos.lol"
+                placeholder="wss://relay.ditto.pub"
                 bind:value={newNostrUrl}
               />
             </div>
             <div class="field">
-              <label for="nostr-alias">Display Name (optional — auto-detected via NIP-11)</label>
-              <input id="nostr-alias" type="text" placeholder="e.g. Community Library Relay" bind:value={newNostrAlias} />
+              <label for="nostr-alias">{t('sources.nostr_alias_label')}</label>
+              <input id="nostr-alias" type="text" bind:value={newNostrAlias} />
             </div>
             <div class="field" style="justify-content: center; gap: 8px;">
               <label class="facet-toggle">
                 <input type="checkbox" bind:checked={newNostrNip35} />
-                Query NIP-35 Torrents in Discover
+                NIP-35 (kind: 2003)
               </label>
               <label class="facet-toggle">
                 <input type="checkbox" bind:checked={newNostrDirectory} />
-                Use for Community Curator Directory
+                NIP-78 (kind: 30078)
               </label>
               <label class="facet-toggle">
                 <input type="checkbox" bind:checked={newNostrBooksOnly} />
-                Filter NIP-35 to Books &amp; Academic Docs
+                Books Filter
               </label>
             </div>
           </div>
@@ -2222,83 +2355,51 @@
             class="btn btn-primary"
             disabled={addingNostr || !newNostrUrl.trim()}
           >
-            {addingNostr ? 'Probing Nostr Relay…' : 'Connect Nostr Relay'}
+            {addingNostr ? t('sources.nostr_probing') : t('sources.nostr_add_btn')}
           </button>
         </form>
       </section>
 
       <section class="panel" style="margin-top: 16px;">
-        <h2>Import Swarm Tracker / Magnet Feed (JSON, CSV, Magnets)</h2>
-        <p class="panel-sub">
-          Connect any third-party torrent/swarm tracker export (such as <strong>ATor</strong> JSON feeds,
-          LibGen/Internet Archive CSV/NDJSON lists, Tor <code>.onion</code> feeds over SOCKS5, or plain magnet/infohash
-          lists). Filter to endangered swarms, import them into a local searchable Discover shard, or export a
-          ready-to-run <code>library-pin --catalog</code> JSON for volunteer seeding.
-        </p>
+        <h2>{t('sources.swarm_title')}</h2>
+        <p class="panel-sub">{t('sources.swarm_sub')}</p>
 
         <div class="form-grid">
           <div class="field" style="grid-column: 1 / -1;">
-            <label for="swarm-feed-input">Tracker Feed URL (http/https/.onion) or Pasted JSON / NDJSON / CSV / Magnets</label>
+            <label for="swarm-feed-input">{t('sources.swarm_input_label')}</label>
             <textarea
               id="swarm-feed-input"
               rows="3"
+              dir="ltr"
               style="width: 100%; resize: vertical; font-family: var(--font-mono); font-size: 0.82rem; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-canvas); color: var(--ink);"
-              placeholder="https://example.org/torrents.json  OR  paste JSON/CSV/magnet:?xt=urn:btih:... lines"
+              placeholder="https://example.org/torrents.json  OR  magnet:?xt=urn:btih:..."
               bind:value={swarmInput}
             ></textarea>
           </div>
           <div class="field">
-            <label for="swarm-alias">Source Name (Discover Catalog Alias)</label>
-            <input
-              id="swarm-alias"
-              type="text"
-              placeholder="e.g. ATor Endangered Swarms"
-              bind:value={swarmAlias}
-            />
+            <label for="swarm-alias">{t('sources.swarm_alias_label')}</label>
+            <input id="swarm-alias" type="text" placeholder="ATor" bind:value={swarmAlias} />
           </div>
           <div class="field">
-            <label for="swarm-match">Keyword / Collection Filter (optional)</label>
-            <input
-              id="swarm-match"
-              type="text"
-              placeholder="e.g. scimag, libgen, physics"
-              bind:value={swarmMatchQuery}
-            />
+            <label for="swarm-match">{t('sources.swarm_match_label')}</label>
+            <input id="swarm-match" type="text" bind:value={swarmMatchQuery} />
           </div>
           <div class="field">
-            <label for="swarm-min-seeders">Min Seeders (optional)</label>
-            <input
-              id="swarm-min-seeders"
-              type="number"
-              min="0"
-              placeholder="e.g. 1"
-              bind:value={swarmMinSeeders}
-            />
+            <label for="swarm-min-seeders">{t('sources.swarm_min_seeders')}</label>
+            <input id="swarm-min-seeders" type="number" min="0" placeholder="1" bind:value={swarmMinSeeders} />
           </div>
           <div class="field">
-            <label for="swarm-max-seeders">Max Seeders (e.g. 3 for endangered)</label>
-            <input
-              id="swarm-max-seeders"
-              type="number"
-              min="0"
-              placeholder="e.g. 3"
-              bind:value={swarmMaxSeeders}
-            />
+            <label for="swarm-max-seeders">{t('sources.swarm_max_seeders')}</label>
+            <input id="swarm-max-seeders" type="number" min="0" placeholder="3" bind:value={swarmMaxSeeders} />
           </div>
           <div class="field">
-            <label for="swarm-limit">Max Imported Entries</label>
-            <input
-              id="swarm-limit"
-              type="number"
-              min="1"
-              placeholder="2500"
-              bind:value={swarmLimit}
-            />
+            <label for="swarm-limit">{t('sources.swarm_limit')}</label>
+            <input id="swarm-limit" type="number" min="1" placeholder="2500" bind:value={swarmLimit} />
           </div>
           <div class="field" style="justify-content: flex-end;">
             <label class="facet-toggle">
               <input type="checkbox" bind:checked={swarmRarestFirst} />
-              Sort rarest seeders first
+              {t('sources.swarm_rarest_first')}
             </label>
           </div>
         </div>
@@ -2312,10 +2413,10 @@
               disabled={swarmBusy || !swarmInput.trim()}
               onclick={() => void handlePreviewSwarmTracker()}
             >
-              {swarmBusy ? 'Working…' : 'Preview Feed'}
+              {swarmBusy ? t('sources.swarm_working') : t('sources.swarm_preview_btn')}
             </button>
             <label class="btn btn-secondary" style="cursor: pointer; display: inline-flex; align-items: center;">
-              Load Feed File (.json/.csv/.txt)
+              {t('sources.swarm_load_file')}
               <input
                 type="file"
                 accept=".json,.jsonl,.ndjson,.csv,.tsv,.txt,application/json,text/csv,text/plain"
@@ -2332,7 +2433,7 @@
               disabled={swarmBusy || !swarmInput.trim()}
               onclick={() => void handleImportSwarmTracker()}
             >
-              Import to Discover Search
+              {t('sources.swarm_import_btn')}
             </button>
             <button
               id="export-swarm-pin-btn"
@@ -2341,7 +2442,7 @@
               disabled={swarmBusy || !swarmInput.trim()}
               onclick={() => void handleExportSwarmPinCatalog()}
             >
-              Export library-pin Catalog (.json)
+              {t('sources.swarm_export_btn')}
             </button>
           </div>
         </div>
@@ -2352,10 +2453,10 @@
               <span class="tag">{swarmPreview.total_parsed} parsed</span>
               <span class="tag tag-accent">{swarmPreview.matched_count} matched</span>
               {#if swarmPreview.endangered_count > 0}
-                <span class="tag tag-amber">{swarmPreview.endangered_count} endangered (≤3 seeders)</span>
+                <span class="tag tag-amber">{swarmPreview.endangered_count} (≤3)</span>
               {/if}
               {#if swarmPreview.total_bytes > 0}
-                <span class="tag">{formatBytes(swarmPreview.total_bytes)} total</span>
+                <span class="tag">{formatBytes(swarmPreview.total_bytes)}</span>
               {/if}
             </div>
             {#if swarmPreview.sample_entries.length > 0}
@@ -2373,13 +2474,13 @@
                         {#if entry.size_bytes > 0}
                           <span>{formatBytes(entry.size_bytes)}</span>
                         {/if}
-                        <span class="mono">{shortHash(entry.infohash_v2 ?? entry.infohash_v1 ?? '')}</span>
+                        <span class="mono" dir="ltr">{shortHash(entry.infohash_v2 ?? entry.infohash_v1 ?? '')}</span>
                       </div>
                     </div>
                     <div style="flex-shrink: 0;">
                       {#if entry.seeders != null}
                         <span class={`tag ${entry.seeders <= 3 ? 'tag-amber' : 'tag-sage'}`}>
-                          {entry.seeders} seed{entry.seeders === 1 ? '' : 's'}
+                          {entry.seeders}
                         </span>
                       {:else}
                         <span class="tag">magnet</span>
@@ -2396,35 +2497,32 @@
       <section class="panel" style="margin-top: 16px;">
         <details>
           <summary style="cursor: pointer; font-weight: 600;">
-            Advanced: Add Manually by Raw Ed25519 Key or M-of-N Quorum JSON
+            {t('sources.advanced_summary')}
           </summary>
-          <p class="panel-sub" style="margin-top: 10px;">
-            Pin an independent curator's Ed25519 PKARR key (<code>pk:...</code>) or M-of-N threshold quorum JSON directly. Search results merge locally and deduplicate by <code>file_sha256</code>.
-          </p>
-          <form onsubmit={handleAddCurator}>
+          <form onsubmit={handleAddCurator} style="margin-top: 12px;">
             <div class="form-grid">
               <div class="field">
-                <label for="cur-alias">Curator Alias</label>
-                <input id="cur-alias" required placeholder="e.g. Community Classics" bind:value={newCuratorAlias} />
+                <label for="cur-alias">{t('sources.swarm_alias_label')}</label>
+                <input id="cur-alias" required placeholder="Community Classics" bind:value={newCuratorAlias} />
               </div>
               <div class="field">
-                <label for="cur-key">Ed25519 Key (pk:/ed25519:) or M-of-N Policy JSON</label>
-                <input id="cur-key" required placeholder="pk:... or ed25519:..." bind:value={newCuratorKey} />
+                <label for="cur-key">Ed25519 (pk:/ed25519:) / M-of-N JSON</label>
+                <input id="cur-key" dir="ltr" required placeholder="pk:... or ed25519:..." bind:value={newCuratorKey} />
               </div>
               <div class="field">
-                <label for="cur-prio">Trust Priority (higher wins metadata errata)</label>
+                <label for="cur-prio">{t('sources.priority', { priority: newCuratorPriority })}</label>
                 <input id="cur-prio" type="number" min="1" max="1000" bind:value={newCuratorPriority} />
               </div>
               <div class="field">
-                <label for="cur-shard">Local Search Shard Directory (optional)</label>
-                <input id="cur-shard" placeholder="/data/search_base_shard" bind:value={newCuratorShardDir} />
+                <label for="cur-shard">Local Search Shard Dir</label>
+                <input id="cur-shard" dir="ltr" placeholder="/data/search_base_shard" bind:value={newCuratorShardDir} />
               </div>
               <div class="field">
-                <label for="cur-relay">Nostr Mirror Relay (optional)</label>
-                <input id="cur-relay" placeholder="wss://relay.example.invalid" bind:value={newCuratorRelay} />
+                <label for="cur-relay">Nostr Relay</label>
+                <input id="cur-relay" dir="ltr" placeholder="wss://relay.example.invalid" bind:value={newCuratorRelay} />
               </div>
             </div>
-            <button type="submit" class="btn btn-primary">Verify &amp; Subscribe</button>
+            <button type="submit" class="btn btn-primary">{t('sources.verify_subscribe')}</button>
           </form>
         </details>
       </section>
@@ -2432,13 +2530,47 @@
       <section class="panel">
         <div class="meter-header" style="margin-bottom: 6px;">
           <div>
-            <h2 style="margin: 0;">Downloaded Books Storage Location</h2>
+            <h2 style="margin: 0;">{t('settings.language_title')}</h2>
+          </div>
+          <div class="meta-line">
+            <span class="tag tag-accent">{getLocaleMeta(activeLocale).nativeName}</span>
+            <span class={`tag ${activeLocaleDir === 'rtl' ? 'tag-amber' : 'tag-sage'}`}>
+              {activeLocaleDir === 'rtl' ? t('settings.language_rtl_badge') : t('settings.language_ltr_badge')}
+            </span>
+          </div>
+        </div>
+        <p class="panel-sub">{t('settings.language_sub')}</p>
+        <div class="form-grid" style="margin-bottom: 0;">
+          <div class="field">
+            <label for="settings-locale-select">{t('settings.language_label')}</label>
+            <select
+              id="settings-locale-select"
+              value={uiLocalePref}
+              onchange={(e) => void handleChangeUiLocale((e.currentTarget as HTMLSelectElement).value)}
+            >
+              <option value="auto">
+                {t('settings.language_auto', { detected: getLocaleMeta(systemDetectedLocale).nativeName })}
+              </option>
+              {#each SUPPORTED_UI_LOCALES as loc (loc.code)}
+                <option value={loc.code}>
+                  {loc.nativeName} — {loc.englishName}{loc.dir === 'rtl' ? ' (RTL)' : ''}
+                </option>
+              {/each}
+            </select>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="meter-header" style="margin-bottom: 6px;">
+          <div>
+            <h2 style="margin: 0;">{t('settings.storage_title')}</h2>
           </div>
           <div class="meta-line">
             {#if status?.settings.books_storage_dir}
-              <span class="tag tag-accent">Custom Folder</span>
+              <span class="tag tag-accent">{t('settings.storage_custom')}</span>
             {:else}
-              <span class="tag tag-sage">Default App Data</span>
+              <span class="tag tag-sage">{t('settings.storage_default')}</span>
             {/if}
             <button
               id="open-books-folder-btn"
@@ -2446,27 +2578,26 @@
               class="btn btn-secondary"
               onclick={() => void handleOpenBooksFolder()}
             >
-              Open Folder
+              {t('settings.open_folder')}
             </button>
           </div>
         </div>
-        <p class="panel-sub">
-          Choose where newly downloaded EPUBs and PDFs are stored and seeded from (for example, an external drive or synced folder).
-        </p>
+        <p class="panel-sub">{t('settings.storage_sub')}</p>
 
         {#if status}
           <div class="url-box" title={status.effective_books_dir}>
-            <code>{status.effective_books_dir}</code>
+            <code dir="ltr">{status.effective_books_dir}</code>
           </div>
         {/if}
 
         <form onsubmit={handleSaveBooksStorageDir}>
           <div class="field" style="margin-bottom: 12px;">
-            <label for="set-books-dir">Default Books Folder Path (leave blank for default)</label>
+            <label for="set-books-dir">{t('settings.storage_path_label')}</label>
             <div class="path-input-row">
               <input
                 id="set-books-dir"
                 type="text"
+                dir="ltr"
                 placeholder={status?.effective_books_dir ?? '/path/to/Books'}
                 bind:value={booksStorageDirDraft}
               />
@@ -2477,7 +2608,7 @@
                 disabled={savingStorage}
                 onclick={() => void handlePickBooksFolder()}
               >
-                Browse…
+                {t('settings.browse')}
               </button>
               <button
                 id="reset-books-dir-btn"
@@ -2486,14 +2617,14 @@
                 disabled={savingStorage || (!status?.settings.books_storage_dir && !booksStorageDirDraft.trim())}
                 onclick={() => void handleResetBooksStorageDir()}
               >
-                Reset to Default
+                {t('settings.reset_default')}
               </button>
             </div>
           </div>
 
           <label class="facet-toggle" style="cursor: pointer; margin-bottom: 14px; display: inline-flex;">
             <input id="set-migrate-books" type="checkbox" bind:checked={migrateExistingBooks} />
-            Move existing downloaded books ({localBooks.length}) to the new folder and re-attach Hot v2 seeds
+            {t('settings.migrate_books', { count: localBooks.length })}
           </label>
 
           <div class="action-row">
@@ -2503,51 +2634,53 @@
               class="btn btn-primary"
               disabled={savingStorage}
             >
-              {savingStorage ? 'Applying Storage Location…' : 'Apply Storage Location'}
+              {savingStorage ? t('settings.applying_storage') : t('settings.apply_storage')}
             </button>
           </div>
         </form>
       </section>
 
       <section class="panel">
-        <h2>Gentle Background Seeding &amp; Privacy</h2>
-        <p class="panel-sub">
-          Casual readers strengthen the Hot BitTorrent v2 swarm automatically within a capped rolling cache (default 10 GiB) and polite upload bandwidth limit (default 256 KiB/s). Pinned books are never evicted.
-        </p>
+        <h2>{t('settings.seeding_title')}</h2>
+        <p class="panel-sub">{t('settings.seeding_sub')}</p>
 
         <form onsubmit={handleSaveSettings}>
           <div class="form-grid">
             <div class="field">
-              <label for="set-budget">Rolling Cache Budget ({cacheBudgetGb} GiB)</label>
+              <label for="set-budget">{t('settings.cache_budget', { gb: cacheBudgetGb })}</label>
               <input id="set-budget" type="range" min="1" max="200" bind:value={cacheBudgetGb} />
             </div>
             <div class="field">
-              <label for="set-upload">Upload Rate Limit ({uploadLimitKbps === 0 ? 'Unlimited' : `${uploadLimitKbps} KiB/s`})</label>
+              <label for="set-upload">
+                {t('settings.upload_limit', {
+                  limit: uploadLimitKbps === 0 ? t('library.unlimited') : `${uploadLimitKbps} KiB/s`,
+                })}
+              </label>
               <input id="set-upload" type="number" min="0" max="50000" step="32" bind:value={uploadLimitKbps} />
             </div>
             <div class="field" style="justify-content: center;">
               <label class="facet-toggle" style="cursor: pointer;">
                 <input id="set-seed-toggle" type="checkbox" bind:checked={backgroundSeeding} />
-                Auto-seed cached Hot v2 books in background
+                {t('settings.auto_seed_toggle')}
               </label>
             </div>
           </div>
 
           <div class="form-grid">
             <div class="field">
-              <label for="set-transport">Swarm Privacy Transport</label>
+              <label for="set-transport">{t('settings.transport_label')}</label>
               <select id="set-transport" bind:value={privacyMode}>
-                <option value="clearnet">Direct Clearnet (BitTorrent v2 + Mainline DHT)</option>
-                <option value="i2p_sam">I2P SAM v3 Bridge (Anonymous; no clearnet DHT)</option>
-                <option value="socks5">SOCKS5 Proxy (Tor / VPN proxy)</option>
-                <option value="wire_guard_interface">WireGuard / VPN Interface Bind</option>
+                <option value="clearnet">{t('settings.transport_clearnet')}</option>
+                <option value="i2p_sam">{t('settings.transport_i2p')}</option>
+                <option value="socks5">{t('settings.transport_socks5')}</option>
+                <option value="wire_guard_interface">{t('settings.transport_wg')}</option>
               </select>
             </div>
 
             {#if privacyMode === 'i2p_sam'}
               <div class="field">
                 <label for="set-i2p-host">I2P SAM Host</label>
-                <input id="set-i2p-host" bind:value={i2pSamHost} />
+                <input id="set-i2p-host" dir="ltr" bind:value={i2pSamHost} />
               </div>
               <div class="field">
                 <label for="set-i2p-port">I2P SAM Port</label>
@@ -2556,7 +2689,7 @@
             {:else if privacyMode === 'socks5'}
               <div class="field">
                 <label for="set-socks-host">SOCKS5 Host</label>
-                <input id="set-socks-host" bind:value={socksHost} />
+                <input id="set-socks-host" dir="ltr" bind:value={socksHost} />
               </div>
               <div class="field">
                 <label for="set-socks-port">SOCKS5 Port</label>
@@ -2564,15 +2697,16 @@
               </div>
             {:else if privacyMode === 'wire_guard_interface'}
               <div class="field">
-                <label for="set-wg-iface">Tunnel Interface (e.g. wg0)</label>
-                <input id="set-wg-iface" bind:value={wgInterface} />
+                <label for="set-wg-iface">WireGuard Interface</label>
+                <input id="set-wg-iface" dir="ltr" bind:value={wgInterface} />
               </div>
             {/if}
 
             <div class="field">
-              <label for="set-sqlite">Air-Gapped Offline SQLite FTS5 Catalog (optional)</label>
+              <label for="set-sqlite">{t('settings.offline_sqlite_label')}</label>
               <input
                 id="set-sqlite"
+                dir="ltr"
                 placeholder="/data/core_catalog.sqlite"
                 bind:value={offlineSqlitePath}
               />
@@ -2580,7 +2714,7 @@
           </div>
 
           <button id="save-settings-btn" type="submit" class="btn btn-primary">
-            Apply Seeding &amp; Privacy Policy
+            {t('settings.apply_policy')}
           </button>
         </form>
       </section>
@@ -2588,21 +2722,21 @@
       <section class="panel">
         <div class="meter-header" style="margin-bottom: 6px;">
           <div>
-            <h2 style="margin: 0;">App Version &amp; Updates</h2>
+            <h2 style="margin: 0;">{t('version.panel_title')}</h2>
           </div>
           <div class="meta-line">
-            <span class="mono">v{status?.app_version ?? '0.5.0'}</span>
+            <span class="mono">v{status?.app_version ?? '0.8.0'}</span>
             {#if updateInfo?.update_available}
-              <span class="tag tag-accent">Update {updateInfo.latest_tag} available</span>
+              <span class="tag tag-accent">{t('version.update_available', { tag: updateInfo.latest_tag })}</span>
             {:else if updateInfo}
-              <span class="tag tag-sage">Up to date</span>
+              <span class="tag tag-sage">{t('version.up_to_date')}</span>
             {/if}
           </div>
         </div>
         <p class="panel-sub">
-          Updates are fetched directly from official GitHub Releases and verified against <code>SHA256SUMS.txt</code> before installing.
+          {t('version.panel_sub')}
           {#if status?.settings.privacy_transport.mode === 'i2p_sam'}
-            Clearnet GitHub checks are paused while <strong>I2P SAM</strong> mode is active.
+            {' '}{t('version.i2p_paused')}
           {/if}
         </p>
 
@@ -2618,7 +2752,7 @@
             disabled={checkingUpdates || installingUpdate}
             onclick={() => void handleCheckUpdates(false)}
           >
-            {checkingUpdates ? 'Checking GitHub Releases…' : 'Check for Updates'}
+            {checkingUpdates ? t('version.checking_github') : t('version.check_btn')}
           </button>
           {#if updateInfo?.update_available}
             <button
@@ -2629,11 +2763,11 @@
               onclick={() => void handleInstallUpdate()}
             >
               {#if installingUpdate}
-                Downloading &amp; Verifying…
+                {t('version.downloading')}
               {:else if updateInfo.direct_install_supported}
-                Download &amp; Install {updateInfo.latest_tag}
+                {t('version.install_direct', { tag: updateInfo.latest_tag })}
               {:else}
-                Open {updateInfo.latest_tag} on GitHub
+                {t('version.open_release', { tag: updateInfo.latest_tag })}
               {/if}
             </button>
           {/if}
@@ -2642,7 +2776,7 @@
             class="btn btn-ghost"
             onclick={() => void handleOpenReleases()}
           >
-            View GitHub Releases
+            {t('version.view_releases_btn')}
           </button>
         </div>
       </section>
@@ -2652,17 +2786,17 @@
   <footer class="footer-bar">
     <div class="footer-inner">
       <span>
-        Raivo Archive v{status?.app_version ?? '0.5.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
+        {t('app.name')} v{status?.app_version ?? '0.8.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
       </span>
       <span>
-        Zero central servers · Zero DNS dependency · Peer port {status?.listen_port ?? '—'}
+        {t('footer.zero_servers', { port: status?.listen_port ?? '—' })}
       </span>
     </div>
   </footer>
 </div>
 
 {#if openReaderBook}
-  <ReaderModal book={openReaderBook} onclose={() => (openReaderBook = null)} />
+  <ReaderModal book={openReaderBook} locale={activeLocale} onclose={() => (openReaderBook = null)} />
 {/if}
 
 {#if showWifiModal}
@@ -2670,6 +2804,7 @@
     status={wifiSync}
     defaultPort={status?.settings.wifi_sync_port ?? 0}
     defaultRequirePin={status?.settings.wifi_sync_require_pin ?? true}
+    locale={activeLocale}
     onstatuschange={(next) => {
       wifiSync = next;
       if (status) status = { ...status, wifi_sync: next };
@@ -2683,6 +2818,7 @@
     preview={importPreview}
     busy={importModalBusy}
     error={importModalError}
+    locale={activeLocale}
     onconfirminvite={(invite) => void handleConfirmInvite(invite)}
     onconfirmpack={(pack) => void handleConfirmPack(pack)}
     onclose={() => {

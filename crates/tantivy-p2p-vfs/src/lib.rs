@@ -6,6 +6,7 @@ pub mod manifest;
 pub mod schema;
 pub mod searcher;
 pub mod sqlite_search;
+pub mod tokenizer;
 pub mod vfs;
 
 pub use fetcher::{ChunkFetcher, FetchError, HttpChunkFetcher, LibtorrentChunkFetcher, LocalChunkFetcher};
@@ -14,8 +15,14 @@ pub use manifest::{
     DEFAULT_CHUNK_SIZE, SHARD_MANIFEST_VERSION,
 };
 pub use schema::{
-    CatalogDocument, CatalogSchema, SearchHit, SearchQuery, SearchResponse, TelemetrySnapshot,
+    CatalogDocument, CatalogSchema, FacetBucket, SearchHit, SearchQuery, SearchResponse,
+    TelemetrySnapshot,
 };
 pub use searcher::{MultiShardSearcher, SearchError};
 pub use sqlite_search::{OfflineSqliteSearcher, SqliteSearchError};
+pub use tokenizer::{
+    build_multilingual_analyzer, contains_cjk, is_cjk_char, language_code_variants,
+    normalize_language_code, register_multilingual_tokenizer, tokenize_multilingual,
+    MULTILINGUAL_TOKENIZER_NAME,
+};
 pub use vfs::{ChunkedVfsDirectory, VfsTelemetry};

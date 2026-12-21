@@ -1,13 +1,18 @@
 //! Offline SQLite FTS5 catalog searcher providing 100% air-gapped instant search
 //! through the exact same [`SearchQuery`] / [`SearchResponse`] interface as the
-//! chunked P2P Tantivy VFS.
+//! chunked P2P Tantivy VFS, with matching multilingual tokenization and dynamic facets.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
 use thiserror::Error;
 
-use crate::schema::{CatalogDocument, SearchHit, SearchQuery, SearchResponse, TelemetrySnapshot};
+use crate::schema::{
+    CatalogDocument, FacetBucket, SearchHit, SearchQuery, SearchResponse, TelemetrySnapshot,
+};
+use crate::searcher::sort_facet_buckets;
+use crate::tokenizer::{language_code_variants, normalize_language_code, tokenize_multilingual};
 
 #[derive(Debug, Error)]
 pub enum SqliteSearchError {
@@ -31,58 +36,7 @@ impl OfflineSqliteSearcher {
 
     pub fn search(&self, q: &SearchQuery) -> Result<SearchResponse, SqliteSearchError> {
         let limit = q.effective_limit();
-        let mut where_clauses: Vec<String> = Vec::new();
-        let mut params: Vec<SqlValue> = Vec::new();
-
-        let trimmed = q.text.trim();
-        let use_fts = !trimmed.is_empty();
-
-        let base_from = if use_fts {
-            // Quote individual tokens safely for FTS5 MATCH so punctuation never causes syntax errors.
-            let fts_expr = build_fts5_match_expr(trimmed);
-            params.push(SqlValue::Text(fts_expr));
-            "FROM catalog_fts f JOIN catalog_docs d ON d.rowid = f.rowid"
-        } else {
-            "FROM catalog_docs d"
-        };
-
-        if use_fts {
-            where_clauses.push("catalog_fts MATCH ?".to_string());
-        }
-        if let Some(ref isbn) = q.isbn13 {
-            where_clauses.push("d.isbn13 = ?".to_string());
-            params.push(SqlValue::Text(isbn.clone()));
-        }
-        if let Some(ref doi) = q.doi {
-            where_clauses.push("d.doi = ?".to_string());
-            params.push(SqlValue::Text(doi.to_ascii_lowercase()));
-        }
-        if let Some(ref fmt) = q.format {
-            where_clauses.push("d.format = ?".to_string());
-            params.push(SqlValue::Text(fmt.to_ascii_lowercase()));
-        }
-        if let Some(ref lang) = q.language {
-            where_clauses.push("d.language = ?".to_string());
-            params.push(SqlValue::Text(lang.to_ascii_lowercase()));
-        }
-        if let Some(stem) = q.is_stem {
-            where_clauses.push("d.is_stem = ?".to_string());
-            params.push(SqlValue::Integer(if stem { 1 } else { 0 }));
-        }
-        if let Some(ymin) = q.year_min {
-            where_clauses.push("d.year >= ?".to_string());
-            params.push(SqlValue::Integer(ymin));
-        }
-        if let Some(ymax) = q.year_max {
-            where_clauses.push("d.year <= ?".to_string());
-            params.push(SqlValue::Integer(ymax));
-        }
-
-        let where_sql = if where_clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", where_clauses.join(" AND "))
-        };
+        let (base_from, where_sql, mut params, use_fts) = build_sqlite_filter_clause(q, true, true);
 
         // FTS5 `bm25(catalog_fts, 3.0, 2.0, 1.0, 1.0)` returns more-negative scores for better matches.
         // Fetch raw BM25 (or demand_score) from SQLite and apply the exact log-demand boost in Rust
@@ -155,26 +109,168 @@ impl OfflineSqliteSearcher {
                 .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id))
         });
 
-        let total_candidates_matched = hits.len();
+        let total_candidates_matched = self.count_matches(q).unwrap_or(hits.len());
+        let language_facets = self.query_language_facets(q).unwrap_or_default();
+        let format_facets = self.query_format_facets(q).unwrap_or_default();
+
         let paged_hits = hits.into_iter().skip(q.offset).take(limit).collect();
         Ok(SearchResponse {
             hits: paged_hits,
             total_candidates_matched,
             telemetry: TelemetrySnapshot::default(),
+            language_facets,
+            format_facets,
         })
+    }
+
+    fn count_matches(&self, q: &SearchQuery) -> Result<usize, SqliteSearchError> {
+        let (base_from, where_sql, params, _) = build_sqlite_filter_clause(q, true, true);
+        let sql = format!("SELECT COUNT(*) {base_from} {where_sql}");
+        let count: i64 = self
+            .conn
+            .query_row(&sql, params_from_iter(params.iter()), |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    fn query_language_facets(&self, q: &SearchQuery) -> Result<Vec<FacetBucket>, SqliteSearchError> {
+        let (base_from, where_sql, params, _) = build_sqlite_filter_clause(q, false, true);
+        let sql = format!(
+            "SELECT d.language, COUNT(*) AS cnt
+             {base_from}
+             {where_sql}
+             GROUP BY d.language"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        for row in rows {
+            let (lang_opt, cnt) = row?;
+            if let Some(raw) = lang_opt {
+                if let Some(norm) = normalize_language_code(&raw) {
+                    *counts.entry(norm).or_insert(0) += cnt.max(0) as u64;
+                }
+            }
+        }
+        Ok(sort_facet_buckets(counts, 64))
+    }
+
+    fn query_format_facets(&self, q: &SearchQuery) -> Result<Vec<FacetBucket>, SqliteSearchError> {
+        let (base_from, where_sql, params, _) = build_sqlite_filter_clause(q, true, false);
+        let sql = format!(
+            "SELECT LOWER(d.format), COUNT(*) AS cnt
+             {base_from}
+             {where_sql}
+             GROUP BY LOWER(d.format)"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        for row in rows {
+            let (fmt, cnt) = row?;
+            let norm = fmt.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                *counts.entry(norm).or_insert(0) += cnt.max(0) as u64;
+            }
+        }
+        Ok(sort_facet_buckets(counts, 32))
     }
 }
 
-fn build_fts5_match_expr(raw: &str) -> String {
-    let tokens: Vec<String> = raw
-        .split_whitespace()
+fn build_sqlite_filter_clause(
+    q: &SearchQuery,
+    include_language: bool,
+    include_format: bool,
+) -> (&'static str, String, Vec<SqlValue>, bool) {
+    let mut where_clauses: Vec<String> = Vec::new();
+    let mut params: Vec<SqlValue> = Vec::new();
+
+    let trimmed = q.text.trim();
+    let fts_tokens = tokenize_multilingual(trimmed);
+    let use_fts = !fts_tokens.is_empty();
+
+    let base_from = if use_fts {
+        let fts_expr = build_fts5_match_expr(&fts_tokens);
+        params.push(SqlValue::Text(fts_expr));
+        where_clauses.push("catalog_fts MATCH ?".to_string());
+        "FROM catalog_fts f JOIN catalog_docs d ON d.rowid = f.rowid"
+    } else {
+        "FROM catalog_docs d"
+    };
+
+    if let Some(ref isbn) = q.isbn13 {
+        let cleaned = isbn.trim();
+        if !cleaned.is_empty() {
+            where_clauses.push("d.isbn13 = ?".to_string());
+            params.push(SqlValue::Text(cleaned.to_owned()));
+        }
+    }
+    if let Some(ref doi) = q.doi {
+        let cleaned = doi.trim().to_ascii_lowercase();
+        if !cleaned.is_empty() {
+            where_clauses.push("d.doi = ?".to_string());
+            params.push(SqlValue::Text(cleaned));
+        }
+    }
+    if include_format {
+        if let Some(ref fmt) = q.format {
+            let cleaned = fmt.trim().to_ascii_lowercase();
+            if !cleaned.is_empty() {
+                where_clauses.push("LOWER(d.format) = ?".to_string());
+                params.push(SqlValue::Text(cleaned));
+            }
+        }
+    }
+    if include_language {
+        if let Some(ref lang) = q.language {
+            let variants = language_code_variants(lang);
+            if variants.len() == 1 {
+                where_clauses.push("LOWER(d.language) = ?".to_string());
+                params.push(SqlValue::Text(variants[0].clone()));
+            } else if variants.len() > 1 {
+                let placeholders = vec!["?"; variants.len()].join(", ");
+                where_clauses.push(format!("LOWER(d.language) IN ({placeholders})"));
+                for v in variants {
+                    params.push(SqlValue::Text(v));
+                }
+            }
+        }
+    }
+    if let Some(stem) = q.is_stem {
+        where_clauses.push("d.is_stem = ?".to_string());
+        params.push(SqlValue::Integer(if stem { 1 } else { 0 }));
+    }
+    if let Some(ymin) = q.year_min {
+        where_clauses.push("d.year >= ?".to_string());
+        params.push(SqlValue::Integer(ymin));
+    }
+    if let Some(ymax) = q.year_max {
+        where_clauses.push("d.year <= ?".to_string());
+        params.push(SqlValue::Integer(ymax));
+    }
+
+    let where_sql = if where_clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", where_clauses.join(" AND "))
+    };
+
+    (base_from, where_sql, params, use_fts)
+}
+
+fn build_fts5_match_expr(tokens: &[String]) -> String {
+    let quoted: Vec<String> = tokens
+        .iter()
         .map(|tok| tok.replace('"', ""))
         .filter(|tok| !tok.is_empty())
         .map(|tok| format!("\"{tok}\""))
         .collect();
-    if tokens.is_empty() {
+    if quoted.is_empty() {
         "\"\"".to_string()
     } else {
-        tokens.join(" AND ")
+        quoted.join(" AND ")
     }
 }

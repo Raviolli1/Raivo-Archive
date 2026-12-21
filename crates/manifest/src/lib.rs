@@ -37,6 +37,7 @@ pub use federation::{
     CuratorSubscription, CuratorSubscriptionStore, DiscoveredCurator, FederatedCatalogSearcher,
     FederatedSearchHit, FederatedSearchResponse, WorkMirrorSource,
 };
+pub use tantivy_p2p_vfs::FacetBucket;
 pub use keygen::{verify_ed25519_strict, CuratorKeyFile, CuratorKeypair};
 pub use model::{
     format_bt2_uri, normalize_bt2_hash, CuratorSignature, DeltaPointer, GovernancePolicy,

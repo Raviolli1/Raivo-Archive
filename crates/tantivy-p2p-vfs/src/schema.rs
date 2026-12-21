@@ -93,12 +93,25 @@ pub struct TelemetrySnapshot {
     pub total_index_bytes: u64,
 }
 
+use crate::tokenizer::MULTILINGUAL_TOKENIZER_NAME;
+
+/// Count of matching works for a facet value (e.g. language `"es"` or format `"epub"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FacetBucket {
+    pub value: String,
+    pub count: u64,
+}
+
 /// Full response returned by both `MultiShardSearcher` and `OfflineSqliteSearcher`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
     pub total_candidates_matched: usize,
     pub telemetry: TelemetrySnapshot,
+    #[serde(default)]
+    pub language_facets: Vec<FacetBucket>,
+    #[serde(default)]
+    pub format_facets: Vec<FacetBucket>,
 }
 
 /// Handle to every Tantivy field in the canonical catalog schema.
@@ -134,7 +147,7 @@ impl CatalogSchema {
         let text_indexed_stored = TextOptions::default()
             .set_indexing_options(
                 TextFieldIndexing::default()
-                    .set_tokenizer("en_stem")
+                    .set_tokenizer(MULTILINGUAL_TOKENIZER_NAME)
                     .set_index_option(IndexRecordOption::WithFreqsAndPositions),
             )
             .set_stored();

@@ -11,8 +11,9 @@ use libtorrent_bridge::create_torrent;
 use sha2::{Digest, Sha256};
 use tantivy::{Index, TantivyDocument};
 use tantivy_p2p_vfs::{
-    chunk_disk_path, CatalogDocument, CatalogSchema, ChunkedFileEntry, ShardIndexManifest,
-    DEFAULT_CHUNK_SIZE, SHARD_MANIFEST_VERSION,
+    chunk_disk_path, normalize_language_code, register_multilingual_tokenizer, CatalogDocument,
+    CatalogSchema, ChunkedFileEntry, ShardIndexManifest, DEFAULT_CHUNK_SIZE,
+    SHARD_MANIFEST_VERSION,
 };
 use tempfile::tempdir;
 use thiserror::Error;
@@ -84,6 +85,7 @@ pub fn compile_tantivy_shard(
     let scratch = tempdir()?;
     let fields = CatalogSchema::build();
     let index = Index::create_in_dir(scratch.path(), fields.schema.clone())?;
+    register_multilingual_tokenizer(&index);
 
     {
         let mut writer = index.writer(opts.writer_memory_bytes.max(15 * 1024 * 1024))?;
@@ -102,9 +104,11 @@ pub fn compile_tantivy_shard(
                 tdoc.add_text(fields.doi, v);
             }
             if let Some(ref v) = doc.language {
-                tdoc.add_text(fields.language, v);
+                if let Some(norm) = normalize_language_code(v) {
+                    tdoc.add_text(fields.language, &norm);
+                }
             }
-            tdoc.add_text(fields.format, &doc.format);
+            tdoc.add_text(fields.format, doc.format.trim().to_ascii_lowercase());
             if let Some(y) = doc.year {
                 tdoc.add_i64(fields.year, y);
             }

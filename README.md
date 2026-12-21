@@ -27,7 +27,7 @@ You do **not** need a terminal, Docker, or any technical knowledge to use Raivo 
    - If Windows SmartScreen displays a warning for an unsigned open-source installer, click **More info → Run anyway**.
    - Required WebView2 components are installed automatically if missing, and future `.msi` releases upgrade cleanly in place.
 3. Launch **Raivo Archive** from your Start Menu.
-4. **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.7.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—Raivo Archive downloads the `.msi`, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the in-place Windows upgrade automatically (on Linux/macOS it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
+4. **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.8.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—Raivo Archive downloads the `.msi`, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the in-place Windows upgrade automatically (on Linux/macOS it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
 
 ### 2. Try It Right Away (Expanded Multi-Source Public-Domain & Open-Access Catalog)
 When you open Raivo Archive for the first time, click **Connect Public-Domain Starter Catalog** in the **Discover** tab:
@@ -197,7 +197,8 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 ## Core Features
 
 ### Native Desktop & Mobile Reader (`apps/reader-tauri`)
-- **Instant Faceted Search & Multi-Source Work Merging**: Query across subscribed Raivo Curators, imported Swarm Tracker feeds, external OPDS 1.2/2.0 libraries, and Nostr NIP-35 torrent relays in parallel by full text, ISBN-13, DOI, format (`EPUB` / `PDF`), language, publication year range, source, and STEM/vector flag—automatically merging matching editions (by SHA-256, BitTorrent v2/v1 infohash, ISBN-13, DOI, or title/author) into unified multi-source book cards with clickable mirror chips, or operating 100% air-gapped via offline SQLite FTS5.
+- **Multilingual Search, Dynamic Language Facets & Multi-Source Work Merging**: Query across subscribed Raivo Curators, imported Swarm Tracker feeds, external OPDS 1.2/2.0 libraries, and Nostr NIP-35 torrent relays in parallel by full text, ISBN-13, DOI, format, language, publication year range, source, and STEM/vector flag—powered by the **`multilingual_v1`** analyzer (CJK bigrams for Chinese/Japanese/Korean, Latin diacritic & ligature folding, Arabic vocalization/Alef/Taa-Marbuta folding, Russian `ё→е`, Greek accent/final-sigma folding, fullwidth ASCII folding, and automatic edit-distance-1 typo recovery), live disjunctive **Dynamic Language & Format Facet** pills with native-script labels and exact counts, unified multi-source book cards with clickable mirror chips, and 100% parity with air-gapped offline SQLite FTS5.
+- **Built-In UI Localization (`i18n`) & Arabic RTL Layout**: Switch instantly between **9 built-in interface languages** (**English**, **Español**, **简体中文**, **Français**, **Deutsch**, **Русский**, **Português**, **العربية** with full logical-CSS **RTL** layout mirroring, and **日本語**) or automatic OS locale detection from the topbar globe selector or **Settings → Interface Language & Localization** (persisted atomically in `reader_settings.json`), with native-script labels for 50+ ISO 639-1/639-2 catalog languages.
 - **Swarm Tracker & Magnet Feed Importer**: Paste any third-party swarm tracker URL or JSON/NDJSON/CSV/magnet export in **Sources → Import Swarm Tracker / Magnet Feed**, filter by seeder count or keyword, preview endangered swarms, compile into a local searchable Discover shard (carrying live `v1`/`v2` infohashes and announce trackers for 1-click download & Hot v2 promotion), or export a ready-to-run `library-pin --catalog` JSON.
 - **Nostr Community Directory (`NIP-78`) & NIP-35 Torrent Feeds (`kind: 2003`)**: Pure-Rust `wss://` / `ws://` (native TLS + `SOCKS5h` Tor proxy) Nostr client with strict **BIP-340 Schnorr** (`k256`) signature verification, NIP-11 capability probing, and NIP-50 search. Discover & publish signed Raivo Curators across decentralized relays with zero central directory, search live NIP-35 book torrents with tracker injection into `libtorrent-rasterbar`, and share local Hot v2 books back as signed NIP-35 events.
 - **OPDS 1.2 & OPDS 2.0 Client**: Connect open digital libraries (ManyBooks, Project Gutenberg Live OPDS, Open Library OPDS 2.0, Standard Ebooks Patrons) or any self-hosted Calibre-Web, Kavita, Komga, or Tor `.onion` OPDS catalog with OpenSearch / RFC 6570 auto-discovery, optional local Basic Auth credentials, 1-hop acquisition link resolution, and automatic fallback downloads into Hot BitTorrent v2 seeding.
@@ -209,9 +210,9 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 - **Desktop & Mobile Ready**: Native Tauri v2 application targeting Windows (`.msi`), Linux, macOS, Android (SDK ≥ 24), and iOS (≥ 15.0).
 
 ### Zero-Backend Static Sharded Search (`crates/tantivy-p2p-vfs`, `crates/index-compiler`)
-- Compiles multi-million-item catalogs into single-segment immutable Tantivy shards partitioned into content-addressed `128 KiB` SHA-256 chunks packaged in piece-aligned BitTorrent v2 / hybrid torrents.
-- Implements Tantivy's `Directory` trait over an LRU memory + disk cache backed by live `libtorrent-rasterbar` selective piece fetching, static HTTP mirrors, or local disk—touching only a few `128 KiB` chunks per query with strict SHA-256 verification.
-- Supports lightweight incremental **delta shards** with tombstones (superseding or removing stale works without rebuilding the base index) plus an air-gapped **SQLite FTS5 + trained Zstandard dictionary** offline catalog bundle.
+- Compiles multi-million-item catalogs into single-segment immutable Tantivy shards using the script-aware **`multilingual_v1`** Unicode/CJK/diacritic analyzer (backward-compatible with legacy `en_stem` shards) partitioned into content-addressed `128 KiB` SHA-256 chunks packaged in piece-aligned BitTorrent v2 / hybrid torrents.
+- Implements Tantivy's `Directory` trait over an LRU memory + disk cache backed by live `libtorrent-rasterbar` selective piece fetching, static HTTP mirrors, or local disk—touching only a few `128 KiB` chunks per query with strict SHA-256 verification and zero-allocation fast-field `StrColumn` disjunctive language/format faceting.
+- Supports lightweight incremental **delta shards** with tombstones (superseding or removing stale works without rebuilding the base index) plus an air-gapped **multilingual SQLite FTS5 + trained Zstandard dictionary** offline catalog bundle.
 
 ### Two-Tier Cold-to-Hot Hybrid Transport & Zero-Full-Download Harvester (`crates/libtorrent-bridge`, `crates/bt-slicer`)
 - **Hot Tier (`BEP 52` BitTorrent v2 + `BEP 19` WebSeeds)**: High-demand works are distilled into thematic BitTorrent v2 collections whose 16 KiB Merkle roots allow collection seeders to seamlessly serve single-file downloaders, augmented by open-access HTTP WebSeeds.
@@ -338,7 +339,7 @@ $env:VCPKG_DEFAULT_TRIPLET = "x64-windows-static-md-rel"
 cd apps\reader-tauri
 npm ci
 npx @tauri-apps/cli@2 build --bundles msi
-# Output: target\release\bundle\msi\Raivo Archive_0.7.0_x64_en-US.msi
+# Output: target\release\bundle\msi\Raivo Archive_0.8.0_x64_en-US.msi
 ```
 
 Automated Windows `.msi` releases are also built directly on GitHub Actions via [`.github/workflows/release-windows-msi.yml`](.github/workflows/release-windows-msi.yml) on any `v*` tag push or manual workflow dispatch.

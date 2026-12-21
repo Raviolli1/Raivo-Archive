@@ -20,7 +20,11 @@ pub mod seeder;
 pub mod updater;
 pub mod wifi_sync;
 
-pub use config::{ReaderSettings, DEFAULT_ROLLING_CACHE_BYTES, DEFAULT_UPLOAD_LIMIT_KBPS};
+pub use config::{
+    normalize_ui_locale, ReaderSettings, DEFAULT_ROLLING_CACHE_BYTES, DEFAULT_UI_LOCALE,
+    DEFAULT_UPLOAD_LIMIT_KBPS,
+};
+pub use tantivy_p2p_vfs::FacetBucket;
 pub use engine::{
     AppStatusSnapshot, CuratorSyncStatus, CuratorSyncSummary, DownloadJob, DownloadRequest,
     DownloadState, PackImportReport, ReaderEngine, ReaderSearchRequest, StorageLocationUpdate,

@@ -12,6 +12,25 @@ use crate::error::ReaderCoreError;
 pub const DEFAULT_ROLLING_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Default gentle upload rate cap (`256 KiB/s`) so background seeding never saturates home broadband.
 pub const DEFAULT_UPLOAD_LIMIT_KBPS: u32 = 256;
+/// Default UI locale preference (`"auto"` resolves from the OS/WebView language with English fallback).
+pub const DEFAULT_UI_LOCALE: &str = "auto";
+
+/// Normalizes a persisted UI locale preference (`"auto"` or lowercase BCP-47 tag like `"en"`, `"es"`, `"zh"`, `"ar"`).
+pub fn normalize_ui_locale(raw: &str) -> String {
+    let cleaned = raw.trim().to_ascii_lowercase().replace('_', "-");
+    if cleaned.is_empty() || cleaned == "auto" {
+        return DEFAULT_UI_LOCALE.to_owned();
+    }
+    if cleaned.len() <= 16
+        && cleaned
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        cleaned
+    } else {
+        DEFAULT_UI_LOCALE.to_owned()
+    }
+}
 
 /// Persisted user-tunable settings for `reader-core` (saved atomically in `reader_settings.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,10 +58,17 @@ pub struct ReaderSettings {
     /// Require a 6-digit pairing PIN on the local Wi-Fi sync server.
     #[serde(default = "default_true")]
     pub wifi_sync_require_pin: bool,
+    /// Preferred UI display locale (`"auto"` or ISO/BCP-47 tag such as `"en"`, `"es"`, `"zh"`, `"ar"`).
+    #[serde(default = "default_ui_locale")]
+    pub ui_locale: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ui_locale() -> String {
+    DEFAULT_UI_LOCALE.to_owned()
 }
 
 impl Default for ReaderSettings {
@@ -62,6 +88,7 @@ impl Default for ReaderSettings {
             offline_sqlite_path: None,
             wifi_sync_port: 0,
             wifi_sync_require_pin: true,
+            ui_locale: DEFAULT_UI_LOCALE.to_owned(),
         }
     }
 }

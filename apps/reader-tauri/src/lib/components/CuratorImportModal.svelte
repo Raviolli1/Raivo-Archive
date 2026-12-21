@@ -1,17 +1,21 @@
 <script lang="ts">
   import { governanceLabel } from '../format';
+  import { createTranslator, type UiLocaleCode } from '../i18n';
   import type { CuratorImportPreview, CuratorInvite, CuratorPack } from '../types';
 
   interface Props {
     preview: CuratorImportPreview;
     busy: boolean;
     error: string | null;
+    locale?: UiLocaleCode;
     onconfirminvite: (invite: CuratorInvite) => void;
     onconfirmpack: (pack: CuratorPack, selectedAliasesOrAll: boolean, selectedKeys: string[]) => void;
     onclose: () => void;
   }
 
-  let { preview, busy, error, onconfirminvite, onconfirmpack, onclose }: Props = $props();
+  let { preview, busy, error, locale = 'en', onconfirminvite, onconfirmpack, onclose }: Props = $props();
+
+  const t = $derived(createTranslator(locale));
 
   let selectedIndices = $state<Record<number, boolean>>({});
 
@@ -58,18 +62,20 @@
     role="dialog"
     aria-modal="true"
     tabindex="-1"
-    aria-label="Confirm Curator Subscription"
+    aria-label={t('modal.curator.confirm_invite')}
   >
     <div class="modal-header">
       <div>
         <h2>
-          {preview.kind === 'single_invite' ? 'Confirm Curator Invite' : `Import Pack: ${preview.pack.pack_name}`}
+          {preview.kind === 'single_invite'
+            ? t('modal.curator.confirm_invite')
+            : t('modal.curator.import_pack', { name: preview.pack.pack_name })}
         </h2>
         <p class="panel-sub" style="margin-bottom: 0;">
           {#if preview.kind === 'single_invite'}
-            Review the verified cryptographic key and relays before adding this catalog to your search.
+            {t('modal.curator.invite_sub')}
           {:else}
-            {preview.pack.description ?? 'Choose which community curators from this pack you want to follow.'}
+            {preview.pack.description ?? t('modal.curator.pack_sub')}
           {/if}
         </p>
       </div>
@@ -88,12 +94,12 @@
         {/if}
         <div class="meta-line" style="margin-bottom: 10px;">
           <span class="tag tag-sage">{governanceLabel(preview.invite.governance)}</span>
-          <span class="tag">Priority {preview.invite.trust_priority}</span>
+          <span class="tag">{t('sources.priority', { priority: preview.invite.trust_priority })}</span>
           <span class="mono">{preview.canonical_id}</span>
         </div>
         {#if preview.invite.nostr_relays.length > 0}
           <p style="margin: 6px 0 0; font-size: 0.82rem; color: var(--ink-secondary);">
-            <strong>Nostr relays:</strong> {preview.invite.nostr_relays.join(', ')}
+            <strong>Nostr:</strong> {preview.invite.nostr_relays.join(', ')}
           </p>
         {/if}
         {#if preview.invite.mirror_urls.length > 0}
@@ -104,21 +110,21 @@
       </div>
 
       <div class="action-row" style="justify-content: flex-end;">
-        <button class="btn btn-secondary" disabled={busy} onclick={onclose}>Cancel</button>
+        <button class="btn btn-secondary" disabled={busy} onclick={onclose}>{t('modal.cancel')}</button>
         <button
           id="confirm-invite-btn"
           class="btn btn-primary"
           disabled={busy}
           onclick={() => onconfirminvite(preview.invite)}
         >
-          {busy ? 'Subscribing…' : 'Subscribe to Curator'}
+          {busy ? t('modal.curator.subscribing') : t('modal.curator.subscribe')}
         </button>
       </div>
     {:else}
       {#if preview.source_url || preview.pack.maintainer}
         <div class="meta-line" style="margin-bottom: 12px;">
           {#if preview.pack.maintainer}
-            <span class="tag">Maintainer: {preview.pack.maintainer}</span>
+            <span class="tag">{preview.pack.maintainer}</span>
           {/if}
           {#if preview.source_url}
             <span class="mono">{preview.source_url}</span>
@@ -144,9 +150,9 @@
               {/if}
               <div class="meta-line">
                 <span class="tag tag-sage">{governanceLabel(cur.governance)}</span>
-                <span class="tag">Priority {cur.trust_priority}</span>
+                <span class="tag">{t('sources.priority', { priority: cur.trust_priority })}</span>
                 {#if cur.nostr_relays.length > 0}
-                  <span>{cur.nostr_relays.length} relay{cur.nostr_relays.length === 1 ? '' : 's'}</span>
+                  <span>{cur.nostr_relays.length} Nostr</span>
                 {/if}
               </div>
             </div>
@@ -155,14 +161,14 @@
       </div>
 
       <div class="action-row" style="justify-content: flex-end;">
-        <button class="btn btn-secondary" disabled={busy} onclick={onclose}>Cancel</button>
+        <button class="btn btn-secondary" disabled={busy} onclick={onclose}>{t('modal.cancel')}</button>
         <button
           id="confirm-pack-btn"
           class="btn btn-primary"
           disabled={busy || selectedCount === 0}
           onclick={submitPack}
         >
-          {busy ? 'Importing…' : `Subscribe Selected (${selectedCount})`}
+          {busy ? t('modal.curator.importing') : t('modal.curator.subscribe_selected', { count: selectedCount })}
         </button>
       </div>
     {/if}
