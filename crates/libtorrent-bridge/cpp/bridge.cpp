@@ -22,7 +22,6 @@
 #include <libtorrent/download_priority.hpp>
 #include <libtorrent/entry.hpp>
 #include <libtorrent/file_storage.hpp>
-#include <libtorrent/hex.hpp>
 #include <libtorrent/kademlia/announce_flags.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
@@ -41,18 +40,54 @@ namespace libtorrent_bridge {
 
 namespace {
 
+// Self-contained hex codecs so we never depend on libtorrent::aux::to_hex/from_hex,
+// which are internal symbols hidden in macOS/Homebrew dylib builds.
+std::string bytes_to_hex(const char* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        const auto byte = static_cast<unsigned char>(data[i]);
+        out.push_back(kHex[byte >> 4]);
+        out.push_back(kHex[byte & 0x0f]);
+    }
+    return out;
+}
+
+int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool hex_to_bytes(const std::string& hex, char* out, size_t out_len) {
+    if (hex.size() != out_len * 2) {
+        return false;
+    }
+    for (size_t i = 0; i < out_len; ++i) {
+        int hi = hex_nibble(hex[i * 2]);
+        int lo = hex_nibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out[i] = static_cast<char>((hi << 4) | lo);
+    }
+    return true;
+}
+
 std::string to_hex_v1(const lt::info_hash_t& ih) {
     if (!ih.has_v1()) {
         return {};
     }
-    return lt::aux::to_hex(ih.v1);
+    return bytes_to_hex(ih.v1.data(), ih.v1.size());
 }
 
 std::string to_hex_v2(const lt::info_hash_t& ih) {
     if (!ih.has_v2()) {
         return {};
     }
-    return lt::aux::to_hex(ih.v2);
+    return bytes_to_hex(ih.v2.data(), ih.v2.size());
 }
 
 /// Parses a 40-char hex SHA-1 infohash or a 64-char hex SHA-256 v2 infohash
@@ -74,7 +109,7 @@ lt::sha1_hash parse_dht_target_hash(const std::string& raw_hex) {
         throw std::invalid_argument("expected 40-char (v1) or 64-char (v2) hex infohash");
     }
     lt::sha1_hash out;
-    if (!lt::aux::from_hex(hex_str, out.data())) {
+    if (!hex_to_bytes(hex_str, out.data(), out.size())) {
         throw std::invalid_argument("invalid hexadecimal characters in infohash");
     }
     return out;
@@ -127,7 +162,7 @@ lt::download_priority_t to_priority(uint8_t p) {
 }
 
 std::string mutable_cache_key(const std::array<char, 32>& pk, const std::string& salt) {
-    return lt::aux::to_hex(pk) + ":" + salt;
+    return bytes_to_hex(pk.data(), pk.size()) + ":" + salt;
 }
 
 std::string endpoint_key(const lt::udp::endpoint& ep) {
@@ -235,7 +270,7 @@ struct BridgeSession::Impl {
                 }
                 piece_cache[key] = std::move(cp);
             } else if (auto* dp = lt::alert_cast<lt::dht_get_peers_reply_alert>(a)) {
-                std::string ih_hex = lt::aux::to_hex(dp->info_hash);
+                std::string ih_hex = bytes_to_hex(dp->info_hash.data(), dp->info_hash.size());
                 auto& dst = dht_peers_cache[ih_hex];
                 for (const auto& ep : dp->peers()) {
                     dst.push_back(ep.address().to_string() + ":" + std::to_string(ep.port()));
@@ -759,7 +794,7 @@ rust::Vec<rust::String> BridgeSession::dht_get_peers_blocking(rust::Str infohash
                                                               uint32_t timeout_ms) const {
     std::string ih_str(infohash_hex);
     lt::sha1_hash ih = parse_dht_target_hash(ih_str);
-    std::string norm_hex = lt::aux::to_hex(ih);
+    std::string norm_hex = bytes_to_hex(ih.data(), ih.size());
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->dht_peers_cache.erase(norm_hex);

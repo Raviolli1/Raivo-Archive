@@ -213,7 +213,7 @@ jobs:
           mkdir -p release-assets
           VERSION="$(node -p "require('./apps/reader-tauri/src-tauri/tauri.conf.json').version")"
 
-          DEB_FILE="$(find target/release/bundle/deb apps/reader-tauri/src-tauri/target/release/bundle/deb -name '*.deb' 2>/dev/null | head -n 1 || true)"
+          DEB_FILE="$(find target/release/bundle/deb apps/reader-tauri/src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' 2>/dev/null | head -n 1 || true)"
           if [[ -z "$DEB_FILE" ]]; then
             echo "ERROR: No .deb package produced!" >&2
             exit 1
@@ -224,7 +224,7 @@ jobs:
           DEB_DEST="release-assets/Raivo.Archive_${VERSION}_amd64.deb"
           cp -f "$DEB_FILE" "$DEB_DEST"
 
-          APPIMAGE_FILE="$(find target/release/bundle/appimage apps/reader-tauri/src-tauri/target/release/bundle/appimage -name '*.AppImage' 2>/dev/null | head -n 1 || true)"
+          APPIMAGE_FILE="$(find target/release/bundle/appimage apps/reader-tauri/src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' 2>/dev/null | head -n 1 || true)"
           if [[ -z "$APPIMAGE_FILE" ]]; then
             echo "ERROR: No .AppImage produced!" >&2
             exit 1
@@ -287,7 +287,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install libtorrent-rasterbar, Boost, OpenSSL 3, and pkg-config via Homebrew
+      - name: Install libtorrent-rasterbar via Homebrew (Apple Silicon)
+        if: matrix.arch_label == 'aarch64'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           brew install libtorrent-rasterbar boost openssl@3 pkg-config
           LT_PREFIX="$(brew --prefix libtorrent-rasterbar)"
@@ -300,6 +304,110 @@ jobs:
             echo "MACOSX_DEPLOYMENT_TARGET=12.0"
           } >> "$GITHUB_ENV"
           PKG_CONFIG_PATH="${LT_PREFIX}/lib/pkgconfig:${OSSL_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
+            pkg-config --modversion --cflags --libs libtorrent-rasterbar
+
+      - name: Restore cached libtorrent-rasterbar 2.0.16 (macOS Intel)
+        if: matrix.arch_label == 'x64'
+        id: lt-x64-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/lt-x64
+          key: libtorrent-2.0.16-boost-1.86.0-macos-x64-v1
+
+      - name: Build libtorrent-rasterbar 2.0.16 with CMake + Boost 1.86 headers (macOS Intel)
+        if: matrix.arch_label == 'x64' && steps.lt-x64-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          PREFIX="$HOME/lt-x64"
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          # Locate preinstalled OpenSSL 3 on macos-15-intel
+          OSSL_PREFIX=""
+          for cand in /usr/local/opt/openssl@3 /usr/local/opt/openssl; do
+            if [[ -d "$cand/include/openssl" && -d "$cand/lib" ]]; then
+              OSSL_PREFIX="$cand"
+              break
+            fi
+          done
+          if [[ -z "$OSSL_PREFIX" ]]; then
+            echo "ERROR: Preinstalled OpenSSL 3 not found under /usr/local/opt!" >&2
+            ls -la /usr/local/opt || true
+            exit 1
+          fi
+          echo "Using preinstalled OpenSSL: $OSSL_PREFIX"
+
+          # Download Boost 1.86.0 headers ONLY (libtorrent 2.0.16 uses Boost header-only)
+          mkdir -p "$PREFIX/include" "$PREFIX/lib/cmake/Boost"
+          curl -fsSL "https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz" -o "$WORK/boost.tar.gz"
+          tar -xzf "$WORK/boost.tar.gz" -C "$WORK" boost_1_86_0/boost
+          mv "$WORK/boost_1_86_0/boost" "$PREFIX/include/boost"
+
+          cat > "$PREFIX/lib/cmake/Boost/BoostConfig.cmake" <<'CMAKEOF'
+          set(Boost_FOUND TRUE)
+          set(Boost_VERSION "1.86.0")
+          set(Boost_MAJOR_VERSION 1)
+          set(Boost_MINOR_VERSION 86)
+          set(Boost_PATCH_VERSION 0)
+          get_filename_component(_boost_inc "${CMAKE_CURRENT_LIST_DIR}/../../../include" ABSOLUTE)
+          set(Boost_INCLUDE_DIRS "${_boost_inc}")
+          if(NOT TARGET Boost::headers)
+            add_library(Boost::headers INTERFACE IMPORTED)
+            set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_boost_inc}")
+          endif()
+          if(NOT TARGET Boost::boost)
+            add_library(Boost::boost ALIAS Boost::headers)
+          endif()
+          if(NOT TARGET Boost::system)
+            add_library(Boost::system INTERFACE IMPORTED)
+            set_target_properties(Boost::system PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_boost_inc}")
+          endif()
+          CMAKEOF
+
+          # Download and compile libtorrent-rasterbar 2.0.16 C++ library only (no Python/tests/examples)
+          curl -fsSL "https://github.com/arvidn/libtorrent/releases/download/v2.0.16/libtorrent-rasterbar-2.0.16.tar.gz" -o "$WORK/lt.tar.gz"
+          tar -xzf "$WORK/lt.tar.gz" -C "$WORK"
+
+          cmake -S "$WORK/libtorrent-rasterbar-2.0.16" -B "$WORK/build-lt" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_INSTALL_NAME_DIR="$PREFIX/lib" \
+            -DCMAKE_PREFIX_PATH="$PREFIX;$OSSL_PREFIX" \
+            -DOPENSSL_ROOT_DIR="$OSSL_PREFIX" \
+            -DBUILD_SHARED_LIBS=ON \
+            -Dencryption=ON \
+            -Dpython-bindings=OFF \
+            -Dbuild_tests=OFF \
+            -Dbuild_examples=OFF \
+            -Dbuild_tools=OFF
+          cmake --build "$WORK/build-lt" --parallel "$(sysctl -n hw.ncpu)"
+          cmake --install "$WORK/build-lt"
+          ls -la "$PREFIX/lib" "$PREFIX/lib/pkgconfig"
+
+      - name: Configure libtorrent-rasterbar environment (macOS Intel)
+        if: matrix.arch_label == 'x64'
+        run: |
+          PREFIX="$HOME/lt-x64"
+          OSSL_PREFIX=""
+          for cand in /usr/local/opt/openssl@3 /usr/local/opt/openssl; do
+            if [[ -d "$cand/include/openssl" && -d "$cand/lib" ]]; then
+              OSSL_PREFIX="$cand"
+              break
+            fi
+          done
+          if [[ -z "$OSSL_PREFIX" ]]; then
+            echo "ERROR: Preinstalled OpenSSL 3 not found under /usr/local/opt!" >&2
+            exit 1
+          fi
+          {
+            echo "PKG_CONFIG_PATH=${PREFIX}/lib/pkgconfig:${OSSL_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+            echo "BOOST_INCLUDE_DIR=${PREFIX}/include"
+            echo "OPENSSL_INCLUDE_DIR=${OSSL_PREFIX}/include"
+            echo "MACOSX_DEPLOYMENT_TARGET=12.0"
+          } >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig:${OSSL_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
             pkg-config --modversion --cflags --libs libtorrent-rasterbar
 
       - name: Setup Node.js 22
