@@ -247,8 +247,8 @@ cargo run --release -p curator-cli -- publish-shard \
   --output-dir "./site"
 ```
 
-### 3. Zero-Code GitHub Pages Starter Kit (`templates/curator-pages-starter/`)
-Copy [`templates/curator-pages-starter/`](templates/curator-pages-starter/README.md) into a new GitHub repository, add your Ed25519 key as the repository secret `RAIVO_CURATOR_KEY_JSON`, edit `curator.toml` + `catalog-sources/books.sample.csv`, and push to `main`. The bundled GitHub Actions workflow runs `curator-cli publish-shard --config curator.toml` and deploys your signed static shard + landing page to GitHub Pages automatically at **$0/month**.
+### 3. 1-Click GitHub Template Repository (`raivo-curator-template`)
+Click **Use this template** on **[`Raviolli1/raivo-curator-template`](https://github.com/Raviolli1/raivo-curator-template)** (also bundled locally under [`templates/curator-pages-starter/`](templates/curator-pages-starter/README.md)), add your Ed25519 key as the repository secret `RAIVO_CURATOR_KEY_JSON`, drop any Parquet, CSV, `.torrent` directory, or Swarm Tracker JSON into `catalog-sources/` or `torrents/`, and push to `main`. The template includes the complete 5-minute guide and ready-to-run deploy scripts for **GitHub Pages ($0/month)**, **static S3 / Cloudflare R2**, **IPFS / IPNS**, **Tor v3 `.onion`**, and **DHT / Nostr** publishing.
 
 ---
 
