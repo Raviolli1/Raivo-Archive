@@ -517,5 +517,102 @@ export interface PinCatalogFile {
   }>;
 }
 
+export interface PublishShardRequest {
+  name: string;
+  description?: string | null;
+  maintainer?: string | null;
+  slug?: string | null;
+  mirror_url?: string | null;
+  trust_priority?: number | null;
+  include_local_library: boolean;
+  pinned_only: boolean;
+  books_dirs: string[];
+  catalog_files: string[];
+  inline_catalog_text?: string | null;
+  torrents_dirs: string[];
+  seed_local_books: boolean;
+  build_torrent: boolean;
+  build_offline_sqlite: boolean;
+  subscribe_locally: boolean;
+  announce_nostr: boolean;
+  nostr_relays: string[];
+  recommend_invites: string[];
+  output_dir?: string | null;
+  key_path?: string | null;
+  sequence_override?: number | null;
+}
+
+export interface PublishedShardProfile {
+  slug: string;
+  name: string;
+  description?: string | null;
+  maintainer?: string | null;
+  pkarr_uri: string;
+  key_path: string;
+  last_sequence: number;
+  mirror_url?: string | null;
+  output_dir: string;
+  last_invite_uri: string;
+  last_published_at: number;
+  last_doc_count: number;
+  last_chunk_count: number;
+  last_index_bytes: number;
+}
+
+export interface PublishPreviewSourceStat {
+  source_label: string;
+  source_kind: string;
+  count: number;
+}
+
+export interface PublishPreviewSample {
+  title: string;
+  author?: string | null;
+  format: string;
+  language?: string | null;
+  year?: number | null;
+  filesize: number;
+  has_p2p: boolean;
+  has_web_seed: boolean;
+}
+
+export interface PublishPreview {
+  total_documents: number;
+  duplicates_merged: number;
+  detected_calibre: boolean;
+  local_files_count: number;
+  format_counts: Record<string, number>;
+  language_counts: Record<string, number>;
+  source_stats: PublishPreviewSourceStat[];
+  samples: PublishPreviewSample[];
+  warnings: string[];
+}
+
+export interface PublishShardResult {
+  profile: PublishedShardProfile;
+  sequence: number;
+  pkarr_uri: string;
+  invite_uri: string;
+  base_manifest_sha256: string;
+  shard_bt2_uri?: string | null;
+  total_documents: number;
+  duplicates_merged: number;
+  chunk_count: number;
+  total_index_bytes: number;
+  site_dir: string;
+  catalog_dir: string;
+  index_html_path: string;
+  root_manifest_path: string;
+  pack_path: string;
+  shard_torrent_path?: string | null;
+  offline_sqlite_path?: string | null;
+  library_pin_command: string;
+  local_books_seeded: number;
+  subscribed_locally: boolean;
+  nostr_publish?: NostrPublishReport | null;
+  warnings: string[];
+}
+
+
 
 

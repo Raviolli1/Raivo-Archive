@@ -1,0 +1,109 @@
+name: Publish My Raivo Curator Shard
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "curator.toml"
+      - "catalog-sources/**"
+      - "books/**"
+      - "torrents/**"
+      - ".github/workflows/publish-my-shard.yml"
+  schedule:
+    # Weekly Sunday 04:00 UTC rebuild
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-raivo-curator-shard
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Compile, Sign & Deploy Static Curator Shard to GitHub Pages
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout your curator repository
+        uses: actions/checkout@v4
+
+      - name: Verify RAIVO_CURATOR_KEY_JSON secret is configured
+        env:
+          KEY_JSON: ${{ secrets.RAIVO_CURATOR_KEY_JSON }}
+        run: |
+          if [ -z "$KEY_JSON" ]; then
+            echo "::error::Missing repository secret RAIVO_CURATOR_KEY_JSON."
+            echo "Generate a keypair with 'curator-cli keygen --label my-shard --output curator.key.json' (or publish once in the Raivo Archive app) and paste the JSON into Settings -> Secrets and variables -> Actions -> RAIVO_CURATOR_KEY_JSON."
+            exit 1
+          fi
+
+      - name: Install Ubuntu build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libtorrent-rasterbar-dev libssl-dev pkg-config g++
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Checkout Raivo Archive compiler toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: Raviolli1/Raivo-Archive
+          path: .raivo-toolchain
+          fetch-depth: 1
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .raivo-toolchain
+
+      - name: Build curator-cli
+        working-directory: .raivo-toolchain
+        run: cargo build --release -p curator-cli
+
+      - name: Compile, sign, verify, and assemble static curator site
+        env:
+          KEY_JSON: ${{ secrets.RAIVO_CURATOR_KEY_JSON }}
+        run: |
+          set -euo pipefail
+          KEY_FILE=$(mktemp /tmp/raivo_curator_key.XXXXXX.json)
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s' "$KEY_JSON" > "$KEY_FILE"
+
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          MIRROR_BASE="https://${OWNER_LOWER}.github.io/${{ github.event.repository.name }}/catalog"
+
+          .raivo-toolchain/target/release/curator-cli publish-shard \
+            --config curator.toml \
+            --key "$KEY_FILE" \
+            --mirror-url "$MIRROR_BASE" \
+            --output-dir /tmp/curator_site | tee /tmp/publish_receipt.json
+
+          echo "### Raivo Curator Shard Published" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Static Landing Page:** https://${OWNER_LOWER}.github.io/${{ github.event.repository.name }}/" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Catalog Mirror URL:** ${MIRROR_BASE}" >> "$GITHUB_STEP_SUMMARY"
+          python3 -c '
+          import json
+          r = json.load(open("/tmp/publish_receipt.json"))
+          print(f"- **Sequence:** `#{r[\"sequence\"]}`")
+          print(f"- **Indexed Works:** `{r[\"total_documents\"]}` (`{r[\"chunk_count\"]}` chunks)")
+          print(f"- **PKARR Public Key:** `{r[\"pkarr_uri\"]}`")
+          print(f"- **1-Click Invite URI:** `{r[\"invite_uri\"]}`")
+          ' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy static site to gh-pages branch
+        run: |
+          cd /tmp/curator_site
+          git init -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Publish Raivo Curator Shard"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin gh-pages

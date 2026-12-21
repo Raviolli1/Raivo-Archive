@@ -17,6 +17,7 @@ pub mod error;
 pub mod formats;
 pub mod nostr;
 pub mod opds;
+pub mod publisher;
 pub mod seeder;
 pub mod updater;
 pub mod wifi_sync;
@@ -52,6 +53,14 @@ pub use nostr::{
 pub use opds::{
     builtin_opds_presets, merge_multi_source_hits, merge_multi_source_hits_sorted,
     OpdsCatalogPreset, OpdsCatalogStore, OpdsCatalogSubscription, OpdsCatalogView,
+};
+pub use publisher::{
+    attach_seeded_book_infohash, build_publish_preview, compile_sign_and_assemble_site,
+    default_publish_trust_priority, ingest_catalog_str, ingest_publish_sources,
+    load_or_create_keypair, load_publisher_profiles, resolve_next_sequence,
+    sanitize_curator_slug, save_publisher_profile, AssembledSiteArtifact, IngestedBook,
+    IngestedCollection, PublishPreview, PublishPreviewSample, PublishPreviewSourceStat,
+    PublishShardRequest, PublishShardResult, PublishedShardProfile,
 };
 pub use seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
 pub use updater::{

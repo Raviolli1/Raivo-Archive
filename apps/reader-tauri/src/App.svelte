@@ -26,6 +26,7 @@
     listNostrRelays,
     listOpdsCatalogs,
     listOpdsPresets,
+    listPublishedShards,
     listRecommendedCurators,
     listenDeepLinks,
     openBookExternal,
@@ -67,6 +68,7 @@
     type UiLocaleCode,
   } from './lib/i18n';
   import CuratorImportModal from './lib/components/CuratorImportModal.svelte';
+  import PublishShardModal from './lib/components/PublishShardModal.svelte';
   import ReaderModal from './lib/components/ReaderModal.svelte';
   import WifiSyncModal from './lib/components/WifiSyncModal.svelte';
   import WorkDetailDrawer from './lib/components/WorkDetailDrawer.svelte';
@@ -90,6 +92,8 @@
     OpdsCatalogPreset,
     OpdsCatalogView,
     PrivacyTransport,
+    PublishShardResult,
+    PublishedShardProfile,
     ReaderSettings,
     SearchSort,
     StarterCatalogInfo,
@@ -106,6 +110,7 @@
   let searchResult = $state<FederatedSearchResponse | null>(null);
   let localBooks = $state<CachedBookEntry[]>([]);
   let curators = $state<CuratorSubscription[]>([]);
+  let publishedShards = $state<PublishedShardProfile[]>([]);
   let recommendedCurators = $state<DiscoveredCurator[]>([]);
   let opdsCatalogs = $state<OpdsCatalogView[]>([]);
   let opdsPresets = $state<OpdsCatalogPreset[]>([]);
@@ -129,6 +134,8 @@
   let openReaderBook = $state<CachedBookEntry | null>(null);
   let selectedDetailHit = $state<FederatedSearchHit | null>(null);
   let showWifiModal = $state<boolean>(false);
+  let showPublishModal = $state<boolean>(false);
+  let publishInitialLibrary = $state<boolean>(false);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -283,7 +290,7 @@
   );
 
   const versionTooltip = $derived.by(() => {
-    const version = status?.app_version ?? '0.9.0';
+    const version = status?.app_version ?? '0.10.0';
     if (checkingUpdates) return t('version.tooltip.checking', { version });
     if (updateInfo?.update_available) {
       return t('version.tooltip.available', { version, tag: updateInfo.latest_tag });
@@ -569,11 +576,12 @@
 
   async function refreshAll() {
     try {
-      const [st, books, curs, recs, opdsList, presets, nRelays, nPresets, nId, starter] =
+      const [st, books, curs, pubShards, recs, opdsList, presets, nRelays, nPresets, nId, starter] =
         await Promise.all([
           getAppStatus(),
           listLocalLibrary(),
           listCurators(),
+          listPublishedShards(),
           listRecommendedCurators(),
           listOpdsCatalogs(),
           listOpdsPresets(),
@@ -586,6 +594,7 @@
       wifiSync = st.wifi_sync;
       localBooks = books;
       curators = curs;
+      publishedShards = pubShards;
       recommendedCurators = recs;
       opdsCatalogs = opdsList;
       opdsPresets = presets;
@@ -597,6 +606,26 @@
     } catch (err) {
       notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  function openPublishStudio(includeLibrary = false) {
+    publishInitialLibrary = includeLibrary;
+    showPublishModal = true;
+  }
+
+  async function handleShardPublished(result: PublishShardResult) {
+    await refreshAll();
+    if (result.subscribed_locally) {
+      await runSearch();
+    }
+    notice = {
+      kind: 'info',
+      text: t('publish.notice_published', {
+        name: result.profile.name,
+        seq: result.sequence,
+        count: result.total_documents,
+      }),
+    };
   }
 
   function resetPageAndSearch() {
@@ -1573,14 +1602,14 @@
             {:else if updateInfo?.update_available}
               {t('version.update_available', { tag: updateInfo.latest_tag })}
             {:else}
-              v{status?.app_version ?? '0.9.0'}
+              v{status?.app_version ?? '0.10.0'}
             {/if}
           </button>
 
           {#if showUpdatePopover}
             <div class="version-popover" role="dialog" aria-label={t('version.panel_title')}>
               <div class="version-popover-head">
-                <strong>{t('app.name')} v{status?.app_version ?? '0.9.0'}</strong>
+                <strong>{t('app.name')} v{status?.app_version ?? '0.10.0'}</strong>
                 {#if updateInfo?.update_available}
                   <span class="tag tag-accent">{t('version.update_available', { tag: updateInfo.latest_tag })}</span>
                 {:else if updateInfo}
@@ -2174,9 +2203,21 @@
       {/if}
 
       <section class="panel">
-        <h2>{t('library.import_title')}</h2>
-        <p class="panel-sub">{t('library.import_sub')}</p>
-        <form class="form-grid" onsubmit={handleImportBook}>
+        <div class="meter-header" style="margin-bottom: 4px;">
+          <div>
+            <h2 style="margin-bottom: 2px;">{t('library.import_title')}</h2>
+            <p class="panel-sub" style="margin-bottom: 0;">{t('library.import_sub')}</p>
+          </div>
+          <button
+            id="library-publish-shard-btn"
+            type="button"
+            class="btn btn-primary btn-sm"
+            onclick={() => openPublishStudio(true)}
+          >
+            {t('publish.open_from_library')}
+          </button>
+        </div>
+        <form class="form-grid" style="margin-top: 12px;" onsubmit={handleImportBook}>
           <div class="field">
             <label for="import-path">{t('library.import_path_label')}</label>
             <input
@@ -2336,6 +2377,48 @@
             {/if}
           </div>
         </form>
+      </section>
+
+      <section class="panel">
+        <div class="meter-header" style="margin-bottom: 6px;">
+          <div>
+            <h2 style="margin-bottom: 2px;">{t('publish.card_title')}</h2>
+            <p class="panel-sub" style="margin-bottom: 0;">{t('publish.card_sub')}</p>
+          </div>
+          <button
+            id="open-publish-studio-btn"
+            type="button"
+            class="btn btn-primary"
+            onclick={() => openPublishStudio(false)}
+          >
+            {t('publish.open_studio_btn')}
+          </button>
+        </div>
+        {#if publishedShards.length > 0}
+          <div class="book-list" style="margin-top: 12px;">
+            {#each publishedShards as prof (prof.slug)}
+              <article class="book-row">
+                <div class="book-info">
+                  <h3 class="book-title" style="font-size: 0.98rem;">{prof.name}</h3>
+                  <div class="meta-line" style="margin-top: 4px;">
+                    <span class="tag tag-sage">#{prof.last_sequence}</span>
+                    <span class="tag">{t('publish.profile_works', { count: prof.last_doc_count })}</span>
+                    <span class="mono" dir="ltr">{shortHash(prof.pkarr_uri)}</span>
+                  </div>
+                </div>
+                <div class="book-actions">
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    onclick={() => openPublishStudio(false)}
+                  >
+                    {t('publish.update_btn')}
+                  </button>
+                </div>
+              </article>
+            {/each}
+          </div>
+        {/if}
       </section>
 
       {#if starterInfo && !starterInfo.already_subscribed}
@@ -3146,7 +3229,7 @@
             <h2 style="margin: 0;">{t('version.panel_title')}</h2>
           </div>
           <div class="meta-line">
-            <span class="mono">v{status?.app_version ?? '0.9.0'}</span>
+            <span class="mono">v{status?.app_version ?? '0.10.0'}</span>
             {#if updateInfo?.update_available}
               <span class="tag tag-accent">{t('version.update_available', { tag: updateInfo.latest_tag })}</span>
             {:else if updateInfo}
@@ -3207,7 +3290,7 @@
   <footer class="footer-bar">
     <div class="footer-inner">
       <span>
-        {t('app.name')} v{status?.app_version ?? '0.9.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
+        {t('app.name')} v{status?.app_version ?? '0.10.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
       </span>
       <span>
         {t('footer.zero_servers', { port: status?.listen_port ?? '—' })}
@@ -3272,6 +3355,19 @@
     onclose={() => {
       importPreview = null;
       importModalError = null;
+    }}
+  />
+{/if}
+
+{#if showPublishModal}
+  <PublishShardModal
+    profiles={publishedShards}
+    localBookCount={localBooks.length}
+    initialIncludeLibrary={publishInitialLibrary}
+    locale={activeLocale}
+    onpublished={(res) => void handleShardPublished(res)}
+    onclose={() => {
+      showPublishModal = false;
     }}
   />
 {/if}

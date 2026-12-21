@@ -218,9 +218,44 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 
 ---
 
+## Publish Your Own Curator Shard in 5 Minutes ($0/month)
+
+You do **not** need a server, database, Python toolchain, or manual manifest scripts to become an independent Raivo Archive curator. Anyone with a Calibre library, a folder of public-domain or open-access books, a CSV/JSON/Parquet list, or a folder of `.torrent` files can publish a cryptographically signed, censorship-resistant shard in three ways:
+
+### 1. Inside the Raivo Archive App (No CLI Needed)
+1. Open **Sources → Publish a Shard** (or **Library → Publish Shelf as Shard** to share your own local shelf).
+2. Name your curator shard and optionally enter a public static mirror URL (e.g., `https://<you>.github.io/<repo>/catalog`).
+3. Mix and match any sources:
+   - **Calibre Library or Local Books Folder** (automatically reads Calibre's `metadata.db` for authors, languages, ISBN-13, DOI, and publication years, or extracts EPUB/FB2 metadata and hashes files on disk).
+   - **Catalog Files or Pasted Text** (`.csv`, `.tsv`, `.json`, `.ndjson`, `.parquet`, or magnet/swarm tracker feeds).
+   - **Existing `.torrent` Folders** (extracts v1/v2 infohashes, trackers, and `BEP 19` WebSeeds).
+   - **Your Local Raivo Library** (all cached books or pinned favorites only).
+4. Click **Preview Sources** to verify format/language counts and deduplication, then click **Build & Sign Curator Shard**.
+5. Raivo generates and persists your Ed25519 keypair, optionally promotes local folder books into live Hot BitTorrent v2 swarms, compiles a `128 KiB` `multilingual_v1` Tantivy shard + `shard.torrent`, signs & verifies `root_manifest.json` (auto-incrementing `sequence` on every update), subscribes locally in Discover, and assembles a zero-CDN static site (`index.html`, `.nojekyll`, `catalog/*`, `curator-pack.json`, and a 1-click `raivo://subscribe?...` invite). Drop the output folder onto **GitHub Pages**, **Cloudflare Pages**, **Netlify Drop**, **IPFS**, or a **Tor Onion** mirror!
+
+### 2. One-Command CLI (`curator-cli publish-shard`)
+```bash
+# Auto-generates curator.key.json (0600) on first run and auto-increments sequence on repeat runs:
+cargo run --release -p curator-cli -- publish-shard \
+  --name "World Literature Collective" \
+  --description "Multilingual public-domain classics" \
+  --books-dir "/path/to/Calibre Library" \
+  --catalog-file "./books.csv" \
+  --torrents-dir "./torrents" \
+  --mirror-url "https://alice.github.io/world-lit/catalog" \
+  --key "./curator.key.json" \
+  --output-dir "./site"
+```
+
+### 3. Zero-Code GitHub Pages Starter Kit (`templates/curator-pages-starter/`)
+Copy [`templates/curator-pages-starter/`](templates/curator-pages-starter/README.md) into a new GitHub repository, add your Ed25519 key as the repository secret `RAIVO_CURATOR_KEY_JSON`, edit `curator.toml` + `catalog-sources/books.sample.csv`, and push to `main`. The bundled GitHub Actions workflow runs `curator-cli publish-shard --config curator.toml` and deploys your signed static shard + landing page to GitHub Pages automatically at **$0/month**.
+
+---
+
 ## Core Features
 
 ### Native Desktop & Mobile Reader (`apps/reader-tauri`)
+- **Turnkey In-App Curator Publishing ("Publish a Shard in 5 Minutes")**: Built-in **Publish a Shard** studio modal (accessible from **Sources** and **Library**) ingests Calibre libraries (`metadata.db`), local book folders, bibliographic CSV/TSV/JSON/NDJSON/Parquet files, magnet/swarm lists, `.torrent` folders, and the user's local Raivo Library—compiling a `128 KiB` `multilingual_v1` Tantivy shard + optional `shard.torrent` & offline SQLite FTS5 bundle, managing persistent Ed25519 curator identities with automatic monotonic `sequence` increments, optionally seeding local books as live Hot BitTorrent v2 swarms, and exporting a ready-to-deploy zero-CDN static site (`index.html`, `curator-pack.json`, `raivo://subscribe?...`) alongside `curator-cli publish-shard` and the `templates/curator-pages-starter/` GitHub Pages kit.
 - **Multilingual Search, Sorting, Pagination & Rich Filters**: Query across subscribed Raivo Curators, imported Swarm Tracker feeds, external OPDS 1.2/2.0 libraries, and Nostr NIP-35 torrent relays in parallel by full text, exact **ISBN-13** (auto-normalized), **DOI**, format, language, publication year range, **file size bounds (MB)**, **P2P Swarms Only**, source, and STEM/vector flag—with **6 sort modes** (`Relevance`, `Newest Year`, `Oldest Year`, `Smallest File`, `Largest File`, `Most Popular`), removable active filter chips, true multi-page **pagination** (`20`/`40`/`80` per page), the **`multilingual_v1`** analyzer (CJK bigrams, Latin diacritics, Arabic/Cyrillic/Greek normalization, and typo recovery), live disjunctive **Dynamic Language & Format Facets**, and 100% parity with air-gapped offline SQLite FTS5.
 - **Work Detail Drawer & Side-by-Side Editions**: Click any Discover or Library title (or **Details**) to open an RTL-safe slide-over drawer with a deterministic archival cover card, complete bibliographic metadata, swarm/container-slice snapshot, copyable cryptographic & bibliographic IDs (`ISBN-13`, `DOI`, `SHA-256`, `MD5`, `BT v2`, `BT v1`, and synthesized **Magnet URI**), and all merged mirrors side-by-side with individual 1-click download controls.
 - **Built-In UI Localization (`i18n`) & Arabic RTL Layout**: Switch instantly between **9 built-in interface languages** (**English**, **Español**, **简体中文**, **Français**, **Deutsch**, **Русский**, **Português**, **العربية** with full logical-CSS **RTL** layout mirroring, and **日本語**) or automatic OS locale detection from the topbar globe selector or **Settings → Interface Language & Localization** (persisted atomically in `reader_settings.json`), with native-script labels for 50+ ISO 639-1/639-2 catalog languages.

@@ -24,6 +24,10 @@ import type {
   ParsedComicBook,
   ParsedEpubBook,
   PinCatalogFile,
+  PublishPreview,
+  PublishShardRequest,
+  PublishShardResult,
+  PublishedShardProfile,
   ReaderSearchRequest,
   ReaderSettings,
   ReadingProgress,
@@ -285,7 +289,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
   const used = previewBooks.reduce((a, b) => a + b.size_bytes, 0);
   const uploaded = previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
   return {
-    app_version: '0.9.0',
+    app_version: '0.10.0',
     data_dir: '~/.local/share/org.raivoarchive.reader',
     effective_books_dir:
       previewSettings.books_storage_dir ?? '~/.local/share/org.raivoarchive.reader/books',
@@ -1530,6 +1534,257 @@ export async function exportSwarmTrackerPinCatalog(
     })),
   };
 }
+
+let previewPublishedShards: PublishedShardProfile[] = [];
+
+function slugifyPreview(raw: string): string {
+  const s = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return s || 'my-curator-shard';
+}
+
+function buildMockPublishPreview(req: PublishShardRequest): PublishPreview {
+  const samples: PublishPreview['samples'] = [];
+  const sourceStats: PublishPreview['source_stats'] = [];
+  const formatCounts: Record<string, number> = {};
+  const languageCounts: Record<string, number> = {};
+  let localFilesCount = 0;
+
+  const pushSample = (
+    title: string,
+    author: string | null,
+    format: string,
+    language: string | null,
+    year: number | null,
+    filesize: number,
+    hasP2p: boolean,
+    hasWebSeed: boolean
+  ) => {
+    const fmt = (format || 'epub').toLowerCase();
+    formatCounts[fmt] = (formatCounts[fmt] ?? 0) + 1;
+    const lang = (language || 'und').toLowerCase();
+    languageCounts[lang] = (languageCounts[lang] ?? 0) + 1;
+    if (samples.length < 25) {
+      samples.push({
+        title,
+        author,
+        format: fmt,
+        language,
+        year,
+        filesize,
+        has_p2p: hasP2p,
+        has_web_seed: hasWebSeed,
+      });
+    }
+  };
+
+  if (req.include_local_library) {
+    const chosen = req.pinned_only
+      ? previewBooks.filter((b) => b.pinned_by_user)
+      : previewBooks;
+    for (const b of chosen) {
+      localFilesCount += 1;
+      pushSample(b.title, b.author, b.format, b.language, b.year, b.size_bytes, Boolean(b.v2_infohash), false);
+    }
+    sourceStats.push({
+      source_label: req.pinned_only ? 'Raivo Library (Pinned)' : 'Raivo Library',
+      source_kind: 'library',
+      count: chosen.length,
+    });
+  }
+
+  for (const dir of req.books_dirs.filter((d) => d.trim())) {
+    localFilesCount += 2;
+    pushSample('Sample Local Book', 'Local Author', 'epub', 'en', 2024, 512000, false, false);
+    pushSample('Scanned Archive Notes', 'Community Editor', 'pdf', 'en', 2022, 1480000, false, false);
+    sourceStats.push({
+      source_label: dir.split(/[/\\]/).pop() || dir,
+      source_kind: dir.toLowerCase().includes('calibre') ? 'calibre' : 'folder',
+      count: 2,
+    });
+  }
+
+  if (req.inline_catalog_text?.trim()) {
+    const lines = req.inline_catalog_text
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const hasHeader = lines.length > 1 && lines[0].toLowerCase().includes('title');
+    const dataLines = hasHeader ? lines.slice(1) : lines;
+    for (const line of dataLines) {
+      const cols = line.split(',');
+      const title = (cols[0] ?? line).replace(/^"|"$/g, '').trim() || 'Untitled Entry';
+      const author = cols[1]?.replace(/^"|"$/g, '').trim() || null;
+      pushSample(
+        title,
+        author,
+        'epub',
+        'en',
+        null,
+        0,
+        line.toLowerCase().includes('magnet:'),
+        line.includes('http://') || line.includes('https://')
+      );
+    }
+    sourceStats.push({
+      source_label: 'Pasted Catalog / Magnets',
+      source_kind: hasHeader ? 'csv' : 'swarm_tracker',
+      count: dataLines.length,
+    });
+  }
+
+  for (const f of req.catalog_files.filter((c) => c.trim())) {
+    pushSample(`Catalog Entry (${f.split(/[/\\]/).pop() ?? f})`, null, 'epub', 'en', 2023, 350000, false, true);
+    sourceStats.push({
+      source_label: f.split(/[/\\]/).pop() || f,
+      source_kind: 'csv',
+      count: 1,
+    });
+  }
+
+  for (const tdir of req.torrents_dirs.filter((d) => d.trim())) {
+    pushSample(`Swarm Pack (${tdir.split(/[/\\]/).pop() ?? tdir})`, null, 'pdf', 'en', null, 4500000, true, false);
+    sourceStats.push({
+      source_label: tdir.split(/[/\\]/).pop() || tdir,
+      source_kind: 'torrents',
+      count: 1,
+    });
+  }
+
+  const totalDocuments = sourceStats.reduce((sum, s) => sum + s.count, 0);
+  return {
+    total_documents: totalDocuments,
+    duplicates_merged: 0,
+    detected_calibre: req.books_dirs.some((d) => d.toLowerCase().includes('calibre')),
+    local_files_count: localFilesCount,
+    format_counts: formatCounts,
+    language_counts: languageCounts,
+    source_stats: sourceStats,
+    samples,
+    warnings: [],
+  };
+}
+
+export async function listPublishedShards(): Promise<PublishedShardProfile[]> {
+  if (isTauriRuntime()) {
+    return invoke<PublishedShardProfile[]>('list_published_shards');
+  }
+  return [...previewPublishedShards];
+}
+
+export async function previewPublishShard(request: PublishShardRequest): Promise<PublishPreview> {
+  if (isTauriRuntime()) {
+    return invoke<PublishPreview>('preview_publish_shard', { request });
+  }
+  return buildMockPublishPreview(request);
+}
+
+export async function publishCuratorShard(request: PublishShardRequest): Promise<PublishShardResult> {
+  if (isTauriRuntime()) {
+    return invoke<PublishShardResult>('publish_curator_shard', { request });
+  }
+  const name = request.name.trim();
+  if (!name) {
+    throw new Error('Curator / shard name cannot be empty.');
+  }
+  const preview = buildMockPublishPreview(request);
+  if (preview.total_documents === 0) {
+    throw new Error('Add at least one book source before publishing.');
+  }
+  const slug = slugifyPreview(request.slug?.trim() || name);
+  const existing = previewPublishedShards.find((p) => p.slug === slug);
+  const sequence = request.sequence_override ?? (existing ? existing.last_sequence + 1 : 1);
+  const pkarr =
+    existing?.pkarr_uri ??
+    `pk:preview${slug.replace(/[^a-z0-9]/g, '').padEnd(44, 'a').slice(0, 44)}`;
+  const siteDir = request.output_dir?.trim() || `~/.local/share/org.raivoarchive.reader/published_shards/${slug}`;
+  const catalogDir = `${siteDir}/catalog`;
+  const mirror = request.mirror_url?.trim().replace(/\/+$/, '') || null;
+  const inviteUri = `raivo://subscribe?alias=${encodeURIComponent(name)}&pk=${encodeURIComponent(pkarr)}${
+    mirror ? `&mirror=${encodeURIComponent(mirror)}` : ''
+  }`;
+  const now = Math.floor(Date.now() / 1000);
+  const profile: PublishedShardProfile = {
+    slug,
+    name,
+    description: request.description ?? null,
+    maintainer: request.maintainer ?? null,
+    pkarr_uri: pkarr,
+    key_path: `~/.local/share/org.raivoarchive.reader/publisher/identities/${slug}.key.json`,
+    last_sequence: sequence,
+    mirror_url: mirror,
+    output_dir: siteDir,
+    last_invite_uri: inviteUri,
+    last_published_at: now,
+    last_doc_count: preview.total_documents,
+    last_chunk_count: Math.max(4, preview.total_documents * 2),
+    last_index_bytes: Math.max(24576, preview.total_documents * 16384),
+  };
+  previewPublishedShards = [profile, ...previewPublishedShards.filter((p) => p.slug !== slug)];
+  if (request.subscribe_locally) {
+    await addCuratorSubscription({
+      alias: name,
+      key_or_policy: pkarr,
+      trust_priority: request.trust_priority ?? 60,
+      local_shard_dir: catalogDir,
+      nostr_relays: request.nostr_relays,
+      mirror_urls: mirror ? [mirror] : [],
+    });
+  }
+  return {
+    profile,
+    sequence,
+    pkarr_uri: pkarr,
+    invite_uri: inviteUri,
+    base_manifest_sha256: 'a'.repeat(64),
+    shard_bt2_uri: request.build_torrent ? `btmh:1220${'b'.repeat(64)}` : null,
+    total_documents: preview.total_documents,
+    duplicates_merged: preview.duplicates_merged,
+    chunk_count: profile.last_chunk_count,
+    total_index_bytes: profile.last_index_bytes,
+    site_dir: siteDir,
+    catalog_dir: catalogDir,
+    index_html_path: `${siteDir}/index.html`,
+    root_manifest_path: `${catalogDir}/root_manifest.json`,
+    pack_path: `${catalogDir}/curator-pack.json`,
+    shard_torrent_path: request.build_torrent ? `${catalogDir}/shard.torrent` : null,
+    offline_sqlite_path: request.build_offline_sqlite
+      ? `${catalogDir}/offline_catalog.sqlite.zst`
+      : null,
+    library_pin_command: mirror
+      ? `library-pin --curator "${mirror}/curator-pack.json" --disk-budget 50GB`
+      : `library-pin --curator "${inviteUri}" --disk-budget 50GB`,
+    local_books_seeded: request.seed_local_books ? preview.local_files_count : 0,
+    subscribed_locally: request.subscribe_locally,
+    nostr_publish: null,
+    warnings: [],
+  };
+}
+
+export async function pickFolderPath(title?: string): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_folder_path', { title: title ?? null });
+  }
+  return null;
+}
+
+export async function pickCatalogFile(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_catalog_file');
+  }
+  return null;
+}
+
+export async function openLocalFolder(path: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('open_local_folder', { path });
+  }
+}
+
 
 
 

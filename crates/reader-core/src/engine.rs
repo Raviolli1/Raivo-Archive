@@ -56,6 +56,12 @@ use crate::opds::{
     probe_opds_catalog, resolve_opds_acquisition_url, search_opds_catalog, OpdsCatalogPreset,
     OpdsCatalogStore, OpdsCatalogView,
 };
+use crate::publisher::{
+    attach_seeded_book_infohash, build_publish_preview, compile_sign_and_assemble_site,
+    default_publish_trust_priority, ingest_publish_sources, load_or_create_keypair,
+    load_publisher_profiles, resolve_next_sequence, sanitize_curator_slug, save_publisher_profile,
+    PublishPreview, PublishShardRequest, PublishShardResult, PublishedShardProfile,
+};
 use crate::seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
 use crate::wifi_sync::{WifiSyncServer, WifiSyncStatus};
 
@@ -2739,6 +2745,309 @@ impl ReaderEngine {
         }
         Ok(pin_catalog_from_swarm_tracker_entries(&matched))
     }
+
+    // =========================================================================
+    // Turnkey Curator Publishing ("Publish a Shard in 5 Minutes")
+    // =========================================================================
+
+    /// Returns all saved local curator publisher identities/profiles, newest first.
+    pub fn list_published_shards(&self) -> Vec<PublishedShardProfile> {
+        load_publisher_profiles(&self.data_dir)
+    }
+
+    /// Dry-run ingests every configured source (Raivo Library, Calibre/book folders,
+    /// CSV/TSV/JSON/NDJSON/Parquet/magnets, `.torrent` directories) and returns format,
+    /// language, deduplication, and sample previews without signing or writing any output.
+    pub fn preview_publish_shard(
+        &self,
+        req: &PublishShardRequest,
+    ) -> Result<PublishPreview, ReaderCoreError> {
+        let local_library = if req.include_local_library {
+            self.list_local_library()
+        } else {
+            Vec::new()
+        };
+        let collection = ingest_publish_sources(req, &local_library)?;
+        Ok(build_publish_preview(&collection))
+    }
+
+    /// Compiles, signs, self-verifies, and assembles a complete zero-CDN static curator shard
+    /// site (`index.html`, `.nojekyll`, `catalog/*`, `curator-pack.json`, `raivo://subscribe?...`).
+    ///
+    /// - Reuses the persisted Ed25519 keypair and increments `sequence` monotonically whenever an
+    ///   existing curator `slug` is re-published.
+    /// - Optionally promotes local folder/Calibre books into live Hot BitTorrent v2 seeds
+    ///   (`seed_local_books`) and embeds their live infohashes into the compiled search index.
+    /// - Optionally subscribes this app locally (`subscribe_locally`) so Discover immediately
+    ///   indexes the newly published shard, and optionally broadcasts to Nostr (`announce_nostr`).
+    pub fn publish_curator_shard(
+        &self,
+        req: PublishShardRequest,
+    ) -> Result<PublishShardResult, ReaderCoreError> {
+        let clean_name = req.name.trim().to_owned();
+        if clean_name.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest(
+                "Curator / shard name cannot be empty.".into(),
+            ));
+        }
+
+        let slug = req
+            .slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_curator_slug)
+            .unwrap_or_else(|| sanitize_curator_slug(&clean_name));
+
+        let existing_profile = load_publisher_profiles(&self.data_dir)
+            .into_iter()
+            .find(|p| p.slug == slug);
+
+        let key_path = req
+            .key_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| existing_profile.as_ref().map(|p| p.key_path.clone()))
+            .unwrap_or_else(|| {
+                self.data_dir
+                    .join("publisher")
+                    .join("identities")
+                    .join(format!("{slug}.key.json"))
+            });
+
+        let site_dir = req
+            .output_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| existing_profile.as_ref().map(|p| p.output_dir.clone()))
+            .unwrap_or_else(|| self.data_dir.join("published_shards").join(&slug));
+
+        let keypair = load_or_create_keypair(&key_path, &clean_name)?;
+
+        let local_library = if req.include_local_library {
+            self.list_local_library()
+        } else {
+            Vec::new()
+        };
+        let mut ingested = ingest_publish_sources(&req, &local_library)?;
+        if ingested.books.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest(
+                "No books were found in the selected sources. Add a folder, catalog file, torrents folder, pasted list, or enable your local Raivo Library."
+                    .into(),
+            ));
+        }
+
+        let mut local_books_seeded = 0usize;
+        if req.seed_local_books {
+            for item in &mut ingested.books {
+                let Some(ref local_path) = item.local_file_path else {
+                    continue;
+                };
+                if !local_path.is_file() {
+                    continue;
+                }
+                if item.doc.v2_infohash.is_some() {
+                    continue;
+                }
+                match self.import_local_book(
+                    local_path,
+                    Some(item.doc.title.clone()),
+                    item.doc.author.clone(),
+                    item.doc.language.clone(),
+                    item.doc.year,
+                ) {
+                    Ok(entry) => {
+                        attach_seeded_book_infohash(&mut item.doc, &entry);
+                        local_books_seeded += 1;
+                    }
+                    Err(err) => {
+                        ingested.warnings.push(format!(
+                            "Could not promote '{}' to Hot v2 seeder: {err}",
+                            local_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+        let normalized_mirror = req
+            .mirror_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_owned());
+
+        let sequence = resolve_next_sequence(
+            req.sequence_override,
+            existing_profile.as_ref().map(|p| p.last_sequence).unwrap_or(0),
+            &site_dir,
+            normalized_mirror.as_deref(),
+            socks5_proxy.as_deref(),
+        );
+
+        let mut nostr_relays: Vec<String> = req
+            .nostr_relays
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if req.announce_nostr && nostr_relays.is_empty() {
+            nostr_relays = self
+                .nostr_relays
+                .lock()
+                .unwrap()
+                .relays
+                .iter()
+                .filter(|r| r.enabled && r.directory_enabled)
+                .map(|r| r.url.clone())
+                .collect();
+        }
+
+        let trust_priority = req
+            .trust_priority
+            .unwrap_or_else(default_publish_trust_priority)
+            .clamp(1, 100);
+
+        let docs: Vec<CatalogDocument> = ingested.books.iter().map(|b| b.doc.clone()).collect();
+        let assembled = compile_sign_and_assemble_site(
+            &docs,
+            &keypair,
+            &clean_name,
+            req.description.as_deref(),
+            req.maintainer.as_deref(),
+            &slug,
+            sequence,
+            trust_priority,
+            normalized_mirror.as_deref(),
+            &nostr_relays,
+            &req.recommend_invites,
+            req.build_torrent,
+            req.build_offline_sqlite,
+            &site_dir,
+        )?;
+
+        let profile = PublishedShardProfile {
+            slug: slug.clone(),
+            name: clean_name.clone(),
+            description: req
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            maintainer: req
+                .maintainer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            pkarr_uri: assembled.pkarr_uri.clone(),
+            key_path: key_path.clone(),
+            last_sequence: sequence,
+            mirror_url: normalized_mirror.clone(),
+            output_dir: assembled.site_dir.clone(),
+            last_invite_uri: assembled.invite_uri.clone(),
+            last_published_at: assembled.published_at,
+            last_doc_count: docs.len(),
+            last_chunk_count: assembled.chunk_count,
+            last_index_bytes: assembled.total_index_bytes,
+        };
+        save_publisher_profile(&self.data_dir, &profile)?;
+
+        let mut subscribed_locally = false;
+        if req.subscribe_locally {
+            let mirror_urls = normalized_mirror.clone().into_iter().collect::<Vec<_>>();
+            self.upsert_curator(
+                clean_name.clone(),
+                assembled.policy.clone(),
+                trust_priority,
+                Some(assembled.catalog_dir.clone()),
+                nostr_relays.clone(),
+                mirror_urls,
+                Some(assembled.signed_manifest.clone()),
+            )?;
+            self.shard_cache.lock().unwrap().clear();
+            subscribed_locally = true;
+        }
+
+        let mut nostr_publish = None;
+        if req.announce_nostr {
+            let publish_outcome = if subscribed_locally {
+                self.publish_curator_to_nostr(&clean_name, profile.description.clone())
+            } else {
+                let invite = CuratorInvite {
+                    alias: clean_name.clone(),
+                    governance: assembled.policy.clone(),
+                    description: profile.description.clone(),
+                    trust_priority,
+                    dht_salt: BEP44_DEFAULT_SALT.to_owned(),
+                    nostr_relays: nostr_relays.clone(),
+                    mirror_urls: normalized_mirror.clone().into_iter().collect(),
+                    local_shard_dir: None,
+                };
+                NostrIdentityStore::load_or_generate(&self.nostr_identity_path)
+                    .and_then(|id| id.secret_key_bytes())
+                    .and_then(|sk| {
+                        let relays = self.nostr_relays.lock().unwrap().relays.clone();
+                        publish_curator_to_nostr_directory(
+                            &sk,
+                            &invite,
+                            &relays,
+                            socks5_proxy.as_deref(),
+                            Duration::from_secs(8),
+                        )
+                    })
+            };
+            match publish_outcome {
+                Ok(report) => nostr_publish = Some(report),
+                Err(err) => {
+                    ingested
+                        .warnings
+                        .push(format!("Nostr announcement skipped/failed: {err}"));
+                }
+            }
+        }
+
+        info!(
+            slug = %slug,
+            curator = %clean_name,
+            sequence = sequence,
+            docs = docs.len(),
+            seeded = local_books_seeded,
+            site_dir = %assembled.site_dir.display(),
+            "published signed curator shard"
+        );
+
+        Ok(PublishShardResult {
+            profile,
+            sequence,
+            pkarr_uri: assembled.pkarr_uri,
+            invite_uri: assembled.invite_uri,
+            base_manifest_sha256: assembled.base_manifest_sha256,
+            shard_bt2_uri: assembled.shard_bt2_uri,
+            total_documents: docs.len(),
+            duplicates_merged: ingested.duplicates_merged,
+            chunk_count: assembled.chunk_count,
+            total_index_bytes: assembled.total_index_bytes,
+            site_dir: assembled.site_dir,
+            catalog_dir: assembled.catalog_dir,
+            index_html_path: assembled.index_html_path,
+            root_manifest_path: assembled.root_manifest_path,
+            pack_path: assembled.pack_path,
+            shard_torrent_path: assembled.shard_torrent_path,
+            offline_sqlite_path: assembled.offline_sqlite_path,
+            library_pin_command: assembled.library_pin_command,
+            local_books_seeded,
+            subscribed_locally,
+            nostr_publish,
+            warnings: ingested.warnings,
+        })
+    }
 }
 
 fn sanitize_shard_slug(alias: &str) -> String {
@@ -4284,6 +4593,89 @@ mod tests {
             .unwrap();
         assert_eq!(all_es.hits.len(), 1);
         assert_eq!(all_es.language_facets.len(), 2);
+    }
+
+    #[test]
+    fn turnkey_publish_curator_shard_seeds_subscribes_searches_and_increments_sequence() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("app-data");
+        let engine = ReaderEngine::open(&data_dir, true).unwrap();
+
+        // Prepare a folder with a real EPUB book plus a rich inline CSV entry
+        let books_dir = tmp.path().join("MyBooks");
+        fs::create_dir_all(&books_dir).unwrap();
+        let epub_bytes = crate::epub::build_minimal_epub_bytes(
+            "The Decentralized Library Handbook",
+            "Ada Lovelace",
+            &[("Chapter 1", "<p>Every reader can curate and share knowledge.</p>")],
+        );
+        fs::write(books_dir.join("handbook.epub"), &epub_bytes).unwrap();
+
+        let req = PublishShardRequest {
+            name: "Community Science Press".to_owned(),
+            description: Some("Open science manuals and handbooks".to_owned()),
+            maintainer: Some("Volunteer Editors".to_owned()),
+            books_dirs: vec![books_dir.to_string_lossy().into_owned()],
+            inline_catalog_text: Some(
+                "title,author,year,language,format,url\n\
+                 Open Physics Notes,Marie Curie,1911,fr,pdf,https://example.org/physics.pdf\n"
+                    .to_owned(),
+            ),
+            seed_local_books: true,
+            build_torrent: true,
+            build_offline_sqlite: false,
+            subscribe_locally: true,
+            announce_nostr: false,
+            ..Default::default()
+        };
+
+        // 1. Dry-run preview
+        let preview = engine.preview_publish_shard(&req).unwrap();
+        assert_eq!(preview.total_documents, 2);
+        assert_eq!(preview.local_files_count, 1);
+
+        // 2. Publish sequence #1 (seeds local EPUB into Hot v2, signs manifest, subscribes locally)
+        let res1 = engine.publish_curator_shard(req.clone()).unwrap();
+        assert_eq!(res1.sequence, 1);
+        assert_eq!(res1.total_documents, 2);
+        assert_eq!(res1.local_books_seeded, 1);
+        assert!(res1.subscribed_locally);
+        assert!(res1.index_html_path.is_file());
+        assert!(res1.root_manifest_path.is_file());
+        assert!(res1.pack_path.is_file());
+        assert!(res1.shard_torrent_path.as_ref().unwrap().is_file());
+
+        // Discover search finds the published EPUB with its live Hot v2 infohash attached!
+        let hits = engine
+            .search(ReaderSearchRequest {
+                text: "Decentralized Library Handbook".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert!(
+            hits.hits[0].doc.v2_infohash.is_some(),
+            "local EPUB should carry live Hot v2 infohash when seed_local_books is enabled"
+        );
+
+        // 3. Re-publish with same curator name: reuses exact Ed25519 keypair & bumps sequence #1 -> #2
+        let mut req2 = req;
+        req2.inline_catalog_text = Some(
+            "title,author,year,language,format,url\n\
+             Open Physics Notes,Marie Curie,1911,fr,pdf,https://example.org/physics.pdf\n\
+             Principia Mathematica,Isaac Newton,1687,la,pdf,https://example.org/principia.pdf\n"
+                .to_owned(),
+        );
+        let res2 = engine.publish_curator_shard(req2).unwrap();
+        assert_eq!(res2.sequence, 2);
+        assert_eq!(res2.pkarr_uri, res1.pkarr_uri);
+        assert_eq!(res2.total_documents, 3);
+
+        // Saved profile list reflects sequence #2
+        let profiles = engine.list_published_shards();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].last_sequence, 2);
+        assert_eq!(profiles[0].pkarr_uri, res1.pkarr_uri);
     }
 }
 

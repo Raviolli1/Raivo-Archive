@@ -20,6 +20,10 @@ use manifest::{
     RaivoLink, RecommendedCurator, RootManifestPayload, SignedRootManifest, TorOnionHttpTransport,
     BEP44_DEFAULT_SALT, CURATOR_PACK_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION,
 };
+use reader_core::{
+    compile_sign_and_assemble_site, default_publish_trust_priority, ingest_publish_sources,
+    load_or_create_keypair, resolve_next_sequence, sanitize_curator_slug, PublishShardRequest,
+};
 use sha2::{Digest, Sha256};
 use tantivy_p2p_vfs::{
     ChunkedVfsDirectory, LocalChunkFetcher, MultiShardSearcher, SearchQuery, ShardIndexManifest,
@@ -274,6 +278,82 @@ enum Commands {
         #[arg(long)]
         output: PathBuf,
     },
+
+    /// Turnkey 1-command curator publisher: ingests books/Calibre/CSV/JSON/Parquet/torrents,
+    /// compiles a 128 KiB multilingual Tantivy shard, signs & verifies `root_manifest.json`
+    /// with automatic monotonic sequence increments, generates `raivo://subscribe?...` +
+    /// `curator-pack.json`, and builds a zero-CDN static site (plus optional DHT/Nostr broadcast).
+    PublishShard {
+        /// Optional `curator.toml` configuration file (CLI flags override/extend config values).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Human-readable Curator / Shard name (required unless set in `--config`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Short description displayed on the static site & in curator packs.
+        #[arg(long)]
+        description: Option<String>,
+        /// Maintainer / collective display name.
+        #[arg(long)]
+        maintainer: Option<String>,
+        /// Optional URL/filesystem slug (derived from `--name` if omitted).
+        #[arg(long)]
+        slug: Option<String>,
+        /// Path to Ed25519 keypair JSON (auto-generated with 0600 permissions if absent).
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Public static mirror base URL (e.g. `https://alice.github.io/my-books/catalog`).
+        #[arg(long)]
+        mirror_url: Option<String>,
+        /// Repeatable local book folders or Calibre libraries (auto-detects `metadata.db`).
+        #[arg(long = "books-dir")]
+        books_dirs: Vec<PathBuf>,
+        /// Repeatable catalog files (`.csv`, `.tsv`, `.json`, `.ndjson`, `.parquet`, or magnets).
+        #[arg(long = "catalog-file")]
+        catalog_files: Vec<PathBuf>,
+        /// Repeatable directories containing existing `.torrent` files.
+        #[arg(long = "torrents-dir")]
+        torrents_dirs: Vec<PathBuf>,
+        /// Output directory where the static site (`index.html`, `.nojekyll`, `catalog/*`) is written.
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+        /// Explicit sequence number (auto-increments monotonically when omitted).
+        #[arg(long)]
+        sequence: Option<u64>,
+        /// Default trust priority suggested in `raivo://subscribe?...` invites (1..=100).
+        #[arg(long)]
+        trust_priority: Option<u32>,
+        /// Disable generating piece-aligned `catalog/shard.torrent` (enabled by default).
+        #[arg(long)]
+        no_torrent: bool,
+        /// Also build an air-gapped zstd-compressed SQLite FTS5 offline catalog bundle.
+        #[arg(long)]
+        build_offline_sqlite: bool,
+        /// Repeatable Nostr WebSocket relays (`wss://...`) embedded in manifest & invite.
+        #[arg(long = "nostr-relay")]
+        nostr_relays: Vec<String>,
+        /// Broadcast the freshly signed `root_manifest.json` live to `--nostr-relay` relays.
+        #[arg(long)]
+        broadcast_nostr: bool,
+        /// Repeatable DHT bootstrap nodes (`host:port`). Providing any broadcasts BEP 44 pointer.
+        #[arg(long = "dht-bootstrap")]
+        dht_bootstrap: Vec<String>,
+        /// Enable loopback DHT mode for local Kademlia tests.
+        #[arg(long)]
+        dht_loopback: bool,
+        /// BEP 44 mutable-item salt.
+        #[arg(long)]
+        dht_salt: Option<String>,
+        /// Repeatable Web-of-Trust peer `raivo://subscribe?...` invites to vouch for.
+        #[arg(long = "recommend-invite")]
+        recommend_invites: Vec<String>,
+        /// Optional SOCKS5h proxy (`127.0.0.1:9050`) for remote manifest checks & Nostr relays.
+        #[arg(long)]
+        socks5_proxy: Option<String>,
+        /// Network timeout in seconds for optional live DHT/Nostr broadcast.
+        #[arg(long, default_value_t = 15)]
+        timeout_secs: u64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -456,6 +536,55 @@ fn main() -> Result<()> {
             invites,
             output,
         } => cmd_export_pack(pack_name, description, maintainer, store, invites, output),
+        Commands::PublishShard {
+            config,
+            name,
+            description,
+            maintainer,
+            slug,
+            key,
+            mirror_url,
+            books_dirs,
+            catalog_files,
+            torrents_dirs,
+            output_dir,
+            sequence,
+            trust_priority,
+            no_torrent,
+            build_offline_sqlite,
+            nostr_relays,
+            broadcast_nostr,
+            dht_bootstrap,
+            dht_loopback,
+            dht_salt,
+            recommend_invites,
+            socks5_proxy,
+            timeout_secs,
+        } => cmd_publish_shard(PublishShardCliArgs {
+            config,
+            name,
+            description,
+            maintainer,
+            slug,
+            key,
+            mirror_url,
+            books_dirs,
+            catalog_files,
+            torrents_dirs,
+            output_dir,
+            sequence,
+            trust_priority,
+            no_torrent,
+            build_offline_sqlite,
+            nostr_relays,
+            broadcast_nostr,
+            dht_bootstrap,
+            dht_loopback,
+            dht_salt,
+            recommend_invites,
+            socks5_proxy,
+            timeout_secs,
+        }),
     }
 }
 
@@ -1039,5 +1168,467 @@ fn cmd_export_pack(
     });
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
+}
+
+struct PublishShardCliArgs {
+    config: Option<PathBuf>,
+    name: Option<String>,
+    description: Option<String>,
+    maintainer: Option<String>,
+    slug: Option<String>,
+    key: Option<PathBuf>,
+    mirror_url: Option<String>,
+    books_dirs: Vec<PathBuf>,
+    catalog_files: Vec<PathBuf>,
+    torrents_dirs: Vec<PathBuf>,
+    output_dir: Option<PathBuf>,
+    sequence: Option<u64>,
+    trust_priority: Option<u32>,
+    no_torrent: bool,
+    build_offline_sqlite: bool,
+    nostr_relays: Vec<String>,
+    broadcast_nostr: bool,
+    dht_bootstrap: Vec<String>,
+    dht_loopback: bool,
+    dht_salt: Option<String>,
+    recommend_invites: Vec<String>,
+    socks5_proxy: Option<String>,
+    timeout_secs: u64,
+}
+
+#[derive(Debug, Default)]
+struct CuratorTomlConfig {
+    name: Option<String>,
+    description: Option<String>,
+    maintainer: Option<String>,
+    slug: Option<String>,
+    mirror_url: Option<String>,
+    key: Option<PathBuf>,
+    output_dir: Option<PathBuf>,
+    trust_priority: Option<u32>,
+    build_torrent: Option<bool>,
+    build_offline_sqlite: Option<bool>,
+    books_dirs: Vec<PathBuf>,
+    catalog_files: Vec<PathBuf>,
+    torrents_dirs: Vec<PathBuf>,
+    nostr_relays: Vec<String>,
+    broadcast_nostr: Option<bool>,
+    dht_bootstrap: Vec<String>,
+    dht_salt: Option<String>,
+    recommend_invites: Vec<String>,
+    socks5_proxy: Option<String>,
+}
+
+fn cmd_publish_shard(args: PublishShardCliArgs) -> Result<()> {
+    let cfg = match args.config {
+        Some(ref path) => load_curator_toml(path)?,
+        None => CuratorTomlConfig::default(),
+    };
+
+    let name = args
+        .name
+        .or(cfg.name)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("provide --name or set `name = \"...\"` in --config curator.toml"))?;
+
+    let description = args.description.or(cfg.description);
+    let maintainer = args.maintainer.or(cfg.maintainer);
+    let slug = args
+        .slug
+        .or(cfg.slug)
+        .map(|s| sanitize_curator_slug(&s))
+        .unwrap_or_else(|| sanitize_curator_slug(&name));
+    let mirror_url = args
+        .mirror_url
+        .or(cfg.mirror_url)
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty());
+    let key_path = args
+        .key
+        .or(cfg.key)
+        .unwrap_or_else(|| PathBuf::from("curator.key.json"));
+    let site_dir = args
+        .output_dir
+        .or(cfg.output_dir)
+        .unwrap_or_else(|| PathBuf::from("site"));
+    let trust_priority = args
+        .trust_priority
+        .or(cfg.trust_priority)
+        .unwrap_or_else(default_publish_trust_priority)
+        .clamp(1, 100);
+    let build_torrent = if args.no_torrent {
+        false
+    } else {
+        cfg.build_torrent.unwrap_or(true)
+    };
+    let build_offline_sqlite = args.build_offline_sqlite || cfg.build_offline_sqlite.unwrap_or(false);
+    let broadcast_nostr = args.broadcast_nostr || cfg.broadcast_nostr.unwrap_or(false);
+    let dht_salt = args
+        .dht_salt
+        .or(cfg.dht_salt)
+        .unwrap_or_else(|| BEP44_DEFAULT_SALT.to_owned());
+    let socks5_proxy = args.socks5_proxy.or(cfg.socks5_proxy);
+
+    let mut books_dirs = cfg.books_dirs;
+    books_dirs.extend(args.books_dirs);
+    let mut catalog_files = cfg.catalog_files;
+    catalog_files.extend(args.catalog_files);
+    let mut torrents_dirs = cfg.torrents_dirs;
+    torrents_dirs.extend(args.torrents_dirs);
+    let mut nostr_relays = cfg.nostr_relays;
+    for r in args.nostr_relays {
+        if !nostr_relays.iter().any(|x| x == &r) {
+            nostr_relays.push(r);
+        }
+    }
+    let mut dht_bootstrap = cfg.dht_bootstrap;
+    for d in args.dht_bootstrap {
+        if !dht_bootstrap.iter().any(|x| x == &d) {
+            dht_bootstrap.push(d);
+        }
+    }
+    let mut recommend_invites = cfg.recommend_invites;
+    recommend_invites.extend(args.recommend_invites);
+
+    let req = PublishShardRequest {
+        name: name.clone(),
+        description: description.clone(),
+        maintainer: maintainer.clone(),
+        slug: Some(slug.clone()),
+        mirror_url: mirror_url.clone(),
+        trust_priority: Some(trust_priority),
+        include_local_library: false,
+        pinned_only: false,
+        books_dirs: books_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        catalog_files: catalog_files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        inline_catalog_text: None,
+        torrents_dirs: torrents_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        seed_local_books: false,
+        build_torrent,
+        build_offline_sqlite,
+        subscribe_locally: false,
+        announce_nostr: false,
+        nostr_relays: nostr_relays.clone(),
+        recommend_invites: recommend_invites.clone(),
+        output_dir: Some(site_dir.to_string_lossy().into_owned()),
+        key_path: Some(key_path.to_string_lossy().into_owned()),
+        sequence_override: args.sequence,
+    };
+
+    let ingested = ingest_publish_sources(&req, &[])
+        .map_err(|e| anyhow!("failed ingesting publish sources: {e}"))?;
+    if ingested.books.is_empty() {
+        bail!(
+            "no books were ingested; specify at least one --books-dir, --catalog-file, or --torrents-dir (or configure them in curator.toml)"
+        );
+    }
+
+    let keypair = load_or_create_keypair(&key_path, &name)
+        .map_err(|e| anyhow!("failed loading/generating keypair '{}': {e}", key_path.display()))?;
+
+    let sequence = resolve_next_sequence(
+        args.sequence,
+        0,
+        &site_dir,
+        mirror_url.as_deref(),
+        socks5_proxy.as_deref(),
+    );
+
+    let docs: Vec<_> = ingested.books.iter().map(|b| b.doc.clone()).collect();
+    let assembled = compile_sign_and_assemble_site(
+        &docs,
+        &keypair,
+        &name,
+        description.as_deref(),
+        maintainer.as_deref(),
+        &slug,
+        sequence,
+        trust_priority,
+        mirror_url.as_deref(),
+        &nostr_relays,
+        &recommend_invites,
+        build_torrent,
+        build_offline_sqlite,
+        &site_dir,
+    )
+    .map_err(|e| anyhow!("failed building signed curator shard site: {e}"))?;
+
+    // Optional live broadcasts (BEP 44 DHT and/or Nostr relays)
+    let timeout = Duration::from_secs(args.timeout_secs);
+    let mut live_transports = serde_json::Map::new();
+    let mut warnings = ingested.warnings;
+
+    if !dht_bootstrap.is_empty() || args.dht_loopback {
+        match build_dht_session(&dht_bootstrap, args.dht_loopback).and_then(|session| {
+            let dht = LibtorrentBep44Transport::new(session, dht_salt.clone(), timeout);
+            Ok(dht.publish(&keypair, &assembled.signed_manifest, mirror_url.clone())?)
+        }) {
+            Ok(rep) => {
+                live_transports.insert("dht".into(), serde_json::to_value(&rep)?);
+            }
+            Err(err) => warnings.push(format!("BEP 44 DHT broadcast failed: {err}")),
+        }
+    }
+
+    if broadcast_nostr && !nostr_relays.is_empty() {
+        let curator_id = assembled.policy.canonical_id()?;
+        let event =
+            NostrManifestEvent::wrap_manifest(&curator_id, &keypair, &assembled.signed_manifest)?;
+        let mut relay_reports = Vec::new();
+        for url in &nostr_relays {
+            let tr = match &socks5_proxy {
+                Some(p) => NostrEnvelopeTransport::with_socks5_proxy(url, p, timeout),
+                None => NostrEnvelopeTransport::new(url, timeout),
+            };
+            match tr.publish_event(&event) {
+                Ok(msg) => relay_reports.push(serde_json::json!({
+                    "relay": url,
+                    "event_id": event.id,
+                    "status": msg,
+                })),
+                Err(err) => warnings.push(format!("Nostr broadcast to '{url}' failed: {err}")),
+            }
+        }
+        live_transports.insert("nostr".into(), serde_json::Value::Array(relay_reports));
+    }
+
+    let receipt = serde_json::json!({
+        "curator_name": name,
+        "slug": slug,
+        "sequence": sequence,
+        "pkarr_uri": assembled.pkarr_uri,
+        "key_path": key_path,
+        "invite_uri": assembled.invite_uri,
+        "base_manifest_sha256": assembled.base_manifest_sha256,
+        "shard_bt2_uri": assembled.shard_bt2_uri,
+        "total_documents": docs.len(),
+        "duplicates_merged": ingested.duplicates_merged,
+        "detected_calibre": ingested.detected_calibre,
+        "chunk_count": assembled.chunk_count,
+        "total_index_bytes": assembled.total_index_bytes,
+        "site_dir": assembled.site_dir,
+        "catalog_dir": assembled.catalog_dir,
+        "index_html_path": assembled.index_html_path,
+        "root_manifest_path": assembled.root_manifest_path,
+        "pack_path": assembled.pack_path,
+        "shard_torrent_path": assembled.shard_torrent_path,
+        "offline_sqlite_path": assembled.offline_sqlite_path,
+        "library_pin_command": assembled.library_pin_command,
+        "published_transports": live_transports,
+        "warnings": warnings,
+    });
+    println!("{}", serde_json::to_string_pretty(&receipt)?);
+    Ok(())
+}
+
+/// Minimal zero-dependency `curator.toml` parser supporting comments, `[section]` headers,
+/// strings, booleans, integers, and single- or multi-line string arrays. Relative paths resolve
+/// against the directory containing `config_path`.
+fn load_curator_toml(config_path: &Path) -> Result<CuratorTomlConfig> {
+    let raw = fs::read_to_string(config_path)
+        .with_context(|| format!("failed to read config '{}'", config_path.display()))?;
+    let base_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut cfg = CuratorTomlConfig::default();
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let stripped = strip_toml_comment(lines[i]).trim().to_owned();
+        i += 1;
+        if stripped.is_empty() || stripped.starts_with('[') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = stripped.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let mut val_buf = raw_val.trim().to_owned();
+
+        // Accumulate multi-line array values until balanced `]`
+        if val_buf.starts_with('[') && !val_buf.ends_with(']') {
+            while i < lines.len() {
+                let next_part = strip_toml_comment(lines[i]).trim().to_owned();
+                i += 1;
+                if !next_part.is_empty() {
+                    val_buf.push(' ');
+                    val_buf.push_str(&next_part);
+                }
+                if val_buf.trim_end().ends_with(']') {
+                    break;
+                }
+            }
+        }
+
+        let resolve_rel = |p: String| -> PathBuf {
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() {
+                pb
+            } else {
+                base_dir.join(pb)
+            }
+        };
+
+        match key.as_str() {
+            "name" | "curator_name" => cfg.name = parse_toml_string(&val_buf),
+            "description" => cfg.description = parse_toml_string(&val_buf),
+            "maintainer" => cfg.maintainer = parse_toml_string(&val_buf),
+            "slug" => cfg.slug = parse_toml_string(&val_buf),
+            "mirror_url" => cfg.mirror_url = parse_toml_string(&val_buf),
+            "key" | "key_path" => cfg.key = parse_toml_string(&val_buf).map(resolve_rel),
+            "output_dir" | "site_dir" => {
+                cfg.output_dir = parse_toml_string(&val_buf).map(resolve_rel);
+            }
+            "trust_priority" => cfg.trust_priority = val_buf.trim().parse::<u32>().ok(),
+            "build_torrent" => cfg.build_torrent = parse_toml_bool(&val_buf),
+            "build_offline_sqlite" => cfg.build_offline_sqlite = parse_toml_bool(&val_buf),
+            "broadcast_nostr" => cfg.broadcast_nostr = parse_toml_bool(&val_buf),
+            "dht_salt" => cfg.dht_salt = parse_toml_string(&val_buf),
+            "socks5_proxy" => cfg.socks5_proxy = parse_toml_string(&val_buf),
+            "books_dirs" | "books_dir" => {
+                for s in parse_toml_string_list(&val_buf) {
+                    cfg.books_dirs.push(resolve_rel(s));
+                }
+            }
+            "catalog_files" | "catalog_file" => {
+                for s in parse_toml_string_list(&val_buf) {
+                    cfg.catalog_files.push(resolve_rel(s));
+                }
+            }
+            "torrents_dirs" | "torrents_dir" => {
+                for s in parse_toml_string_list(&val_buf) {
+                    cfg.torrents_dirs.push(resolve_rel(s));
+                }
+            }
+            "nostr_relays" | "nostr_relay" => {
+                cfg.nostr_relays.extend(parse_toml_string_list(&val_buf));
+            }
+            "dht_bootstrap" => {
+                cfg.dht_bootstrap.extend(parse_toml_string_list(&val_buf));
+            }
+            "recommend_invites" | "recommend_invite" => {
+                cfg.recommend_invites
+                    .extend(parse_toml_string_list(&val_buf));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(cfg)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let unescaped = inner
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace("\\n", "\n")
+            .replace("\\t", "\t");
+        if unescaped.trim().is_empty() {
+            None
+        } else {
+            Some(unescaped)
+        }
+    } else if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        if inner.trim().is_empty() {
+            None
+        } else {
+            Some(inner.to_owned())
+        }
+    } else {
+        Some(s.to_owned())
+    }
+}
+
+fn parse_toml_string_list(raw: &str) -> Vec<String> {
+    let s = raw.trim();
+    if !s.starts_with('[') {
+        return parse_toml_string(s).into_iter().collect();
+    }
+    let inner = s.trim_start_matches('[').trim_end_matches(']');
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => {
+                cur.push(ch);
+                escaped = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            ',' if !in_double && !in_single => {
+                if let Some(parsed) = parse_toml_string(&cur) {
+                    out.push(parsed);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if let Some(parsed) = parse_toml_string(&cur) {
+        out.push(parsed);
+    }
+    out
 }
 

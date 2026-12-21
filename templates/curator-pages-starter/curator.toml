@@ -1,0 +1,69 @@
+# ==============================================================================
+# Raivo Archive — Turnkey Curator Shard Configuration (`curator.toml`)
+# ==============================================================================
+# Edit the values below, commit your book list(s) under `catalog-sources/`,
+# and run either:
+#   • Locally: `curator-cli publish-shard --config curator.toml`
+#   • On GitHub Actions: push to `main` (see `.github/workflows/publish-my-shard.yml`)
+# ==============================================================================
+
+[curator]
+# Human-readable name displayed to readers inside Raivo Archive.
+name = "My Community Library Shard"
+
+# Short description shown in Discover, Curator Packs, and your static landing page.
+description = "Independent multilingual open-access and public-domain reading shard."
+
+# Optional collective or librarian name.
+maintainer = "Independent Librarian"
+
+# Optional URL/folder slug (derived automatically from `name` if omitted).
+# slug = "my-community-library"
+
+# Public static HTTPS or Tor `.onion` URL pointing to your hosted `catalog/` folder.
+# Leave commented out when using `.github/workflows/publish-my-shard.yml` (the workflow
+# automatically derives `https://<your-username>.github.io/<your-repo>/catalog`).
+# mirror_url = "https://your-username.github.io/my-curator-shard/catalog"
+
+# Ed25519 signing keypair file (auto-generated with 0600 permissions if absent).
+# NEVER commit your private key file to a public Git repository!
+# In GitHub Actions, store the file contents in the secret `RAIVO_CURATOR_KEY_JSON`.
+key = "curator.key.json"
+
+# Output folder where the zero-CDN static site (`index.html`, `.nojekyll`, `catalog/*`) is built.
+output_dir = "site"
+
+# Suggested trust priority (1..=100) when readers subscribe via your `raivo://` invite link.
+trust_priority = 65
+
+[sources]
+# Bibliographic CSV, TSV, JSON, NDJSON, Parquet, or magnet/swarm tracker files.
+catalog_files = [
+  "catalog-sources/books.sample.csv",
+]
+
+# Optional local folders of `.epub`, `.pdf`, `.fb2`, `.cbz`, `.djvu`, `.txt` files
+# OR full Calibre library directories (auto-detects `metadata.db`!).
+books_dirs = []
+
+# Optional folders containing `.torrent` files (extracts v1/v2 infohashes, trackers & web seeds).
+torrents_dirs = []
+
+[publish]
+# Package a 128 KiB piece-aligned hybrid BitTorrent v2 `catalog/shard.torrent` (recommended).
+build_torrent = true
+
+# Also build an air-gapped zstd-compressed SQLite FTS5 offline bundle (`offline_catalog.sqlite.zst`).
+build_offline_sqlite = false
+
+# Optional Nostr relays embedded in your signed manifest & `raivo://` invite link.
+nostr_relays = [
+  "wss://relay.ditto.pub",
+  "wss://relay.primal.net",
+]
+
+# Set to `true` to broadcast your signed manifest envelope live to `nostr_relays` on every publish.
+broadcast_nostr = false
+
+# Optional Web-of-Trust sibling curator `raivo://subscribe?...` invites you vouch for.
+recommend_invites = []

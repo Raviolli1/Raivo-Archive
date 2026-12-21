@@ -22,7 +22,8 @@ use reader_core::{
     CuratorSyncSummary, DownloadJob, DownloadRequest, NostrDirectoryRefreshReport,
     NostrIdentityView, NostrPublishReport, NostrRelayPreset, NostrRelaySubscription,
     OpdsCatalogPreset, OpdsCatalogView, PackImportReport, ParsedComicBook, ParsedEpubBook,
-    ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress, StorageLocationUpdate,
+    PublishPreview, PublishShardRequest, PublishShardResult, PublishedShardProfile, ReaderEngine,
+    ReaderSearchRequest, ReaderSettings, ReadingProgress, StorageLocationUpdate,
     SwarmTrackerImportReport, SwarmTrackerPreview, UpdateCheckResult, WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
@@ -649,6 +650,115 @@ async fn pick_books_storage_folder(
 fn open_books_folder(state: State<'_, AppState>) -> Result<(), String> {
     let dir = state.engine.effective_books_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    open_local_directory(&dir)
+}
+
+#[tauri::command]
+fn list_published_shards(state: State<'_, AppState>) -> Result<Vec<PublishedShardProfile>, String> {
+    Ok(state.engine.list_published_shards())
+}
+
+#[tauri::command]
+async fn preview_publish_shard(
+    state: State<'_, AppState>,
+    request: PublishShardRequest,
+) -> Result<PublishPreview, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .preview_publish_shard(&request)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn publish_curator_shard(
+    state: State<'_, AppState>,
+    request: PublishShardRequest,
+) -> Result<PublishShardResult, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .publish_curator_shard(request)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn pick_folder_path(
+    app: tauri::AppHandle,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let dialog_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Choose Folder")
+            .to_owned();
+        tauri::async_runtime::spawn_blocking(move || {
+            let picked = app
+                .dialog()
+                .file()
+                .set_title(&dialog_title)
+                .blocking_pick_folder();
+            Ok(picked.and_then(|fp| {
+                fp.into_path()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, title);
+        Err("Folder picker is only available on desktop platforms.".into())
+    }
+}
+
+#[tauri::command]
+async fn pick_catalog_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let picked = app
+                .dialog()
+                .file()
+                .set_title("Choose Catalog File (CSV, TSV, JSON, NDJSON, Parquet, Magnets)")
+                .add_filter(
+                    "Catalog Files",
+                    &["csv", "tsv", "json", "ndjson", "jsonl", "parquet", "txt"],
+                )
+                .blocking_pick_file();
+            Ok(picked.and_then(|fp| {
+                fp.into_path()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Err("File picker is only available on desktop platforms.".into())
+    }
+}
+
+#[tauri::command]
+fn open_local_folder(path: String) -> Result<(), String> {
+    let dir = PathBuf::from(path.trim());
+    if !dir.is_dir() {
+        return Err(format!("Folder '{}' does not exist.", dir.display()));
+    }
     open_local_directory(&dir)
 }
 
@@ -1673,6 +1783,12 @@ pub fn run() {
             set_books_storage_dir,
             pick_books_storage_folder,
             open_books_folder,
+            list_published_shards,
+            preview_publish_shard,
+            publish_curator_shard,
+            pick_folder_path,
+            pick_catalog_file,
+            open_local_folder,
             check_for_updates,
             install_latest_update,
             open_release_page,

@@ -31,6 +31,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.10.0" date="2026-12-21">
+      <description>
+        <p>Turnkey Curator Publishing ("Publish a Shard in 5 Minutes"): in-app Publish a Shard studio modal, Calibre/folder/CSV/JSON/Parquet/torrent ingestion, 1-command curator-cli publish-shard, and zero-code GitHub Pages starter kit.</p>
+      </description>
+    </release>
     <release version="0.9.0" date="2026-12-21">
       <description>
         <p>Work Detail Drawer, pagination, sorting, rich filters, native FB2/CBZ/TXT readers, and Linux/macOS/Windows releases.</p>

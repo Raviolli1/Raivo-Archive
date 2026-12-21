@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to create or update (e.g. v0.9.0)"
+        description: "Release tag to create or update (e.g. v0.10.0)"
         required: true
-        default: "v0.9.0"
+        default: "v0.10.0"
         type: string
       publish_release:
         description: "Publish all platform installers and unified SHA256SUMS.txt to GitHub Releases"
@@ -548,7 +548,8 @@ jobs:
             \`\`\`
 
           ### Highlights
-          - **Cross-Platform Desktop Releases**: Official GitHub Releases now ship native **Windows x64 (\`.msi\`)**, **macOS Apple Silicon & Intel (\`.dmg\`)**, and **Linux x86_64 (\`.AppImage\`, \`.deb\`, and sandboxed \`.flatpak\`)** installers verified by a single unified \`SHA256SUMS.txt\`.
+          - **Turnkey Curator Publishing — "Publish a Shard in 5 Minutes" (\`v0.10.0\`)**: Anyone can now become an independent, censorship-resistant Raivo Archive curator with zero servers or manual scripts—via the new in-app **Publish a Shard** studio modal (in **Sources** and **Library**), the 1-command \`curator-cli publish-shard\` CLI (with \`curator.toml\` config support), or the zero-code \`templates/curator-pages-starter/\` GitHub Pages starter kit (\$0/month). Mix and match **Calibre libraries (\`metadata.db\`)**, local book folders, bibliographic **CSV/TSV/JSON/NDJSON/Parquet** files, magnet/swarm lists, **\`.torrent\` folders**, and your local Raivo Library to compile a verified \`128 KiB\` \`multilingual_v1\` Tantivy shard + \`shard.torrent\` + optional offline SQLite FTS5 bundle, persist Ed25519 signing identities with automatic monotonic \`sequence\` increments, optionally seed local books as live Hot BitTorrent v2 swarms, and output a zero-CDN static site (\`index.html\`, \`curator-pack.json\`, 1-click \`raivo://subscribe?...\`, and \`library-pin\` command) for GitHub Pages, Cloudflare Pages, Netlify Drop, IPFS, or Tor Onion mirrors—fully localized across all 9 UI languages.
+          - **Cross-Platform Desktop Releases**: Official GitHub Releases ship native **Windows x64 (\`.msi\`)**, **macOS Apple Silicon & Intel (\`.dmg\`)**, and **Linux x86_64 (\`.AppImage\`, \`.deb\`, and sandboxed \`.flatpak\`)** installers verified by a single unified \`SHA256SUMS.txt\`.
           - **Work Detail Drawer, Pagination, Sorting, Rich Filters & International File Formats (\`v0.9.0\`)**: Click any Discover title or **Details** to open an RTL-safe **Work Detail Drawer** with a deterministic archival cover card, full bibliographic metadata, BitTorrent swarm / cold-slice details, 1-click copyable identifiers (ISBN-13, DOI, SHA-256, MD5, BT v2/v1, and synthesized \`magnet:?\` URI), vouching curators, and side-by-side editions/mirrors with 1-click download. Search supports 6 sort orders, expandable **More Filters** (normalized ISBN-13, DOI, Min/Max MB, P2P Swarms Only), removable active filter chips, and multi-page pagination (20/40/80 per page) with full Tantivy, Offline SQLite, OPDS, and Nostr parity. The built-in offline reader natively opens **EPUB**, **PDF**, **FictionBook (\`.fb2\` & \`.fb2.zip\` with Windows-1251 Cyrillic decoding and inline images)**, **Comic/Manga archives (\`.cbz\` with natural page sorting, zoom, prefetch, and saved page)**, and **plain text (\`.txt\`/\`.md\`)**—plus 1-click native **System Reader** handoff and KOReader OPDS Wi-Fi Sync MIME support for **\`.djvu\`**, **\`.mobi\`**, **\`.azw3\`**, and **\`.cbr\`**.
           - **Multilingual Analyzer Pipeline, Dynamic Language Facets & 9-Language UI Localization (\`v0.8.0\`)**: Script-aware \`multilingual_v1\` Tantivy & SQLite FTS5 analyzer supporting CJK overlapping bigrams, Latin NFD/NFC diacritic & ligature folding, Arabic/Cyrillic/Greek normalization, edit-distance-1 typo recovery, live fast-field **Dynamic Language & Format Facet** pills, and 9 built-in UI languages including **Arabic RTL**.
           - **Swarm Tracker Importer + \`BEP 9\` & Remote ZIP-Tail Harvester (\`v0.7.0\`)**: Import external swarm tracker exports (ATor JSON/NDJSON/CSV, Tor \`.onion\` feeds, magnets) directly in **Sources** or \`library-pin --swarm-tracker\`, and harvest remote \`BEP 9\` metadata + trailing ZIP Central Directories (\`<0.1%\` of multi-GB archives).
