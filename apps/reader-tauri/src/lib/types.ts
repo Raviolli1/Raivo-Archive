@@ -22,7 +22,7 @@ export interface CatalogDocument {
 
 export interface WorkMirrorSource {
   source_label: string;
-  source_kind: 'curator' | 'opds' | 'offline' | string;
+  source_kind: 'curator' | 'opds' | 'nostr' | 'offline' | string;
   format: string;
   filesize: number;
   file_sha256: string | null;
@@ -32,6 +32,8 @@ export interface WorkMirrorSource {
   oa_pdf_url: string | null;
   opds_entry_url: string | null;
   opds_catalog_id: string | null;
+  trackers?: string[];
+  nostr_event_id?: string | null;
 }
 
 export interface FederatedSearchHit {
@@ -169,6 +171,7 @@ export interface AppStatusSnapshot {
   cache: CacheSummary;
   subscribed_curators: number;
   subscribed_opds_catalogs?: number;
+  subscribed_nostr_relays?: number;
   active_downloads: number;
   wifi_sync: WifiSyncStatus | null;
 }
@@ -196,6 +199,58 @@ export interface OpdsCatalogPreset {
   description: string;
   requires_auth: boolean;
   already_added: boolean;
+}
+
+export interface NostrRelaySubscription {
+  id: string;
+  alias: string;
+  url: string;
+  enabled: boolean;
+  nip35_enabled: boolean;
+  directory_enabled: boolean;
+  supports_nip50: boolean;
+  books_only: boolean;
+  trust_priority: number;
+  last_checked_at: number | null;
+  last_error: string | null;
+}
+
+export interface NostrRelayPreset {
+  id: string;
+  alias: string;
+  url: string;
+  description: string;
+  supports_nip50: boolean;
+  already_added: boolean;
+}
+
+export interface NostrIdentityView {
+  pubkey_hex: string;
+  short_pubkey: string;
+}
+
+export interface NostrDirectoryCurator {
+  canonical_id: string;
+  invite: CuratorInvite;
+  announced_by_pubkeys: string[];
+  relays_seen_on: string[];
+  latest_created_at: number;
+  event_id: string;
+  already_subscribed: boolean;
+}
+
+export interface NostrDirectoryRefreshReport {
+  relays_queried: number;
+  relays_succeeded: number;
+  relays_failed: string[];
+  curators: NostrDirectoryCurator[];
+}
+
+export interface NostrPublishReport {
+  event_id: string;
+  publisher_pubkey: string;
+  accepted_relays: string[];
+  rejected_relays: string[];
 }
 
 export interface CuratorSubscription {

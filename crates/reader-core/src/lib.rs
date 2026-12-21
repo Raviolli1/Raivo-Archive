@@ -14,6 +14,7 @@ pub mod config;
 pub mod engine;
 pub mod epub;
 pub mod error;
+pub mod nostr;
 pub mod opds;
 pub mod seeder;
 pub mod updater;
@@ -30,6 +31,13 @@ pub use epub::{
 };
 pub use error::ReaderCoreError;
 pub use manifest::WorkMirrorSource;
+pub use nostr::{
+    builtin_nostr_relay_presets, discover_nostr_community_curators, parse_curator_directory_event,
+    parse_nip35_torrent_event, publish_book_to_nostr_nip35, publish_curator_to_nostr_directory,
+    NostrDirectoryCurator, NostrDirectoryRefreshReport, NostrIdentityView, NostrPublishReport,
+    NostrRelayPreset, NostrRelayStore, NostrRelaySubscription, NOSTR_DIRECTORY_KIND,
+    NOSTR_TORRENT_KIND,
+};
 pub use opds::{
     builtin_opds_presets, merge_multi_source_hits, OpdsCatalogPreset, OpdsCatalogStore,
     OpdsCatalogSubscription, OpdsCatalogView,

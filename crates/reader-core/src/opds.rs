@@ -1010,8 +1010,9 @@ pub fn expand_search_template(
     out
 }
 
-/// Merges search hits from Raivo Curators and external OPDS feeds into unified multi-source
-/// work cards deduplicated by `file_sha256` -> `isbn13` -> `doi` -> normalized `(title, author)`.
+/// Merges search hits from Raivo Curators, external OPDS feeds, and Nostr NIP-35 relays into
+/// unified multi-source work cards deduplicated by `file_sha256` -> `bt2` / `bt1` infohash ->
+/// `isbn13` -> `doi` -> normalized `(title, author)`.
 pub fn merge_multi_source_hits(
     hits: Vec<FederatedSearchHit>,
     limit: usize,
@@ -1022,13 +1023,16 @@ pub fn merge_multi_source_hits(
 
     for mut hit in hits {
         if hit.sources.is_empty() {
+            let inferred_kind = if hit.primary_shard_id.starts_with("opds:") {
+                "opds"
+            } else if hit.primary_shard_id.starts_with("nostr:") {
+                "nostr"
+            } else {
+                "curator"
+            };
             hit.sources.push(WorkMirrorSource::from_doc(
                 &hit.primary_curator,
-                if hit.primary_shard_id.starts_with("opds:") {
-                    "opds"
-                } else {
-                    "curator"
-                },
+                inferred_kind,
                 &hit.doc,
             ));
         }
@@ -1046,7 +1050,16 @@ pub fn merge_multi_source_hits(
                 }
             }
             for src in hit.sources {
-                if !entry.sources.iter().any(|existing| same_mirror(existing, &src)) {
+                if let Some(existing) = entry.sources.iter_mut().find(|existing| same_mirror(existing, &src)) {
+                    for tr in src.trackers {
+                        if !existing.trackers.iter().any(|t| t == &tr) {
+                            existing.trackers.push(tr);
+                        }
+                    }
+                    if existing.nostr_event_id.is_none() && src.nostr_event_id.is_some() {
+                        existing.nostr_event_id = src.nostr_event_id;
+                    }
+                } else {
                     entry.sources.push(src);
                 }
             }
@@ -1072,7 +1085,7 @@ pub fn merge_multi_source_hits(
                 enrich_merged_doc(&mut entry.doc, &hit.doc);
             }
 
-            // Register any newly discovered keys (e.g. an OPDS hit added an ISBN-13)
+            // Register any newly discovered keys (e.g. an OPDS hit added an ISBN-13 or Nostr added a BTIH)
             for k in canonical_work_match_keys(&entry.doc) {
                 index_by_key.entry(k).or_insert(pos);
             }
@@ -1101,7 +1114,8 @@ pub fn merge_multi_source_hits(
     merged.into_iter().skip(offset).take(limit).collect()
 }
 
-/// Computes canonical match keys used to deduplicate works across Raivo Curators & OPDS libraries.
+/// Computes canonical match keys used to deduplicate works across Raivo Curators, OPDS libraries,
+/// and Nostr NIP-35 torrent feeds.
 pub fn canonical_work_match_keys(doc: &CatalogDocument) -> Vec<String> {
     let mut keys = Vec::new();
     if let Some(sha) = doc
@@ -1111,6 +1125,36 @@ pub fn canonical_work_match_keys(doc: &CatalogDocument) -> Vec<String> {
         .filter(|s| !s.is_empty())
     {
         keys.push(format!("sha256:{}", sha.to_ascii_lowercase()));
+    }
+    if let Some(v2) = doc
+        .v2_infohash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = v2
+            .strip_prefix("urn:btmh:1220")
+            .or_else(|| v2.strip_prefix("btmh:1220"))
+            .unwrap_or(v2)
+            .to_ascii_lowercase();
+        if normalized.len() == 64 && normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+            keys.push(format!("bt2:{normalized}"));
+        }
+    }
+    if let Some(v1) = doc
+        .v1_infohash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = v1
+            .strip_prefix("urn:btih:")
+            .or_else(|| v1.strip_prefix("btih:"))
+            .unwrap_or(v1)
+            .to_ascii_lowercase();
+        if normalized.len() == 40 && normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+            keys.push(format!("bt1:{normalized}"));
+        }
     }
     if let Some(isbn) = doc
         .isbn13

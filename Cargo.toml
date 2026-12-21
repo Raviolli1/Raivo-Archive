@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license-file = "LICENSE"
 
@@ -46,8 +46,10 @@ ed25519-dalek = "2"
 flate2 = "1.0"
 getrandom = "0.3"
 hex = "0.4"
+k256 = { version = "0.13", default-features = false, features = ["schnorr", "std"] }
 lru = "0.19"
 md-5 = "0.10"
+native-tls = "0.2"
 parquet = { version = "54", default-features = false, features = ["arrow", "zstd"] }
 pkg-config = "0.3"
 rayon = "1.10"

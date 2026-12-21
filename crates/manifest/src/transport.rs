@@ -9,13 +9,14 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use libtorrent_bridge::LibtorrentSession;
+use native_tls::{TlsConnector, TlsStream};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -255,7 +256,7 @@ impl NostrManifestEvent {
     }
 }
 
-fn compute_nip01_event_id(
+pub(crate) fn compute_nip01_event_id(
     pubkey: &str,
     created_at: u64,
     kind: u32,
@@ -1050,6 +1051,41 @@ impl ParsedUrl {
     }
 }
 
+fn connect_tcp_with_timeout(
+    addr_spec: &str,
+    timeout: Duration,
+) -> Result<TcpStream, ManifestError> {
+    let addrs: Vec<_> = addr_spec
+        .to_socket_addrs()
+        .map_err(|e| ManifestError::Transport {
+            transport: addr_spec.to_owned(),
+            message: format!("DNS/address resolution failed: {e}"),
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ManifestError::Transport {
+            transport: addr_spec.to_owned(),
+            message: "host resolved to zero socket addresses".into(),
+        });
+    }
+    let mut last_err = None;
+    for sa in addrs {
+        match TcpStream::connect_timeout(&sa, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(ManifestError::Transport {
+        transport: addr_spec.to_owned(),
+        message: format!(
+            "TCP connect failed: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unreachable".into())
+        ),
+    })
+}
+
 /// Opens a TCP connection either directly or via an RFC 1928 `SOCKS5h` proxy (`ATYP = 0x03`,
 /// remote hostname resolution so `.onion` addresses never touch local DNS).
 fn open_tcp_or_socks5h(
@@ -1060,21 +1096,18 @@ fn open_tcp_or_socks5h(
 ) -> Result<TcpStream, ManifestError> {
     match socks5_proxy {
         None => {
-            let stream = TcpStream::connect((target_host, target_port)).map_err(|e| {
-                ManifestError::Transport {
-                    transport: format!("{target_host}:{target_port}"),
-                    message: format!("TCP connect failed: {e}"),
-                }
-            })?;
+            let addr_spec = format!("{target_host}:{target_port}");
+            let stream = connect_tcp_with_timeout(&addr_spec, timeout)?;
             stream.set_read_timeout(Some(timeout))?;
             stream.set_write_timeout(Some(timeout))?;
             Ok(stream)
         }
         Some(proxy_addr) => {
-            let mut stream = TcpStream::connect(proxy_addr).map_err(|e| ManifestError::Transport {
-                transport: format!("socks5h://{proxy_addr}"),
-                message: format!("failed to connect to SOCKS5h proxy: {e}"),
-            })?;
+            let mut stream =
+                connect_tcp_with_timeout(proxy_addr, timeout).map_err(|e| ManifestError::Transport {
+                    transport: format!("socks5h://{proxy_addr}"),
+                    message: format!("failed to connect to SOCKS5h proxy: {e}"),
+                })?;
             stream.set_read_timeout(Some(timeout))?;
             stream.set_write_timeout(Some(timeout))?;
 
@@ -1236,38 +1269,96 @@ fn read_http_response_body(stream: &mut TcpStream, label: &str) -> Result<Vec<u8
     Ok(body)
 }
 
-/// Minimal, strict RFC 6455 WebSocket client (`ws://`) for Nostr relay communication.
-struct WsClient {
-    reader: BufReader<TcpStream>,
+enum WsStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl Read for WsStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for WsStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// Minimal, strict RFC 6455 WebSocket client (`ws://` and `wss://`, direct or via `SOCKS5h`)
+/// for Nostr relay communication, including fragmented message reassembly.
+pub(crate) struct WsClient {
+    reader: BufReader<WsStream>,
     url: String,
 }
 
 impl WsClient {
-    fn connect(
+    pub(crate) fn connect(
         url: &str,
         socks5_proxy: Option<&str>,
         timeout: Duration,
     ) -> Result<Self, ManifestError> {
-        let parsed = ParsedUrl::parse(url, "ws")?;
+        let trimmed = url.trim();
+        let (use_tls, parsed) = if trimmed.starts_with("wss://") {
+            (true, ParsedUrl::parse(trimmed, "wss")?)
+        } else if trimmed.starts_with("ws://") {
+            (false, ParsedUrl::parse(trimmed, "ws")?)
+        } else {
+            return Err(ManifestError::Transport {
+                transport: trimmed.to_owned(),
+                message: "expected 'ws://' or 'wss://' URL scheme".into(),
+            });
+        };
         if parsed.host.ends_with(".onion") && socks5_proxy.is_none() {
             return Err(ManifestError::Transport {
-                transport: url.to_owned(),
+                transport: trimmed.to_owned(),
                 message: "refusing to connect to .onion WebSocket without SOCKS5h proxy".into(),
             });
         }
-        let mut stream = open_tcp_or_socks5h(&parsed.host, parsed.port, socks5_proxy, timeout)?;
+        let tcp = open_tcp_or_socks5h(&parsed.host, parsed.port, socks5_proxy, timeout)?;
+        let mut stream = if use_tls {
+            let connector = TlsConnector::new().map_err(|e| ManifestError::Transport {
+                transport: trimmed.to_owned(),
+                message: format!("TLS initialization failed: {e}"),
+            })?;
+            let tls_host = parsed.host.trim_start_matches('[').trim_end_matches(']');
+            let tls = connector
+                .connect(tls_host, tcp)
+                .map_err(|e| ManifestError::Transport {
+                    transport: trimmed.to_owned(),
+                    message: format!("TLS handshake failed: {e}"),
+                })?;
+            WsStream::Tls(Box::new(tls))
+        } else {
+            WsStream::Plain(tcp)
+        };
 
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| ManifestError::Rng(e.to_string()))?;
         let ws_key = base64::engine::general_purpose::STANDARD.encode(nonce);
 
-        let host_header = if parsed.port == 80 {
+        let default_port = if use_tls { 443 } else { 80 };
+        let host_header = if parsed.port == default_port {
             parsed.host.clone()
         } else {
             format!("{}:{}", parsed.host, parsed.port)
         };
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RaivoArchive/0.6\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
             parsed.path, host_header, ws_key
         );
         stream.write_all(req.as_bytes())?;
@@ -1278,7 +1369,7 @@ impl WsClient {
         reader.read_line(&mut status)?;
         if !status.contains(" 101 ") {
             return Err(ManifestError::Transport {
-                transport: url.to_owned(),
+                transport: trimmed.to_owned(),
                 message: format!("WebSocket upgrade failed: {}", status.trim()),
             });
         }
@@ -1300,22 +1391,22 @@ impl WsClient {
         let expected_accept = compute_ws_accept(&ws_key);
         if accept_header.as_deref() != Some(expected_accept.as_str()) {
             return Err(ManifestError::Transport {
-                transport: url.to_owned(),
+                transport: trimmed.to_owned(),
                 message: "invalid Sec-WebSocket-Accept digest from relay".into(),
             });
         }
 
         Ok(Self {
             reader,
-            url: url.to_owned(),
+            url: trimmed.to_owned(),
         })
     }
 
-    fn send_text(&mut self, payload: &str) -> Result<(), ManifestError> {
+    pub(crate) fn send_text(&mut self, payload: &str) -> Result<(), ManifestError> {
         self.send_frame(0x1, payload.as_bytes())
     }
 
-    fn send_close(&mut self) -> Result<(), ManifestError> {
+    pub(crate) fn send_close(&mut self) -> Result<(), ManifestError> {
         self.send_frame(0x8, &[])
     }
 
@@ -1346,7 +1437,9 @@ impl WsClient {
         Ok(())
     }
 
-    fn read_text(&mut self) -> Result<Option<String>, ManifestError> {
+    pub(crate) fn read_text(&mut self) -> Result<Option<String>, ManifestError> {
+        let mut assembled: Vec<u8> = Vec::new();
+        let mut in_text_fragment = false;
         loop {
             let mut h2 = [0u8; 2];
             match self.reader.read_exact(&mut h2) {
@@ -1354,6 +1447,7 @@ impl WsClient {
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
                 Err(e) => return Err(ManifestError::Io(e)),
             }
+            let fin = (h2[0] & 0x80) != 0;
             let opcode = h2[0] & 0x0f;
             let masked = (h2[1] & 0x80) != 0;
             let len_code = h2[1] & 0x7f;
@@ -1371,7 +1465,9 @@ impl WsClient {
                 }
                 _ => unreachable!(),
             };
-            if payload_len > MAX_MANIFEST_DOWNLOAD_BYTES {
+            if payload_len > MAX_MANIFEST_DOWNLOAD_BYTES
+                || assembled.len().saturating_add(payload_len) > MAX_MANIFEST_DOWNLOAD_BYTES
+            {
                 return Err(ManifestError::Transport {
                     transport: self.url.clone(),
                     message: "WebSocket frame exceeds maximum allowed size".into(),
@@ -1394,15 +1490,33 @@ impl WsClient {
 
             match opcode {
                 0x1 => {
-                    let text = String::from_utf8(payload).map_err(|e| ManifestError::Transport {
-                        transport: self.url.clone(),
-                        message: format!("non-UTF-8 WebSocket text frame: {e}"),
-                    })?;
-                    return Ok(Some(text));
+                    if fin {
+                        let text = String::from_utf8(payload).map_err(|e| ManifestError::Transport {
+                            transport: self.url.clone(),
+                            message: format!("non-UTF-8 WebSocket text frame: {e}"),
+                        })?;
+                        return Ok(Some(text));
+                    } else {
+                        assembled.clear();
+                        assembled.extend_from_slice(&payload);
+                        in_text_fragment = true;
+                    }
+                }
+                0x0 if in_text_fragment => {
+                    assembled.extend_from_slice(&payload);
+                    if fin {
+                        let text = String::from_utf8(std::mem::take(&mut assembled)).map_err(
+                            |e| ManifestError::Transport {
+                                transport: self.url.clone(),
+                                message: format!("non-UTF-8 fragmented WebSocket text frame: {e}"),
+                            },
+                        )?;
+                        return Ok(Some(text));
+                    }
                 }
                 0x8 => return Ok(None), // Close
                 0x9 => {
-                    // Ping -> reply with Pong
+                    // Ping -> reply with Pong (allowed mid-fragmentation per RFC 6455)
                     self.send_frame(0xA, &payload)?;
                 }
                 _ => continue,

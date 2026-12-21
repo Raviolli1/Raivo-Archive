@@ -6,7 +6,7 @@
 //! - Phase 6: 10 GiB rolling cache + gentle upload-capped Hot seeder, native EPUB/PDF reader,
 //!   and KOReader/OPDS local Wi-Fi Sync server.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -37,6 +37,12 @@ use tracing::{info, warn};
 use crate::config::ReaderSettings;
 use crate::epub::{parse_epub_file, ParsedEpubBook};
 use crate::error::ReaderCoreError;
+use crate::nostr::{
+    builtin_nostr_relay_presets, discover_nostr_community_curators, make_nostr_relay_subscription,
+    probe_nostr_relay, publish_book_to_nostr_nip35, publish_curator_to_nostr_directory,
+    search_nostr_nip35_relay, NostrDirectoryRefreshReport, NostrIdentityStore, NostrIdentityView,
+    NostrPublishReport, NostrRelayPreset, NostrRelayStore, NostrRelaySubscription,
+};
 use crate::opds::{
     builtin_opds_presets, make_opds_subscription, merge_multi_source_hits, probe_opds_catalog,
     resolve_opds_acquisition_url, search_opds_catalog, OpdsCatalogPreset, OpdsCatalogStore,
@@ -107,6 +113,8 @@ pub struct AppStatusSnapshot {
     pub subscribed_curators: usize,
     #[serde(default)]
     pub subscribed_opds_catalogs: usize,
+    #[serde(default)]
+    pub subscribed_nostr_relays: usize,
     pub active_downloads: usize,
     pub wifi_sync: Option<WifiSyncStatus>,
 }
@@ -123,7 +131,7 @@ pub struct ReaderSearchRequest {
     pub is_stem: Option<bool>,
     pub year_min: Option<i64>,
     pub year_max: Option<i64>,
-    /// Optional alias filter to restrict search to one subscribed curator or OPDS library.
+    /// Optional alias filter to restrict search to one subscribed curator, OPDS library, or Nostr relay.
     pub curator_alias: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -181,24 +189,27 @@ pub struct DownloadRequest {
     /// Optional local path to a legacy v1 `.torrent` for Cold-tier piece slicing.
     #[serde(default)]
     pub cold_torrent_path: Option<PathBuf>,
-    /// Optional additional merged mirrors (curators & external OPDS feeds) tried automatically if primary tiers fail.
+    /// Optional additional merged mirrors (curators, OPDS feeds & Nostr NIP-35 torrents) tried automatically if primary tiers fail.
     #[serde(default)]
     pub fallback_sources: Vec<WorkMirrorSource>,
 }
 
 /// Thread-safe native library engine managing search, downloads, rolling Hot-tier seeding,
-/// reading state, and KOReader Wi-Fi Sync.
+/// reading state, Nostr Directory / NIP-35 feeds, and KOReader Wi-Fi Sync.
 pub struct ReaderEngine {
     data_dir: PathBuf,
     settings_path: PathBuf,
     subs_path: PathBuf,
     opds_path: PathBuf,
+    nostr_relays_path: PathBuf,
+    nostr_identity_path: PathBuf,
     watermarks_path: PathBuf,
     settings: Mutex<ReaderSettings>,
     session: Mutex<Arc<LibtorrentSession>>,
     cache: Mutex<RollingCacheManager>,
     subscriptions: Mutex<CuratorSubscriptionStore>,
     opds_catalogs: Mutex<OpdsCatalogStore>,
+    nostr_relays: Mutex<NostrRelayStore>,
     shard_cache: Mutex<HashMap<String, CachedCuratorSearcher>>,
     wifi_sync: Mutex<Option<WifiSyncServer>>,
     downloads: Arc<Mutex<HashMap<String, DownloadJob>>>,
@@ -212,6 +223,8 @@ impl ReaderEngine {
         let settings_path = data_dir.join("reader_settings.json");
         let subs_path = data_dir.join("subscriptions.json");
         let opds_path = data_dir.join("opds_catalogs.json");
+        let nostr_relays_path = data_dir.join("nostr_relays.json");
+        let nostr_identity_path = data_dir.join("nostr_identity.json");
         let watermarks_path = data_dir.join("watermarks.json");
 
         let fallback = if loopback_mode {
@@ -233,18 +246,22 @@ impl ReaderEngine {
 
         let subscriptions = CuratorSubscriptionStore::load_or_default(&subs_path)?;
         let opds_catalogs = OpdsCatalogStore::load_or_default(&opds_path)?;
+        let nostr_relays = NostrRelayStore::load_or_default(&nostr_relays_path)?;
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             settings_path,
             subs_path,
             opds_path,
+            nostr_relays_path,
+            nostr_identity_path,
             watermarks_path,
             settings: Mutex::new(settings),
             session: Mutex::new(session),
             cache: Mutex::new(cache),
             subscriptions: Mutex::new(subscriptions),
             opds_catalogs: Mutex::new(opds_catalogs),
+            nostr_relays: Mutex::new(nostr_relays),
             shard_cache: Mutex::new(HashMap::new()),
             wifi_sync: Mutex::new(None),
             downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -289,6 +306,14 @@ impl ReaderEngine {
             .iter()
             .filter(|c| c.enabled)
             .count();
+        let subscribed_nostr_relays = self
+            .nostr_relays
+            .lock()
+            .unwrap()
+            .relays
+            .iter()
+            .filter(|r| r.enabled)
+            .count();
         let active_downloads = self
             .downloads
             .lock()
@@ -323,6 +348,7 @@ impl ReaderEngine {
             cache: cache_summary,
             subscribed_curators,
             subscribed_opds_catalogs,
+            subscribed_nostr_relays,
             active_downloads,
             wifi_sync,
         }
@@ -440,6 +466,210 @@ impl ReaderEngine {
         store.remove(id_or_alias);
         store.save_atomic(&self.opds_path)?;
         Ok(store.views())
+    }
+
+    pub fn list_nostr_relays(&self) -> Vec<NostrRelaySubscription> {
+        self.nostr_relays.lock().unwrap().relays.clone()
+    }
+
+    pub fn list_nostr_relay_presets(&self) -> Vec<NostrRelayPreset> {
+        let store = self.nostr_relays.lock().unwrap();
+        builtin_nostr_relay_presets(&store)
+    }
+
+    /// Returns the public view of the local Nostr publisher identity (generating one lazily if needed).
+    pub fn nostr_identity(&self) -> Result<NostrIdentityView, ReaderCoreError> {
+        let id = NostrIdentityStore::load_or_generate(&self.nostr_identity_path)?;
+        Ok(id.view())
+    }
+
+    /// Probes (via NIP-11 / WebSocket) and subscribes to a Nostr relay (`wss://`, `ws://`, or `.onion` over `SOCKS5h`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_nostr_relay(
+        &self,
+        id: Option<String>,
+        alias: Option<String>,
+        url: String,
+        nip35_enabled: bool,
+        directory_enabled: bool,
+        books_only: bool,
+        supports_nip50_hint: Option<bool>,
+    ) -> Result<Vec<NostrRelaySubscription>, ReaderCoreError> {
+        let trimmed_url = url.trim().to_owned();
+        if !trimmed_url.starts_with("wss://") && !trimmed_url.starts_with("ws://") {
+            return Err(ReaderCoreError::InvalidRequest(
+                "Nostr relay URL must start with wss:// or ws://".into(),
+            ));
+        }
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+
+        let (detected_name, detected_nip50) = match probe_nostr_relay(
+            &trimmed_url,
+            socks5_proxy.as_deref(),
+            Duration::from_secs(8),
+        ) {
+            Ok(probed) => (
+                probed.detected_name,
+                probed.supports_nip50 || supports_nip50_hint.unwrap_or(false),
+            ),
+            Err(err) => {
+                // Allow curated presets to be saved even if temporarily unreachable
+                if id.is_some() {
+                    warn!(url = %trimmed_url, %err, "Nostr relay probe failed for preset; saving with hint");
+                    (None, supports_nip50_hint.unwrap_or(false))
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        let final_alias = alias
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty())
+            .or(detected_name)
+            .unwrap_or_else(|| {
+                trimmed_url
+                    .trim_start_matches("wss://")
+                    .trim_start_matches("ws://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("Nostr Relay")
+                    .to_owned()
+            });
+
+        let sub = make_nostr_relay_subscription(
+            id,
+            final_alias,
+            trimmed_url,
+            nip35_enabled,
+            directory_enabled,
+            detected_nip50,
+            books_only,
+        );
+
+        let mut store = self.nostr_relays.lock().unwrap();
+        store.upsert(sub);
+        store.save_atomic(&self.nostr_relays_path)?;
+        Ok(store.relays.clone())
+    }
+
+    pub fn update_nostr_relay(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+        nip35_enabled: Option<bool>,
+        directory_enabled: Option<bool>,
+        books_only: Option<bool>,
+    ) -> Result<Vec<NostrRelaySubscription>, ReaderCoreError> {
+        let mut store = self.nostr_relays.lock().unwrap();
+        if !store.update_options(id, enabled, nip35_enabled, directory_enabled, books_only) {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "Nostr relay '{id}' not found"
+            )));
+        }
+        store.save_atomic(&self.nostr_relays_path)?;
+        Ok(store.relays.clone())
+    }
+
+    pub fn remove_nostr_relay(
+        &self,
+        id_or_url: &str,
+    ) -> Result<Vec<NostrRelaySubscription>, ReaderCoreError> {
+        let mut store = self.nostr_relays.lock().unwrap();
+        store.remove(id_or_url);
+        store.save_atomic(&self.nostr_relays_path)?;
+        Ok(store.relays.clone())
+    }
+
+    /// Queries all enabled Nostr directory relays for community-announced Raivo Curators (`kind: 30078`).
+    pub fn discover_nostr_directory_curators(
+        &self,
+    ) -> Result<NostrDirectoryRefreshReport, ReaderCoreError> {
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+        let relays = self.nostr_relays.lock().unwrap().relays.clone();
+        let subscribed_ids: HashSet<String> = self
+            .subscriptions
+            .lock()
+            .unwrap()
+            .subscriptions
+            .iter()
+            .filter_map(|s| s.curator_id().ok())
+            .collect();
+        Ok(discover_nostr_community_curators(
+            &relays,
+            &subscribed_ids,
+            socks5_proxy.as_deref(),
+            Duration::from_secs(7),
+        ))
+    }
+
+    /// Publishes one of the user's subscribed Raivo Curators to all enabled Nostr directory relays (`kind: 30078`).
+    pub fn publish_curator_to_nostr(
+        &self,
+        alias_or_id: &str,
+        description_override: Option<String>,
+    ) -> Result<NostrPublishReport, ReaderCoreError> {
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+        let mut invite = {
+            let store = self.subscriptions.lock().unwrap();
+            let sub = store
+                .subscriptions
+                .iter()
+                .find(|s| {
+                    s.alias == alias_or_id
+                        || s.curator_id()
+                            .map(|id| id == alias_or_id)
+                            .unwrap_or(false)
+                })
+                .ok_or_else(|| {
+                    ReaderCoreError::InvalidRequest(format!(
+                        "subscribed curator '{alias_or_id}' not found"
+                    ))
+                })?;
+            CuratorInvite::from_subscription(sub)?
+        };
+        if let Some(desc) = description_override.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            invite.description = Some(desc);
+        }
+        let identity = NostrIdentityStore::load_or_generate(&self.nostr_identity_path)?;
+        let sk = identity.secret_key_bytes()?;
+        let relays = self.nostr_relays.lock().unwrap().relays.clone();
+        publish_curator_to_nostr_directory(
+            &sk,
+            &invite,
+            &relays,
+            socks5_proxy.as_deref(),
+            Duration::from_secs(8),
+        )
+    }
+
+    /// Publishes a locally cached Hot BitTorrent v2 book as a signed NIP-35 (`kind: 2003`) event
+    /// to all enabled Nostr NIP-35 relays so other peers can discover and swarm-download it.
+    pub fn publish_book_to_nostr(
+        &self,
+        file_sha256: &str,
+    ) -> Result<NostrPublishReport, ReaderCoreError> {
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+        let book = self
+            .cache
+            .lock()
+            .unwrap()
+            .get(file_sha256)
+            .cloned()
+            .ok_or_else(|| {
+                ReaderCoreError::BookNotFound(format!("book '{file_sha256}' not found in local shelf"))
+            })?;
+        let identity = NostrIdentityStore::load_or_generate(&self.nostr_identity_path)?;
+        let sk = identity.secret_key_bytes()?;
+        let relays = self.nostr_relays.lock().unwrap().relays.clone();
+        publish_book_to_nostr_nip35(
+            &sk,
+            &book,
+            &[],
+            &relays,
+            socks5_proxy.as_deref(),
+            Duration::from_secs(8),
+        )
     }
 
     /// Updates rolling cache budget, upload rate cap, background seeding toggle, storage dir, or privacy mode.
@@ -1038,6 +1268,21 @@ impl ReaderEngine {
             .cloned()
             .collect();
 
+        // Collect enabled Nostr relays with NIP-35 search active matching the optional source filter
+        let enabled_nostr: Vec<_> = self
+            .nostr_relays
+            .lock()
+            .unwrap()
+            .relays
+            .iter()
+            .filter(|r| r.enabled && r.nip35_enabled)
+            .filter(|r| match req.curator_alias.as_deref() {
+                Some(only) if !only.is_empty() => r.alias == only || r.id == only,
+                _ => true,
+            })
+            .cloned()
+            .collect();
+
         let has_active_query = !query.text.trim().is_empty()
             || query.isbn13.as_deref().is_some_and(|s| !s.trim().is_empty())
             || query.doi.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -1058,59 +1303,123 @@ impl ReaderEngine {
             combined_hits.extend(resp.hits);
         }
 
-        // Query external OPDS catalogs in parallel (honoring SOCKS5h; skipped fail-closed under I2P SAM)
-        if !enabled_opds.is_empty() && (has_active_query || fed.curator_count() == 0) {
+        // Query external OPDS catalogs AND Nostr NIP-35 relays in parallel
+        // (honoring SOCKS5h; skipped fail-closed under I2P SAM)
+        let should_query_remote =
+            (!enabled_opds.is_empty() || !enabled_nostr.is_empty())
+                && (has_active_query || fed.curator_count() == 0);
+        if should_query_remote {
             if let Ok(socks5_proxy) = self.resolve_http_proxy_policy() {
-                let opds_results: Vec<(String, Result<Vec<FederatedSearchHit>, ReaderCoreError>)> =
+                type RemoteSourceHits =
+                    Vec<(String, Result<Vec<FederatedSearchHit>, ReaderCoreError>)>;
+                let (opds_results, nostr_results): (RemoteSourceHits, RemoteSourceHits) =
                     std::thread::scope(|scope| {
-                        let handles: Vec<_> = enabled_opds
-                            .iter()
-                            .map(|cat| {
-                                let q = query.clone();
-                                let proxy = socks5_proxy.clone();
-                                scope.spawn(move || {
-                                    let res = search_opds_catalog(
-                                        cat,
-                                        &q,
-                                        proxy.as_deref(),
-                                        Duration::from_secs(6),
-                                    );
-                                    (cat.id.clone(), res)
-                                })
+                    let opds_handles: Vec<_> = enabled_opds
+                        .iter()
+                        .map(|cat| {
+                            let q = query.clone();
+                            let proxy = socks5_proxy.clone();
+                            scope.spawn(move || {
+                                let res = search_opds_catalog(
+                                    cat,
+                                    &q,
+                                    proxy.as_deref(),
+                                    Duration::from_secs(6),
+                                );
+                                (cat.id.clone(), res)
                             })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .filter_map(|h| h.join().ok())
-                            .collect()
-                    });
+                        })
+                        .collect();
 
-                let mut store = self.opds_catalogs.lock().unwrap();
-                let mut store_dirty = false;
-                for (cat_id, res) in opds_results {
-                    sources_queried += 1;
-                    match res {
-                        Ok(hits) => {
-                            total_candidates += hits.len();
-                            combined_hits.extend(hits);
-                            if let Some(c) = store.find_mut(&cat_id) {
-                                if c.last_error.is_some() {
-                                    c.last_error = None;
+                    let nostr_handles: Vec<_> = enabled_nostr
+                        .iter()
+                        .map(|relay| {
+                            let q = query.clone();
+                            let proxy = socks5_proxy.clone();
+                            scope.spawn(move || {
+                                let res = search_nostr_nip35_relay(
+                                    relay,
+                                    &q,
+                                    proxy.as_deref(),
+                                    Duration::from_secs(6),
+                                );
+                                (relay.id.clone(), res)
+                            })
+                        })
+                        .collect();
+
+                    let opds_out = opds_handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect();
+                    let nostr_out = nostr_handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect();
+                    (opds_out, nostr_out)
+                });
+
+                if !opds_results.is_empty() {
+                    let mut store = self.opds_catalogs.lock().unwrap();
+                    let mut store_dirty = false;
+                    for (cat_id, res) in opds_results {
+                        sources_queried += 1;
+                        match res {
+                            Ok(hits) => {
+                                total_candidates += hits.len();
+                                combined_hits.extend(hits);
+                                if let Some(c) = store.find_mut(&cat_id) {
+                                    if c.last_error.is_some() {
+                                        c.last_error = None;
+                                        store_dirty = true;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!(opds_id = %cat_id, %err, "OPDS catalog query failed; continuing");
+                                if let Some(c) = store.find_mut(&cat_id) {
+                                    c.last_error = Some(err.to_string());
                                     store_dirty = true;
                                 }
                             }
                         }
-                        Err(err) => {
-                            warn!(opds_id = %cat_id, %err, "OPDS catalog query failed; continuing");
-                            if let Some(c) = store.find_mut(&cat_id) {
-                                c.last_error = Some(err.to_string());
-                                store_dirty = true;
+                    }
+                    if store_dirty {
+                        let _ = store.save_atomic(&self.opds_path);
+                    }
+                }
+
+                if !nostr_results.is_empty() {
+                    let mut store = self.nostr_relays.lock().unwrap();
+                    let mut store_dirty = false;
+                    let checked_at = now_unix_secs();
+                    for (relay_id, res) in nostr_results {
+                        sources_queried += 1;
+                        match res {
+                            Ok(hits) => {
+                                total_candidates += hits.len();
+                                combined_hits.extend(hits);
+                                if let Some(r) = store.find_mut(&relay_id) {
+                                    r.last_checked_at = Some(checked_at);
+                                    if r.last_error.is_some() {
+                                        r.last_error = None;
+                                        store_dirty = true;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!(relay_id = %relay_id, %err, "Nostr NIP-35 relay query failed; continuing");
+                                if let Some(r) = store.find_mut(&relay_id) {
+                                    r.last_checked_at = Some(checked_at);
+                                    r.last_error = Some(err.to_string());
+                                    store_dirty = true;
+                                }
                             }
                         }
                     }
-                }
-                if store_dirty {
-                    let _ = store.save_atomic(&self.opds_path);
+                    if store_dirty {
+                        let _ = store.save_atomic(&self.nostr_relays_path);
+                    }
                 }
             }
         }
@@ -1492,7 +1801,13 @@ impl ReaderEngine {
 
         // Tier 2: Live BitTorrent v2 Magnet over Mainline DHT (when `v2_infohash` is present)
         if let Some(ref v2_hash) = req.doc.v2_infohash {
-            if let Some(magnet) = build_v2_magnet_uri(v2_hash, req.doc.oa_pdf_url.as_deref()) {
+            let matching_v2_trackers = collect_matching_trackers(&req.fallback_sources, Some(v2_hash), None);
+            let is_nostr_v2 = req.fallback_sources.iter().any(|m| {
+                m.source_kind == "nostr" && m.v2_infohash.as_deref() == Some(v2_hash.as_str())
+            });
+            if let Some(magnet) =
+                build_v2_magnet_uri(v2_hash, req.doc.oa_pdf_url.as_deref(), &matching_v2_trackers)
+            {
                 let has_fallback = req.doc.retrieval_json.is_some()
                     || req.doc.v1_infohash.is_some()
                     || req.doc.oa_pdf_url.is_some();
@@ -1515,7 +1830,14 @@ impl ReaderEngine {
                     &format!("{}-v2", job.job_id),
                     timeout,
                 ) {
-                    Ok(bytes) => return Ok((bytes, "hot-v2-magnet".to_owned())),
+                    Ok(bytes) => {
+                        let tier = if is_nostr_v2 {
+                            "nostr-bt-promoted"
+                        } else {
+                            "hot-v2-magnet"
+                        };
+                        return Ok((bytes, tier.to_owned()));
+                    }
                     Err(err) => {
                         warn!(%err, "Hot v2 magnet transfer failed; trying fallbacks");
                         errors.push(format!("hot-v2-magnet: {err}"));
@@ -1575,7 +1897,13 @@ impl ReaderEngine {
 
         // Tier 4: Existing Legacy BitTorrent v1 Magnet over Mainline DHT (auto-promoted to Hot v2!)
         if let Some(ref v1_hash) = req.doc.v1_infohash {
-            if let Some(magnet) = build_v1_magnet_uri(v1_hash, req.doc.oa_pdf_url.as_deref()) {
+            let matching_v1_trackers = collect_matching_trackers(&req.fallback_sources, None, Some(v1_hash));
+            let is_nostr_v1 = req.fallback_sources.iter().any(|m| {
+                m.source_kind == "nostr" && m.v1_infohash.as_deref() == Some(v1_hash.as_str())
+            });
+            if let Some(magnet) =
+                build_v1_magnet_uri(v1_hash, req.doc.oa_pdf_url.as_deref(), &matching_v1_trackers)
+            {
                 let has_fallback = req.doc.oa_pdf_url.is_some();
                 let timeout = if has_fallback {
                     Duration::from_secs(15)
@@ -1598,7 +1926,14 @@ impl ReaderEngine {
                     &format!("{}-v1", job.job_id),
                     timeout,
                 ) {
-                    Ok(bytes) => return Ok((bytes, "legacy-v1-magnet".to_owned())),
+                    Ok(bytes) => {
+                        let tier = if is_nostr_v1 {
+                            "nostr-bt-promoted"
+                        } else {
+                            "legacy-v1-magnet"
+                        };
+                        return Ok((bytes, tier.to_owned()));
+                    }
                     Err(err) => {
                         warn!(%err, "Legacy v1 magnet transfer failed; trying fallbacks");
                         errors.push(format!("legacy-v1-magnet: {err}"));
@@ -1647,7 +1982,7 @@ impl ReaderEngine {
             }
         }
 
-        // Tier 6: Multi-Source Mirror Cascade (alternate curators & external OPDS 1.2/2.0 mirrors,
+        // Tier 6: Multi-Source Mirror Cascade (alternate curators, Nostr NIP-35 torrents & external OPDS 1.2/2.0 mirrors,
         // including 1-hop OPDS entry link resolution such as Project Gutenberg `/ebooks/<id>.opds`).
         let mut all_peers = hot_peers;
         all_peers.extend(cold_peers);
@@ -1665,7 +2000,9 @@ impl ReaderEngine {
             // 6a. Alternate BitTorrent v2 magnet
             if let Some(ref v2h) = mirror.v2_infohash {
                 if req.doc.v2_infohash.as_deref() != Some(v2h.as_str()) {
-                    if let Some(magnet) = build_v2_magnet_uri(v2h, mirror.oa_pdf_url.as_deref()) {
+                    if let Some(magnet) =
+                        build_v2_magnet_uri(v2h, mirror.oa_pdf_url.as_deref(), &mirror.trackers)
+                    {
                         job.state = DownloadState::FetchingMagnet;
                         job.progress_percent = 70.0;
                         job.updated_at = now_unix_secs();
@@ -1678,7 +2015,14 @@ impl ReaderEngine {
                             &format!("{}-fb-v2-{idx}", job.job_id),
                             Duration::from_secs(12),
                         ) {
-                            Ok(bytes) => return Ok((bytes, "hot-v2-magnet".to_owned())),
+                            Ok(bytes) => {
+                                let tier = if mirror.source_kind == "nostr" {
+                                    "nostr-bt-promoted"
+                                } else {
+                                    "hot-v2-magnet"
+                                };
+                                return Ok((bytes, tier.to_owned()));
+                            }
                             Err(err) => errors.push(format!("mirror({})-v2: {err}", mirror.source_label)),
                         }
                     }
@@ -1688,7 +2032,9 @@ impl ReaderEngine {
             // 6b. Alternate Legacy BitTorrent v1 magnet
             if let Some(ref v1h) = mirror.v1_infohash {
                 if req.doc.v1_infohash.as_deref() != Some(v1h.as_str()) {
-                    if let Some(magnet) = build_v1_magnet_uri(v1h, mirror.oa_pdf_url.as_deref()) {
+                    if let Some(magnet) =
+                        build_v1_magnet_uri(v1h, mirror.oa_pdf_url.as_deref(), &mirror.trackers)
+                    {
                         job.state = DownloadState::FetchingMagnet;
                         job.progress_percent = 74.0;
                         job.updated_at = now_unix_secs();
@@ -1701,7 +2047,14 @@ impl ReaderEngine {
                             &format!("{}-fb-v1-{idx}", job.job_id),
                             Duration::from_secs(12),
                         ) {
-                            Ok(bytes) => return Ok((bytes, "legacy-v1-magnet".to_owned())),
+                            Ok(bytes) => {
+                                let tier = if mirror.source_kind == "nostr" {
+                                    "nostr-bt-promoted"
+                                } else {
+                                    "legacy-v1-magnet"
+                                };
+                                return Ok((bytes, tier.to_owned()));
+                            }
                             Err(err) => errors.push(format!("mirror({})-v1: {err}", mirror.source_label)),
                         }
                     }
@@ -2180,7 +2533,28 @@ fn ensure_verified_index_manifest(
     }))
 }
 
-fn build_v2_magnet_uri(raw: &str, oa_web_seed: Option<&str>) -> Option<String> {
+fn collect_matching_trackers(
+    sources: &[WorkMirrorSource],
+    v2_infohash: Option<&str>,
+    v1_infohash: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in sources {
+        let matches = (v2_infohash.is_some() && m.v2_infohash.as_deref() == v2_infohash)
+            || (v1_infohash.is_some() && m.v1_infohash.as_deref() == v1_infohash);
+        if matches {
+            for tr in &m.trackers {
+                let clean = tr.trim();
+                if !clean.is_empty() && !out.iter().any(|existing| existing == clean) {
+                    out.push(clean.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_v2_magnet_uri(raw: &str, oa_web_seed: Option<&str>, trackers: &[String]) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -2202,10 +2576,14 @@ fn build_v2_magnet_uri(raw: &str, oa_web_seed: Option<&str>) -> Option<String> {
         uri.push_str("&ws=");
         uri.push_str(&percent_encode_query_value(ws));
     }
+    for tr in trackers.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).take(12) {
+        uri.push_str("&tr=");
+        uri.push_str(&percent_encode_query_value(tr));
+    }
     Some(uri)
 }
 
-fn build_v1_magnet_uri(raw: &str, oa_web_seed: Option<&str>) -> Option<String> {
+fn build_v1_magnet_uri(raw: &str, oa_web_seed: Option<&str>, trackers: &[String]) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -2226,6 +2604,10 @@ fn build_v1_magnet_uri(raw: &str, oa_web_seed: Option<&str>) -> Option<String> {
     if let Some(ws) = oa_web_seed.map(str::trim).filter(|s| !s.is_empty()) {
         uri.push_str("&ws=");
         uri.push_str(&percent_encode_query_value(ws));
+    }
+    for tr in trackers.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).take(12) {
+        uri.push_str("&tr=");
+        uri.push_str(&percent_encode_query_value(tr));
     }
     Some(uri)
 }
@@ -3004,5 +3386,266 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
     }
+
+    #[test]
+    fn nostr_community_directory_nip35_merge_and_p2p_download_promotes_to_hot_v2() {
+        use std::io::{BufRead, BufReader};
+        use manifest::NostrEvent;
+        use sha1::{Digest as _, Sha1};
+
+        fn test_ws_accept(key: &str) -> String {
+            let mut s = Sha1::new();
+            s.update(key.as_bytes());
+            s.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            base64::engine::general_purpose::STANDARD.encode(s.finalize())
+        }
+
+        fn send_ws(stream: &mut TcpStream, txt: &str) {
+            let payload = txt.as_bytes();
+            let mut frame = vec![0x81];
+            if payload.len() < 126 {
+                frame.push(payload.len() as u8);
+            } else if payload.len() <= u16::MAX as usize {
+                frame.push(126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            } else {
+                frame.push(127);
+                frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            }
+            frame.extend_from_slice(payload);
+            let _ = stream.write_all(&frame);
+            let _ = stream.flush();
+        }
+
+        fn read_ws(reader: &mut BufReader<TcpStream>) -> Option<(u8, Vec<u8>)> {
+            let mut h2 = [0u8; 2];
+            reader.read_exact(&mut h2).ok()?;
+            let op = h2[0] & 0x0f;
+            let masked = (h2[1] & 0x80) != 0;
+            let lc = h2[1] & 0x7f;
+            let len = match lc {
+                0..=125 => usize::from(lc),
+                126 => {
+                    let mut b = [0u8; 2];
+                    reader.read_exact(&mut b).ok()?;
+                    usize::from(u16::from_be_bytes(b))
+                }
+                127 => {
+                    let mut b = [0u8; 8];
+                    reader.read_exact(&mut b).ok()?;
+                    u64::from_be_bytes(b) as usize
+                }
+                _ => return None,
+            };
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                reader.read_exact(&mut m).ok()?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; len];
+            reader.read_exact(&mut payload).ok()?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+            Some((op, payload))
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let relay_store: Arc<Mutex<Vec<NostrEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let store_clone = Arc::clone(&relay_store);
+        thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let st = Arc::clone(&store_clone);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(conn);
+                    let mut first = String::new();
+                    if reader.read_line(&mut first).is_err() {
+                        return;
+                    }
+                    let mut key = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                                key = Some(v.trim().to_owned());
+                            }
+                        }
+                    }
+                    let Some(ws_key) = key else {
+                        let body = r#"{"name":"Loopback Community Relay","supported_nips":[1,11,35,50,78]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = reader.get_mut().write_all(resp.as_bytes());
+                        return;
+                    };
+                    let accept = test_ws_accept(&ws_key);
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if reader.get_mut().write_all(resp.as_bytes()).is_err() {
+                        return;
+                    }
+                    while let Some((op, pl)) = read_ws(&mut reader) {
+                        if op == 0x8 {
+                            break;
+                        }
+                        if op != 0x1 {
+                            continue;
+                        }
+                        let Ok(txt) = String::from_utf8(pl) else { continue };
+                        let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else { continue };
+                        match arr.first().and_then(|v| v.as_str()) {
+                            Some("EVENT") => {
+                                if let Some(ev) = arr.get(1).and_then(|v| serde_json::from_value::<NostrEvent>(v.clone()).ok()) {
+                                    let id = ev.id.clone();
+                                    st.lock().unwrap().push(ev);
+                                    send_ws(reader.get_mut(), &serde_json::json!(["OK", id, true, ""]).to_string());
+                                }
+                            }
+                            Some("REQ") => {
+                                let sub = arr.get(1).and_then(|v| v.as_str()).unwrap_or("s");
+                                let kinds: Vec<u32> = arr
+                                    .get(2)
+                                    .and_then(|f| f.get("kinds"))
+                                    .and_then(|v| v.as_array())
+                                    .map(|ks| ks.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect())
+                                    .unwrap_or_default();
+                                let snap = st.lock().unwrap().clone();
+                                for ev in snap {
+                                    if !kinds.is_empty() && !kinds.contains(&ev.kind) {
+                                        continue;
+                                    }
+                                    send_ws(reader.get_mut(), &serde_json::json!(["EVENT", sub, ev]).to_string());
+                                }
+                                send_ws(reader.get_mut(), &serde_json::json!(["EOSE", sub]).to_string());
+                            }
+                            Some("CLOSE") => break,
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        let relay_url = format!("ws://127.0.0.1:{port}/");
+
+        let tmp = tempdir().unwrap();
+        let pub_dir = tmp.path().join("publisher_app");
+        let reader_dir = tmp.path().join("reader_app");
+
+        // 1. Publisher imports an EPUB (auto-seeding Hot BitTorrent v2!) + subscribes a curator
+        let epub_bytes = build_minimal_epub_bytes(
+            "On the Origin of Species",
+            "Charles Darwin",
+            &[("Chapter I", "<p>Variation under domestication.</p>")],
+        );
+        let expected_sha = hex::encode(Sha256::digest(&epub_bytes));
+        let epub_src = tmp.path().join("origin_of_species.epub");
+        fs::write(&epub_src, &epub_bytes).unwrap();
+
+        let publisher = ReaderEngine::open(&pub_dir, true).unwrap();
+        let pub_port = publisher.listen_port();
+        let imported = publisher
+            .import_local_book(
+                &epub_src,
+                Some("On the Origin of Species".into()),
+                Some("Charles Darwin".into()),
+                Some("en".into()),
+                Some(1859),
+            )
+            .unwrap();
+        assert!(imported.v2_infohash.is_some());
+
+        let kp = CuratorKeypair::generate().unwrap();
+        publisher
+            .upsert_curator(
+                "Darwin Biology Guild".into(),
+                GovernancePolicy::single_key(&kp.public_key_bytes()),
+                82,
+                None,
+                vec![],
+                vec!["https://biology.example.org/catalog".into()],
+                None,
+            )
+            .unwrap();
+        publisher
+            .add_nostr_relay(None, None, relay_url.clone(), true, true, true, None)
+            .unwrap();
+
+        // Publish both the Curator Directory listing (kind: 30078) and the book NIP-35 torrent (kind: 2003)
+        let dir_pub = publisher
+            .publish_curator_to_nostr("Darwin Biology Guild", Some("Open evolutionary biology library".into()))
+            .unwrap();
+        assert_eq!(dir_pub.accepted_relays, vec!["Loopback Community Relay"]);
+
+        let book_pub = publisher.publish_book_to_nostr(&imported.file_sha256).unwrap();
+        assert_eq!(book_pub.accepted_relays, vec!["Loopback Community Relay"]);
+
+        // 2. Fresh ReaderEngine connects to the same Nostr relay
+        let reader = ReaderEngine::open(&reader_dir, true).unwrap();
+        let relays = reader
+            .add_nostr_relay(None, None, relay_url, true, true, true, None)
+            .unwrap();
+        assert_eq!(relays.len(), 1);
+        assert_eq!(relays[0].alias, "Loopback Community Relay");
+        assert!(relays[0].supports_nip50);
+
+        // 3. Discover Community Curator Directory -> verify & subscribe!
+        let dir_rep = reader.discover_nostr_directory_curators().unwrap();
+        assert_eq!(dir_rep.relays_succeeded, 1);
+        assert_eq!(dir_rep.curators.len(), 1);
+        assert_eq!(dir_rep.curators[0].invite.alias, "Darwin Biology Guild");
+        assert_eq!(dir_rep.curators[0].announced_by_pubkeys, vec![dir_pub.publisher_pubkey]);
+        assert!(!dir_rep.curators[0].already_subscribed);
+
+        reader.subscribe_invite(dir_rep.curators[0].invite.clone()).unwrap();
+        let dir_rep_after = reader.discover_nostr_directory_curators().unwrap();
+        assert!(dir_rep_after.curators[0].already_subscribed);
+
+        // 4. Search in Discover -> finds the NIP-35 book torrent via Nostr relay
+        let search = reader
+            .search(ReaderSearchRequest {
+                text: "Origin of Species".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search.hits.len(), 1);
+        let hit = &search.hits[0];
+        assert_eq!(hit.doc.title, "On the Origin of Species");
+        assert_eq!(hit.doc.author.as_deref(), Some("Charles Darwin"));
+        assert_eq!(hit.sources[0].source_kind, "nostr");
+        assert_eq!(hit.doc.v2_infohash, imported.v2_infohash);
+
+        // 5. 1-Click download over live loopback BitTorrent from publisher -> auto-promoted to Hot v2!
+        let dl = reader
+            .download_book_blocking(DownloadRequest {
+                doc: hit.doc.clone(),
+                hot_v2_torrent_path: None,
+                hot_peers: vec![format!("127.0.0.1:{pub_port}")],
+                cold_peers: vec![],
+                cold_torrent_path: None,
+                fallback_sources: hit.sources.clone(),
+            })
+            .unwrap();
+        assert_eq!(dl.state, DownloadState::Completed);
+        assert_eq!(dl.source_tier.as_deref(), Some("nostr-bt-promoted"));
+        let downloaded_book = dl.completed_book.unwrap();
+        assert_eq!(downloaded_book.file_sha256, expected_sha);
+        assert!(downloaded_book.seeding_active);
+    }
 }
+
 

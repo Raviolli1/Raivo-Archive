@@ -1,17 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import { formatBytes, governanceLabel, shortHash, sourceTierLabel } from './format';
 import {
+  addNostrRelay,
   addOpdsCatalog,
   checkForUpdates,
+  discoverNostrDirectory,
   enableStarterCatalog,
   getAppStatus,
+  getNostrIdentity,
   getStarterCatalogInfo,
   installLatestUpdate,
   listLocalLibrary,
+  listNostrRelayPresets,
+  listNostrRelays,
   listOpdsCatalogs,
   listOpdsPresets,
   openEpubBook,
   pickBooksStorageFolder,
+  publishBookToNostr,
+  publishCuratorToNostr,
+  removeNostrRelay,
   removeOpdsCatalog,
   searchCatalog,
   setBooksStorageDir,
@@ -21,6 +29,7 @@ import {
   syncCurators,
   toggleOpdsCatalog,
   togglePinBook,
+  updateNostrRelay,
 } from './backend';
 
 describe('format utilities', () => {
@@ -39,12 +48,13 @@ describe('format utilities', () => {
     expect(sourceTierLabel('legacy-v1-magnet')).toBe('Legacy v1 Magnet → Hot');
     expect(sourceTierLabel('open-access-promoted')).toBe('Open-Access → Hot v2');
     expect(sourceTierLabel('opds-promoted')).toBe('OPDS Library → Hot v2');
+    expect(sourceTierLabel('nostr-bt-promoted')).toBe('Nostr NIP-35 → Hot v2');
     expect(sourceTierLabel('hot-v2-magnet')).toBe('Hot BT v2 Magnet');
   });
 });
 
 describe('dual-mode reader backend contract', () => {
-  it('supports faceted search, download, EPUB open, pinning, starter catalog, OPDS feeds, and Wi-Fi Sync lifecycle', async () => {
+  it('supports faceted search, download, EPUB open, pinning, starter catalog, OPDS feeds, Nostr Directory/NIP-35, and Wi-Fi Sync lifecycle', async () => {
     const status = await getAppStatus();
     expect(status.settings.rolling_cache_budget_bytes).toBe(10 * 1024 * 1024 * 1024);
     expect(status.settings.upload_rate_limit_kbps).toBe(256);
@@ -70,6 +80,26 @@ describe('dual-mode reader backend contract', () => {
     expect(addedOpds).toHaveLength(1);
     expect((await listOpdsCatalogs())[0].enabled).toBe(true);
 
+    // Nostr Relays + Community Directory + NIP-35 lifecycle
+    const nostrId = await getNostrIdentity();
+    expect(nostrId.pubkey_hex).toHaveLength(64);
+    const nostrPresets = await listNostrRelayPresets();
+    expect(nostrPresets.length).toBeGreaterThanOrEqual(3);
+    const addedNostr = await addNostrRelay({
+      id: nostrPresets[0].id,
+      alias: nostrPresets[0].alias,
+      url: nostrPresets[0].url,
+      supports_nip50_hint: nostrPresets[0].supports_nip50,
+    });
+    expect(addedNostr).toHaveLength(1);
+    expect((await listNostrRelays())[0].nip35_enabled).toBe(true);
+
+    const dirReport = await discoverNostrDirectory();
+    expect(dirReport.relays_succeeded).toBe(1);
+    expect(dirReport.curators.length).toBeGreaterThanOrEqual(1);
+    const pubCur = await publishCuratorToNostr('Sample Science & Math');
+    expect(pubCur.accepted_relays).toHaveLength(1);
+
     const stemPdf = await searchCatalog({
       text: 'Communication',
       format: 'pdf',
@@ -85,7 +115,8 @@ describe('dual-mode reader backend contract', () => {
     });
     expect(stemPdf.hits).toHaveLength(1);
     expect(stemPdf.hits[0].doc.title).toContain('Mathematical Theory');
-    expect((stemPdf.hits[0].sources ?? []).length).toBeGreaterThanOrEqual(2);
+    expect((stemPdf.hits[0].sources ?? []).length).toBeGreaterThanOrEqual(3);
+    expect(stemPdf.hits[0].sources?.some((s) => s.source_kind === 'nostr')).toBe(true);
 
     const toggled = await toggleOpdsCatalog(presets[0].id, false);
     expect(toggled[0].enabled).toBe(false);
@@ -95,6 +126,13 @@ describe('dual-mode reader backend contract', () => {
     expect(dl.state).toBe('completed');
     const shelf = await listLocalLibrary();
     expect(shelf.some((b) => b.file_sha256 === stemPdf.hits[0].doc.file_sha256)).toBe(true);
+
+    const pubBook = await publishBookToNostr(dl.completed_book!.file_sha256);
+    expect(pubBook.accepted_relays).toHaveLength(1);
+
+    const updatedRelay = await updateNostrRelay({ id: nostrPresets[0].id, books_only: false });
+    expect(updatedRelay[0].books_only).toBe(false);
+    expect(await removeNostrRelay(nostrPresets[0].id)).toHaveLength(0);
 
     const pinned = await togglePinBook(dl.completed_book!.file_sha256, true);
     expect(pinned.pinned_by_user).toBe(true);
@@ -122,4 +160,5 @@ describe('dual-mode reader backend contract', () => {
     expect(install.mode).toBe('opened_release_page');
   });
 });
+
 

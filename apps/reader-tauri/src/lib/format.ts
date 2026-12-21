@@ -25,6 +25,8 @@ export function sourceTierLabel(tier: string | null | undefined): string {
       return 'Open-Access → Hot v2';
     case 'opds-promoted':
       return 'OPDS Library → Hot v2';
+    case 'nostr-bt-promoted':
+      return 'Nostr NIP-35 → Hot v2';
     case 'local-cache':
       return 'Local Cache';
     case 'local-import':

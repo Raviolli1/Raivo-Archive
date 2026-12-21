@@ -12,6 +12,11 @@ import type {
   DiscoveredCurator,
   DownloadJob,
   FederatedSearchResponse,
+  NostrDirectoryRefreshReport,
+  NostrIdentityView,
+  NostrPublishReport,
+  NostrRelayPreset,
+  NostrRelaySubscription,
   OpdsCatalogPreset,
   OpdsCatalogView,
   PackImportReport,
@@ -191,6 +196,11 @@ const previewCatalog: CatalogDocument[] = [
 ];
 
 let previewOpdsCatalogs: OpdsCatalogView[] = [];
+let previewNostrRelays: NostrRelaySubscription[] = [];
+const previewNostrIdentity: NostrIdentityView = {
+  pubkey_hex: 'a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff',
+  short_pubkey: 'a1b2c3d4…ddeeff',
+};
 
 export async function getAppStatus(): Promise<AppStatusSnapshot> {
   if (isTauriRuntime()) {
@@ -199,7 +209,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
   const used = previewBooks.reduce((a, b) => a + b.size_bytes, 0);
   const uploaded = previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
   return {
-    app_version: '0.5.0',
+    app_version: '0.6.0',
     data_dir: '~/.local/share/org.raivoarchive.reader',
     effective_books_dir:
       previewSettings.books_storage_dir ?? '~/.local/share/org.raivoarchive.reader/books',
@@ -216,6 +226,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
     },
     subscribed_curators: previewCurators.filter((c) => c.enabled).length,
     subscribed_opds_catalogs: previewOpdsCatalogs.filter((c) => c.enabled).length,
+    subscribed_nostr_relays: previewNostrRelays.filter((r) => r.enabled).length,
     active_downloads: 0,
     wifi_sync: previewWifi,
   };
@@ -268,6 +279,23 @@ export async function searchCatalog(request: ReaderSearchRequest): Promise<Feder
           opds_catalog_id: cat.id,
         });
       }
+      for (const relay of previewNostrRelays.filter((r) => r.enabled && r.nip35_enabled)) {
+        sources.push({
+          source_label: relay.alias,
+          source_kind: 'nostr',
+          format: doc.format,
+          filesize: doc.filesize,
+          file_sha256: doc.file_sha256,
+          v2_infohash: doc.v2_infohash,
+          v1_infohash: doc.v1_infohash ?? 'abcdef0123456789abcdef0123456789abcdef01',
+          retrieval_json: null,
+          oa_pdf_url: null,
+          opds_entry_url: null,
+          opds_catalog_id: null,
+          trackers: ['udp://tracker.opentrackr.org:1337/announce'],
+          nostr_event_id: `preview-nip35-${doc.work_cluster_id}`,
+        });
+      }
       return {
         score: doc.demand_score,
         primary_curator: primary,
@@ -281,7 +309,10 @@ export async function searchCatalog(request: ReaderSearchRequest): Promise<Feder
         sources,
       };
     }),
-    curators_queried: previewCurators.length + previewOpdsCatalogs.filter((c) => c.enabled).length,
+    curators_queried:
+      previewCurators.length +
+      previewOpdsCatalogs.filter((c) => c.enabled).length +
+      previewNostrRelays.filter((r) => r.enabled && r.nip35_enabled).length,
     total_candidates_matched: filtered.length,
     telemetry: {
       chunks_requested: 4,
@@ -957,5 +988,228 @@ export async function removeOpdsCatalog(idOrAlias: string): Promise<OpdsCatalogV
   );
   return [...previewOpdsCatalogs];
 }
+
+export async function listNostrRelays(): Promise<NostrRelaySubscription[]> {
+  if (isTauriRuntime()) {
+    return invoke<NostrRelaySubscription[]>('list_nostr_relays');
+  }
+  return [...previewNostrRelays];
+}
+
+export async function listNostrRelayPresets(): Promise<NostrRelayPreset[]> {
+  if (isTauriRuntime()) {
+    return invoke<NostrRelayPreset[]>('list_nostr_relay_presets');
+  }
+  const presets: Omit<NostrRelayPreset, 'already_added'>[] = [
+    {
+      id: 'ditto-pub',
+      alias: 'Ditto Search Relay',
+      url: 'wss://relay.ditto.pub',
+      description:
+        'Public NIP-50 full-text search relay carrying live NIP-35 EPUB/PDF torrents and free Community Curator Directory listings.',
+      supports_nip50: true,
+    },
+    {
+      id: 'nos-lol',
+      alias: 'nos.lol',
+      url: 'wss://nos.lol',
+      description:
+        'High-reliability public Nostr relay for NIP-35 torrent feeds and decentralized Raivo Curator announcements.',
+      supports_nip50: false,
+    },
+    {
+      id: 'primal-net',
+      alias: 'Primal Public Relay',
+      url: 'wss://relay.primal.net',
+      description:
+        'Fast global public relay mirroring NIP-35 torrent events and community directory listings.',
+      supports_nip50: false,
+    },
+    {
+      id: 'snort-social',
+      alias: 'Snort Relay',
+      url: 'wss://relay.snort.social',
+      description:
+        'European public Nostr relay providing redundant NIP-35 torrent & directory discovery.',
+      supports_nip50: false,
+    },
+  ];
+  return presets.map((p) => ({
+    ...p,
+    already_added: previewNostrRelays.some(
+      (r) => r.id === p.id || r.url.toLowerCase() === p.url.toLowerCase()
+    ),
+  }));
+}
+
+export async function getNostrIdentity(): Promise<NostrIdentityView> {
+  if (isTauriRuntime()) {
+    return invoke<NostrIdentityView>('get_nostr_identity');
+  }
+  return previewNostrIdentity;
+}
+
+export async function addNostrRelay(req: {
+  id?: string | null;
+  alias?: string | null;
+  url: string;
+  nip35_enabled?: boolean;
+  directory_enabled?: boolean;
+  books_only?: boolean;
+  supports_nip50_hint?: boolean | null;
+}): Promise<NostrRelaySubscription[]> {
+  if (isTauriRuntime()) {
+    return invoke<NostrRelaySubscription[]>('add_nostr_relay', {
+      req: {
+        id: req.id ?? null,
+        alias: req.alias ?? null,
+        url: req.url,
+        nip35_enabled: req.nip35_enabled ?? true,
+        directory_enabled: req.directory_enabled ?? true,
+        books_only: req.books_only ?? true,
+        supports_nip50_hint: req.supports_nip50_hint ?? null,
+      },
+    });
+  }
+  const id = req.id ?? `nostr-${previewNostrRelays.length + 1}`;
+  const entry: NostrRelaySubscription = {
+    id,
+    alias: req.alias?.trim() || req.url.replace(/^wss?:\/\//, '').split('/')[0] || 'Nostr Relay',
+    url: req.url.trim(),
+    enabled: true,
+    nip35_enabled: req.nip35_enabled ?? true,
+    directory_enabled: req.directory_enabled ?? true,
+    supports_nip50: Boolean(req.supports_nip50_hint),
+    books_only: req.books_only ?? true,
+    trust_priority: 35,
+    last_checked_at: Math.floor(Date.now() / 1000),
+    last_error: null,
+  };
+  previewNostrRelays = [
+    ...previewNostrRelays.filter(
+      (r) => r.id !== entry.id && r.url.toLowerCase() !== entry.url.toLowerCase()
+    ),
+    entry,
+  ];
+  return [...previewNostrRelays];
+}
+
+export async function updateNostrRelay(req: {
+  id: string;
+  enabled?: boolean | null;
+  nip35_enabled?: boolean | null;
+  directory_enabled?: boolean | null;
+  books_only?: boolean | null;
+}): Promise<NostrRelaySubscription[]> {
+  if (isTauriRuntime()) {
+    return invoke<NostrRelaySubscription[]>('update_nostr_relay', {
+      req: {
+        id: req.id,
+        enabled: req.enabled ?? null,
+        nip35_enabled: req.nip35_enabled ?? null,
+        directory_enabled: req.directory_enabled ?? null,
+        books_only: req.books_only ?? null,
+      },
+    });
+  }
+  previewNostrRelays = previewNostrRelays.map((r) =>
+    r.id === req.id
+      ? {
+          ...r,
+          enabled: req.enabled ?? r.enabled,
+          nip35_enabled: req.nip35_enabled ?? r.nip35_enabled,
+          directory_enabled: req.directory_enabled ?? r.directory_enabled,
+          books_only: req.books_only ?? r.books_only,
+        }
+      : r
+  );
+  return [...previewNostrRelays];
+}
+
+export async function removeNostrRelay(idOrUrl: string): Promise<NostrRelaySubscription[]> {
+  if (isTauriRuntime()) {
+    return invoke<NostrRelaySubscription[]>('remove_nostr_relay', { idOrUrl });
+  }
+  previewNostrRelays = previewNostrRelays.filter(
+    (r) => r.id !== idOrUrl && r.url.toLowerCase() !== idOrUrl.toLowerCase()
+  );
+  return [...previewNostrRelays];
+}
+
+export async function discoverNostrDirectory(): Promise<NostrDirectoryRefreshReport> {
+  if (isTauriRuntime()) {
+    return invoke<NostrDirectoryRefreshReport>('discover_nostr_directory');
+  }
+  const active = previewNostrRelays.filter((r) => r.enabled && r.directory_enabled);
+  if (active.length === 0) {
+    return { relays_queried: 0, relays_succeeded: 0, relays_failed: [], curators: [] };
+  }
+  return {
+    relays_queried: active.length,
+    relays_succeeded: active.length,
+    relays_failed: [],
+    curators: [
+      {
+        canonical_id: 'pk:previewnostrcommunitycurator00000000000000000000000000',
+        invite: {
+          alias: 'Open Mathematics Community (Nostr)',
+          governance: { mode: 'single_key', public_key: 'ed25519:1122334455667788' },
+          description: 'Community-shared open-access math & physics catalog announced on Nostr.',
+          trust_priority: 70,
+          dht_salt: 'dlib:v1',
+          nostr_relays: active.map((r) => r.url),
+          mirror_urls: ['https://math-community.example.org/catalog'],
+          local_shard_dir: null,
+        },
+        announced_by_pubkeys: [previewNostrIdentity.pubkey_hex],
+        relays_seen_on: active.map((r) => r.alias),
+        latest_created_at: Math.floor(Date.now() / 1000),
+        event_id: 'preview-dir-ev-1',
+        already_subscribed: previewCurators.some(
+          (c) => c.alias === 'Open Mathematics Community (Nostr)'
+        ),
+      },
+    ],
+  };
+}
+
+export async function publishCuratorToNostr(
+  aliasOrId: string,
+  descriptionOverride: string | null = null
+): Promise<NostrPublishReport> {
+  if (isTauriRuntime()) {
+    return invoke<NostrPublishReport>('publish_curator_to_nostr', {
+      aliasOrId,
+      descriptionOverride,
+    });
+  }
+  const active = previewNostrRelays.filter((r) => r.enabled && r.directory_enabled);
+  if (active.length === 0) {
+    throw new Error('Connect at least one enabled Nostr relay with Directory enabled before publishing.');
+  }
+  return {
+    event_id: `preview-pub-curator-${Date.now()}`,
+    publisher_pubkey: previewNostrIdentity.pubkey_hex,
+    accepted_relays: active.map((r) => r.alias),
+    rejected_relays: [],
+  };
+}
+
+export async function publishBookToNostr(fileSha256: string): Promise<NostrPublishReport> {
+  if (isTauriRuntime()) {
+    return invoke<NostrPublishReport>('publish_book_to_nostr', { fileSha256 });
+  }
+  const active = previewNostrRelays.filter((r) => r.enabled && r.nip35_enabled);
+  if (active.length === 0) {
+    throw new Error('Connect at least one enabled Nostr relay with NIP-35 enabled before sharing.');
+  }
+  return {
+    event_id: `preview-pub-book-${fileSha256.slice(0, 8)}`,
+    publisher_pubkey: previewNostrIdentity.pubkey_hex,
+    accepted_relays: active.map((r) => r.alias),
+    rejected_relays: [],
+  };
+}
+
 
 

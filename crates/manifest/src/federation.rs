@@ -313,11 +313,12 @@ pub struct DiscoveredCurator {
 }
 
 /// One concrete mirror/acquisition source available for a merged work (signed curator,
-/// external OPDS library, or offline catalog), enabling 1-click multi-source fallback downloads.
+/// external OPDS library, Nostr NIP-35 torrent feed, or offline catalog), enabling 1-click
+/// multi-source fallback downloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkMirrorSource {
     pub source_label: String,
-    /// `"curator"` | `"opds"` | `"offline"`
+    /// `"curator"` | `"opds"` | `"nostr"` | `"offline"`
     pub source_kind: String,
     pub format: String,
     #[serde(default)]
@@ -338,10 +339,16 @@ pub struct WorkMirrorSource {
     /// Optional subscribed OPDS catalog ID used to attach configured Basic Auth on download.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opds_catalog_id: Option<String>,
+    /// Optional BitTorrent tracker URLs (e.g. from NIP-35 `["tracker", ...]` tags) appended to magnets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trackers: Vec<String>,
+    /// Optional NIP-01 event ID when discovered via a Nostr NIP-35 (`kind: 2003`) relay event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nostr_event_id: Option<String>,
 }
 
 impl WorkMirrorSource {
-    /// Builds a [`WorkMirrorSource`] from a [`CatalogDocument`] returned by a curator or offline shard.
+    /// Builds a [`WorkMirrorSource`] from a [`CatalogDocument`] returned by a curator, OPDS, Nostr, or offline source.
     pub fn from_doc(source_label: impl Into<String>, source_kind: impl Into<String>, doc: &CatalogDocument) -> Self {
         Self {
             source_label: source_label.into(),
@@ -355,6 +362,8 @@ impl WorkMirrorSource {
             oa_pdf_url: doc.oa_pdf_url.clone(),
             opds_entry_url: None,
             opds_catalog_id: None,
+            trackers: Vec::new(),
+            nostr_event_id: None,
         }
     }
 

@@ -942,6 +942,12 @@ button:disabled {
   color: var(--ink-primary);
 }
 
+.mirror-chip.nostr {
+  border-color: rgba(107, 33, 168, 0.34);
+  background: rgba(107, 33, 168, 0.08);
+  color: #6b21a8;
+}
+
 .preset-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));

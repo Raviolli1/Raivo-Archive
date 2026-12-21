@@ -19,6 +19,7 @@ pub mod error;
 pub mod federation;
 pub mod keygen;
 pub mod model;
+pub mod nostr;
 pub mod transport;
 pub mod zbase32;
 
@@ -40,6 +41,10 @@ pub use model::{
     format_bt2_uri, normalize_bt2_hash, CuratorSignature, DeltaPointer, GovernancePolicy,
     KeyRotationNotice, RecommendedCurator, RootManifestPayload, SignedRootManifest,
     VerifiedManifestReport, MANIFEST_SCHEMA_VERSION,
+};
+pub use nostr::{
+    fetch_relay_nip11_info, generate_nostr_secret_key, nostr_pubkey_hex, sign_nostr_event,
+    verify_nostr_event, NostrEvent, NostrNip11Info, NostrRelayClient,
 };
 pub use transport::{
     fetch_http_bytes, fetch_url_bytes, fetch_url_bytes_with_auth, AntiRollbackWatermarkStore,

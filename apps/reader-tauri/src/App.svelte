@@ -2,21 +2,26 @@
   import { onDestroy, onMount } from 'svelte';
   import {
     addCuratorSubscription,
+    addNostrRelay,
     addOpdsCatalog,
     checkForUpdates,
     confirmImportCuratorPack,
     confirmSubscribeInvite,
     deleteLocalBook,
+    discoverNostrDirectory,
     enableStarterCatalog,
     exportCuratorInvite,
     exportCuratorPack,
     getAppStatus,
+    getNostrIdentity,
     getStarterCatalogInfo,
     importLocalBook,
     installLatestUpdate,
     isTauriRuntime,
     listCurators,
     listLocalLibrary,
+    listNostrRelayPresets,
+    listNostrRelays,
     listOpdsCatalogs,
     listOpdsPresets,
     listRecommendedCurators,
@@ -25,7 +30,10 @@
     openReleasePage,
     pickBooksStorageFolder,
     previewCuratorInput,
+    publishBookToNostr,
+    publishCuratorToNostr,
     removeCuratorSubscription,
+    removeNostrRelay,
     removeOpdsCatalog,
     searchCatalog,
     seedSampleCatalog,
@@ -36,6 +44,7 @@
     takePendingDeepLinks,
     toggleOpdsCatalog,
     togglePinBook,
+    updateNostrRelay,
     updateSettings,
   } from './lib/backend';
   import { formatBytes, governanceLabel, shortHash, sourceTierLabel } from './lib/format';
@@ -52,6 +61,11 @@
     CuratorSubscription,
     DiscoveredCurator,
     FederatedSearchResponse,
+    NostrDirectoryCurator,
+    NostrDirectoryRefreshReport,
+    NostrIdentityView,
+    NostrRelayPreset,
+    NostrRelaySubscription,
     OpdsCatalogPreset,
     OpdsCatalogView,
     PrivacyTransport,
@@ -72,6 +86,10 @@
   let recommendedCurators = $state<DiscoveredCurator[]>([]);
   let opdsCatalogs = $state<OpdsCatalogView[]>([]);
   let opdsPresets = $state<OpdsCatalogPreset[]>([]);
+  let nostrRelays = $state<NostrRelaySubscription[]>([]);
+  let nostrPresets = $state<NostrRelayPreset[]>([]);
+  let nostrIdentity = $state<NostrIdentityView | null>(null);
+  let nostrDirectory = $state<NostrDirectoryRefreshReport | null>(null);
   let starterInfo = $state<StarterCatalogInfo | null>(null);
   let wifiSync = $state<WifiSyncStatus | null>(null);
 
@@ -80,6 +98,10 @@
   let enablingStarter = $state<boolean>(false);
   let syncingCurators = $state<boolean>(false);
   let addingOpds = $state<boolean>(false);
+  let addingNostr = $state<boolean>(false);
+  let refreshingNostrDir = $state<boolean>(false);
+  let publishingCuratorAlias = $state<string | null>(null);
+  let publishingBookSha = $state<string | null>(null);
   let downloadingSha = $state<Record<string, boolean>>({});
   let openReaderBook = $state<CachedBookEntry | null>(null);
   let showWifiModal = $state<boolean>(false);
@@ -109,6 +131,13 @@
   let newOpdsUrl = $state<string>('');
   let newOpdsUsername = $state<string>('');
   let newOpdsPassword = $state<string>('');
+
+  // Custom Nostr relay form
+  let newNostrUrl = $state<string>('');
+  let newNostrAlias = $state<string>('');
+  let newNostrNip35 = $state<boolean>(true);
+  let newNostrDirectory = $state<boolean>(true);
+  let newNostrBooksOnly = $state<boolean>(true);
 
   // Faceted search filters
   let queryText = $state<string>('');
@@ -146,7 +175,7 @@
   let offlineSqlitePath = $state<string>('');
 
   const versionTooltip = $derived.by(() => {
-    const cur = status?.app_version ?? '0.5.0';
+    const cur = status?.app_version ?? '0.6.0';
     if (checkingUpdates) return `Raivo Archive v${cur} — Checking GitHub Releases…`;
     if (updateInfo?.update_available) {
       return `Raivo Archive v${cur} — Update available: ${updateInfo.latest_tag} (click to update)`;
@@ -158,7 +187,13 @@
   });
 
   const enabledOpdsCount = $derived(opdsCatalogs.filter((c) => c.enabled).length);
-  const totalSourceCount = $derived(curators.length + enabledOpdsCount);
+  const enabledNostrNip35Count = $derived(
+    nostrRelays.filter((r) => r.enabled && r.nip35_enabled).length
+  );
+  const enabledNostrDirectoryCount = $derived(
+    nostrRelays.filter((r) => r.enabled && r.directory_enabled).length
+  );
+  const totalSourceCount = $derived(curators.length + enabledOpdsCount + enabledNostrNip35Count);
 
   const localBySha = $derived(
     new Map(localBooks.map((b) => [b.file_sha256.toLowerCase(), b]))
@@ -186,6 +221,9 @@
 
   function transportHint(doc: CatalogDocument, sources?: WorkMirrorSource[]): string {
     const extra = sources && sources.length > 1 ? ` · ${sources.length} mirrors` : '';
+    if (sources?.some((s) => s.source_kind === 'nostr') && !doc.oa_pdf_url) {
+      return `Nostr NIP-35 BT → Hot v2${extra}`;
+    }
     if (doc.v2_infohash || doc.bt2_merkle_root) return `Hot BT v2 Swarm${extra}`;
     if (doc.retrieval_json) return `Cold v1 Piece Slice${extra}`;
     if (doc.v1_infohash) return `BitTorrent Swarm → Hot v2${extra}`;
@@ -194,22 +232,28 @@
     return `Swarm${extra}`;
   }
 
-  function mirrorChipKind(m: WorkMirrorSource): 'bt' | 'opds' | 'oa' {
+  function mirrorChipKind(m: WorkMirrorSource): 'bt' | 'opds' | 'nostr' | 'oa' {
+    if (m.source_kind === 'nostr') return 'nostr';
     if (m.v2_infohash || m.v1_infohash || m.retrieval_json) return 'bt';
     if (m.source_kind === 'opds') return 'opds';
     return 'oa';
   }
 
   function mirrorChipLabel(m: WorkMirrorSource): string {
-    const tag = m.v2_infohash
-      ? '⚡ BT v2'
-      : m.v1_infohash
-        ? '⚡ BT Swarm'
-        : m.retrieval_json
-          ? '⚡ Cold Slice'
-          : m.source_kind === 'opds'
-            ? 'OPDS'
-            : 'WebSeed';
+    const tag =
+      m.source_kind === 'nostr'
+        ? m.v2_infohash
+          ? '⚡ Nostr BT v2'
+          : '⚡ Nostr BT'
+        : m.v2_infohash
+          ? '⚡ BT v2'
+          : m.v1_infohash
+            ? '⚡ BT Swarm'
+            : m.retrieval_json
+              ? '⚡ Cold Slice'
+              : m.source_kind === 'opds'
+                ? 'OPDS'
+                : 'WebSeed';
     return `${m.source_label} · ${tag} (${m.format.toUpperCase()})`;
   }
 
@@ -239,15 +283,19 @@
 
   async function refreshAll() {
     try {
-      const [st, books, curs, recs, opdsList, presets, starter] = await Promise.all([
-        getAppStatus(),
-        listLocalLibrary(),
-        listCurators(),
-        listRecommendedCurators(),
-        listOpdsCatalogs(),
-        listOpdsPresets(),
-        getStarterCatalogInfo(),
-      ]);
+      const [st, books, curs, recs, opdsList, presets, nRelays, nPresets, nId, starter] =
+        await Promise.all([
+          getAppStatus(),
+          listLocalLibrary(),
+          listCurators(),
+          listRecommendedCurators(),
+          listOpdsCatalogs(),
+          listOpdsPresets(),
+          listNostrRelays(),
+          listNostrRelayPresets(),
+          getNostrIdentity(),
+          getStarterCatalogInfo(),
+        ]);
       status = st;
       wifiSync = st.wifi_sync;
       localBooks = books;
@@ -255,6 +303,9 @@
       recommendedCurators = recs;
       opdsCatalogs = opdsList;
       opdsPresets = presets;
+      nostrRelays = nRelays;
+      nostrPresets = nPresets;
+      nostrIdentity = nId;
       starterInfo = starter;
       syncSettingsForm(st.settings);
     } catch (err) {
@@ -410,6 +461,150 @@
       notice = { kind: 'info', text: `Removed OPDS library "${cat.alias}".` };
     } catch (err) {
       notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function handleAddNostrPreset(preset: NostrRelayPreset) {
+    addingNostr = true;
+    notice = null;
+    try {
+      nostrRelays = await addNostrRelay({
+        id: preset.id,
+        alias: preset.alias,
+        url: preset.url,
+        nip35_enabled: true,
+        directory_enabled: true,
+        books_only: true,
+        supports_nip50_hint: preset.supports_nip50,
+      });
+      await refreshAll();
+      await runSearch();
+      notice = {
+        kind: 'info',
+        text: `Connected Nostr relay "${preset.alias}"${preset.supports_nip50 ? ' (NIP-50 Search + NIP-35 + Directory)' : ' (NIP-35 + Directory)'}.`,
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      addingNostr = false;
+    }
+  }
+
+  async function handleAddCustomNostr(ev: SubmitEvent) {
+    ev.preventDefault();
+    if (!newNostrUrl.trim() || addingNostr) return;
+    addingNostr = true;
+    notice = null;
+    try {
+      nostrRelays = await addNostrRelay({
+        alias: newNostrAlias.trim() || null,
+        url: newNostrUrl.trim(),
+        nip35_enabled: newNostrNip35,
+        directory_enabled: newNostrDirectory,
+        books_only: newNostrBooksOnly,
+      });
+      const addedLabel = newNostrAlias.trim() || newNostrUrl.trim();
+      newNostrUrl = '';
+      newNostrAlias = '';
+      await refreshAll();
+      await runSearch();
+      notice = { kind: 'info', text: `Connected Nostr relay "${addedLabel}".` };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      addingNostr = false;
+    }
+  }
+
+  async function handleUpdateNostrRelay(
+    relay: NostrRelaySubscription,
+    patch: {
+      enabled?: boolean;
+      nip35_enabled?: boolean;
+      directory_enabled?: boolean;
+      books_only?: boolean;
+    }
+  ) {
+    try {
+      nostrRelays = await updateNostrRelay({ id: relay.id, ...patch });
+      await refreshAll();
+      await runSearch();
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function handleRemoveNostrRelay(relay: NostrRelaySubscription) {
+    try {
+      nostrRelays = await removeNostrRelay(relay.id);
+      await refreshAll();
+      await runSearch();
+      notice = { kind: 'info', text: `Removed Nostr relay "${relay.alias}".` };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function handleRefreshNostrDirectory() {
+    refreshingNostrDir = true;
+    notice = null;
+    try {
+      const report = await discoverNostrDirectory();
+      nostrDirectory = report;
+      const failNote =
+        report.relays_failed.length > 0 ? ` (${report.relays_failed.length} relay timeout/error)` : '';
+      notice = {
+        kind: 'info',
+        text: `Queried ${report.relays_queried} Nostr relay${report.relays_queried === 1 ? '' : 's'}: found ${report.curators.length} verified community curator${report.curators.length === 1 ? '' : 's'}${failNote}.`,
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      refreshingNostrDir = false;
+    }
+  }
+
+  function handlePreviewNostrDirectoryCurator(entry: NostrDirectoryCurator) {
+    importModalError = null;
+    importPreview = {
+      kind: 'single_invite',
+      canonical_id: entry.canonical_id,
+      invite: entry.invite,
+    };
+  }
+
+  async function handlePublishCuratorToNostr(alias: string) {
+    publishingCuratorAlias = alias;
+    notice = null;
+    try {
+      const rep = await publishCuratorToNostr(alias, null);
+      notice = {
+        kind: 'info',
+        text: `Published "${alias}" to Nostr Community Directory on ${rep.accepted_relays.join(', ')} (event ${shortHash(rep.event_id)}).`,
+      };
+      if (nostrDirectory) {
+        nostrDirectory = await discoverNostrDirectory();
+      }
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      publishingCuratorAlias = null;
+    }
+  }
+
+  async function handlePublishBookToNostr(book: CachedBookEntry) {
+    publishingBookSha = book.file_sha256;
+    notice = null;
+    try {
+      const rep = await publishBookToNostr(book.file_sha256);
+      notice = {
+        kind: 'info',
+        text: `Announced "${book.title}" as NIP-35 torrent on ${rep.accepted_relays.join(', ')} (event ${shortHash(rep.event_id)}).`,
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      publishingBookSha = null;
     }
   }
 
@@ -944,14 +1139,14 @@
             {:else if updateInfo?.update_available}
               Update {updateInfo.latest_tag}
             {:else}
-              v{status?.app_version ?? '0.5.0'}
+              v{status?.app_version ?? '0.6.0'}
             {/if}
           </button>
 
           {#if showUpdatePopover}
             <div class="version-popover" role="dialog" aria-label="Raivo Archive Version and Updates">
               <div class="version-popover-head">
-                <strong>Raivo Archive v{status?.app_version ?? '0.5.0'}</strong>
+                <strong>Raivo Archive v{status?.app_version ?? '0.6.0'}</strong>
                 {#if updateInfo?.update_available}
                   <span class="tag tag-accent">{updateInfo.latest_tag} ready</span>
                 {:else if updateInfo}
@@ -1155,6 +1350,9 @@
               {#each opdsCatalogs.filter((c) => c.enabled) as cat (cat.id)}
                 <option value={cat.alias}>OPDS: {cat.alias}</option>
               {/each}
+              {#each nostrRelays.filter((r) => r.enabled && r.nip35_enabled) as relay (relay.id)}
+                <option value={relay.alias}>Nostr: {relay.alias}</option>
+              {/each}
             </select>
           </div>
         {/if}
@@ -1176,8 +1374,8 @@
           <p>
             Connect the opt-in signed <strong>Public-Domain &amp; Open-Access Starter Catalog</strong>
             (Project Gutenberg EPUBs, Internet Archive BitTorrent swarms, OAPEN academic books, arXiv STEM PDFs,
-            and Standard Ebooks — 1-click removable anytime), connect live <strong>OPDS 1.2 / 2.0</strong> libraries,
-            or load the offline 3-book demo.
+            and Standard Ebooks — 1-click removable anytime), connect live <strong>OPDS 1.2 / 2.0</strong> libraries
+            or <strong>Nostr NIP-35</strong> relays &amp; Community Directory, or load the offline 3-book demo.
           </p>
           <div class="action-row" style="justify-content: center; flex-wrap: wrap;">
             <button
@@ -1189,7 +1387,7 @@
               {enablingStarter ? 'Verifying & Syncing…' : 'Connect Public-Domain Starter Catalog'}
             </button>
             <button class="btn btn-secondary" onclick={() => (activeTab = 'curators')}>
-              Connect OPDS Libraries &amp; Curators
+              Connect OPDS, Nostr &amp; Curators
             </button>
             <button id="bootstrap-sample-btn" class="btn btn-secondary" onclick={handleBootstrapSample}>
               Load Offline 3-Book Demo
@@ -1246,14 +1444,14 @@
                   {/if}
                 </div>
 
-                {#if !cached && hit.sources && (hit.sources.length > 1 || hit.sources[0]?.source_kind === 'opds' || hit.sources[0]?.v1_infohash || hit.sources[0]?.v2_infohash)}
+                {#if !cached && hit.sources && (hit.sources.length > 1 || hit.sources[0]?.source_kind === 'opds' || hit.sources[0]?.source_kind === 'nostr' || hit.sources[0]?.v1_infohash || hit.sources[0]?.v2_infohash)}
                   <div class="mirror-strip" aria-label="Available Mirrors">
                     {#each hit.sources as mirror, mIdx (`${mirror.source_label}-${mirror.format}-${mIdx}`)}
                       <button
                         type="button"
                         class={`mirror-chip ${mirrorChipKind(mirror)}`}
                         disabled={busy}
-                        title={`Download from ${mirror.source_label} (with automatic fallback to remaining sources)`}
+                        title={`Download from ${mirror.source_label}${mirror.trackers?.length ? ` (${mirror.trackers.length} tracker${mirror.trackers.length === 1 ? '' : 's'})` : ''} with automatic fallback to remaining sources`}
                         onclick={() => void handleDownloadPreferredMirror(hit.doc, mirror, hit.sources ?? [])}
                       >
                         {mirrorChipLabel(mirror)}
@@ -1363,8 +1561,19 @@
                 </div>
               </div>
               <div class="book-actions">
-                <div class="action-row">
+                <div class="action-row" style="flex-wrap: wrap;">
                   <button class="btn btn-primary" onclick={() => (openReaderBook = book)}>Open Reader</button>
+                  {#if book.v2_infohash && enabledNostrNip35Count > 0}
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      disabled={publishingBookSha === book.file_sha256}
+                      title="Announce this Hot BitTorrent v2 book as a signed NIP-35 event on your enabled Nostr relays"
+                      onclick={() => void handlePublishBookToNostr(book)}
+                    >
+                      {publishingBookSha === book.file_sha256 ? 'Sharing…' : 'Share NIP-35'}
+                    </button>
+                  {/if}
                   <button class="btn btn-secondary" onclick={() => void handleTogglePin(book)}>
                     {book.pinned_by_user ? 'Unpin' : 'Pin'}
                   </button>
@@ -1512,13 +1721,24 @@
               </div>
             </div>
             <div class="book-actions">
-              <div class="action-row">
+              <div class="action-row" style="flex-wrap: wrap;">
                 <button
                   class="btn btn-secondary"
                   onclick={() => void handleCopyInviteLink(cur.alias)}
                 >
                   {copiedInviteAlias === cur.alias ? 'Copied Link' : 'Copy Invite Link'}
                 </button>
+                {#if enabledNostrDirectoryCount > 0}
+                  <button
+                    type="button"
+                    class="btn btn-secondary"
+                    disabled={publishingCuratorAlias === cur.alias}
+                    title="Announce this curator invite to your enabled Nostr Community Directory relays (NIP-78 kind: 30078)"
+                    onclick={() => void handlePublishCuratorToNostr(cur.alias)}
+                  >
+                    {publishingCuratorAlias === cur.alias ? 'Publishing…' : 'Publish to Nostr'}
+                  </button>
+                {/if}
                 <button class="btn btn-danger" onclick={() => void handleRemoveCurator(cur.alias)}>
                   Unsubscribe
                 </button>
@@ -1653,6 +1873,238 @@
             disabled={addingOpds || !newOpdsUrl.trim()}
           >
             {addingOpds ? 'Probing OPDS Feed…' : 'Connect OPDS Library'}
+          </button>
+        </form>
+      </section>
+
+      <section class="panel" style="margin-top: 16px;">
+        <div class="meter-header" style="margin-bottom: 6px;">
+          <div>
+            <h2 style="margin: 0;">Nostr Community Directory &amp; NIP-35 Torrent Feeds</h2>
+          </div>
+          <div class="meta-line">
+            {#if nostrIdentity}
+              <span class="mono" title={`Local BIP-340 Nostr publisher key: ${nostrIdentity.pubkey_hex}`}>
+                nostr:{nostrIdentity.short_pubkey}
+              </span>
+            {/if}
+            {#if enabledNostrDirectoryCount > 0}
+              <button
+                id="refresh-nostr-dir-btn"
+                type="button"
+                class="btn btn-secondary"
+                disabled={refreshingNostrDir}
+                onclick={() => void handleRefreshNostrDirectory()}
+              >
+                {refreshingNostrDir ? 'Querying Relays…' : 'Browse Community Directory'}
+              </button>
+            {/if}
+          </div>
+        </div>
+        <p class="panel-sub">
+          Connect public, self-hosted, or Tor <code>.onion</code> Nostr relays (<code>wss://</code> / <code>ws://</code>)
+          with zero central directory server. Verified <strong>NIP-35</strong> (<code>kind: 2003</code>) book torrents
+          merge live into Discover search cards alongside your Curators and OPDS libraries, while
+          <strong>NIP-78</strong> (<code>kind: 30078</code>) lets anyone discover or publish signed Raivo Curators.
+        </p>
+
+        {#if nostrPresets.length > 0}
+          <div class="preset-grid">
+            {#each nostrPresets as preset (preset.id)}
+              <div class="preset-card">
+                <div>
+                  <div class="meta-line" style="margin-bottom: 6px;">
+                    <span class="tag">NIP-35 + DIR</span>
+                    {#if preset.supports_nip50}
+                      <span class="tag tag-accent">NIP-50 Search</span>
+                    {:else}
+                      <span class="tag tag-sage">Public Relay</span>
+                    {/if}
+                  </div>
+                  <h3>{preset.alias}</h3>
+                  <p>{preset.description}</p>
+                </div>
+                <div class="action-row">
+                  {#if preset.already_added}
+                    <span class="tag tag-sage">✓ Connected</span>
+                  {:else}
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      disabled={addingNostr}
+                      onclick={() => void handleAddNostrPreset(preset)}
+                    >
+                      1-Click Connect
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if nostrRelays.length > 0}
+          <div class="book-list" style="margin-bottom: 16px;">
+            {#each nostrRelays as relay (relay.id)}
+              <article class="book-row">
+                <div class="book-info">
+                  <h3 class="book-title" style="font-size: 1rem;">{relay.alias}</h3>
+                  <div class="meta-line" style="margin-top: 6px;">
+                    <span class={`tag ${relay.enabled ? 'tag-sage' : ''}`}>
+                      {relay.enabled ? 'Active' : 'Paused'}
+                    </span>
+                    {#if relay.supports_nip50}
+                      <span class="tag tag-accent">NIP-50 Search</span>
+                    {/if}
+                    <span class={`tag ${relay.nip35_enabled ? 'tag-sage' : ''}`}>
+                      {relay.nip35_enabled ? 'NIP-35 On' : 'NIP-35 Off'}
+                    </span>
+                    <span class={`tag ${relay.directory_enabled ? 'tag-sage' : ''}`}>
+                      {relay.directory_enabled ? 'Directory On' : 'Directory Off'}
+                    </span>
+                    <span class="tag">
+                      {relay.books_only ? 'Books Filter' : 'All Torrents'}
+                    </span>
+                    <span class="mono">{relay.url}</span>
+                  </div>
+                  {#if relay.last_error}
+                    <p style="margin: 6px 0 0; font-size: 0.8rem; color: var(--danger);">
+                      Last relay note: {relay.last_error}
+                    </p>
+                  {/if}
+                </div>
+                <div class="book-actions">
+                  <div class="action-row" style="flex-wrap: wrap;">
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      onclick={() => void handleUpdateNostrRelay(relay, { enabled: !relay.enabled })}
+                    >
+                      {relay.enabled ? 'Pause' : 'Enable'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost"
+                      title="Toggle NIP-35 torrent search on this relay"
+                      onclick={() =>
+                        void handleUpdateNostrRelay(relay, { nip35_enabled: !relay.nip35_enabled })}
+                    >
+                      {relay.nip35_enabled ? 'NIP-35 ✓' : 'NIP-35 ✗'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost"
+                      title="Toggle book/academic filter vs all NIP-35 torrents"
+                      onclick={() =>
+                        void handleUpdateNostrRelay(relay, { books_only: !relay.books_only })}
+                    >
+                      {relay.books_only ? 'Books Only' : 'All NIP-35'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-danger"
+                      onclick={() => void handleRemoveNostrRelay(relay)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              </article>
+            {/each}
+          </div>
+        {/if}
+
+        {#if nostrDirectory}
+          <div style="margin-bottom: 16px; padding-top: 12px; border-top: 1px solid var(--border-hairline);">
+            <div class="meter-header" style="margin-bottom: 8px;">
+              <strong>Community Curators Found on Nostr ({nostrDirectory.curators.length})</strong>
+              <span style="font-size: 0.82rem; color: var(--ink-secondary);">
+                {nostrDirectory.relays_succeeded}/{nostrDirectory.relays_queried} relays responded
+              </span>
+            </div>
+            {#if nostrDirectory.curators.length === 0}
+              <p class="panel-sub" style="margin-bottom: 0;">
+                No community curators announced on your selected relays yet. Click
+                <strong>Publish to Nostr</strong> on any subscribed curator above to seed the directory!
+              </p>
+            {:else}
+              <div class="book-list">
+                {#each nostrDirectory.curators as entry (entry.canonical_id)}
+                  <article class="book-row">
+                    <div class="book-info">
+                      <h3 class="book-title" style="font-size: 1rem;">{entry.invite.alias}</h3>
+                      {#if entry.invite.description}
+                        <p class="book-author" style="margin-top: 2px;">{entry.invite.description}</p>
+                      {/if}
+                      <div class="meta-line" style="margin-top: 6px;">
+                        <span class="tag tag-sage">
+                          Announced by {entry.announced_by_pubkeys.length} Nostr key{entry.announced_by_pubkeys.length === 1 ? '' : 's'}
+                        </span>
+                        <span class="tag">{governanceLabel(entry.invite.governance)}</span>
+                        <span class="tag">Relays: {entry.relays_seen_on.join(', ')}</span>
+                        {#if entry.invite.mirror_urls.length > 0}
+                          <span class="mono">{entry.invite.mirror_urls[0]}</span>
+                        {/if}
+                      </div>
+                    </div>
+                    <div class="book-actions">
+                      {#if entry.already_subscribed}
+                        <span class="tag tag-sage">Subscribed</span>
+                      {:else}
+                        <button
+                          type="button"
+                          class="btn btn-primary"
+                          onclick={() => handlePreviewNostrDirectoryCurator(entry)}
+                        >
+                          Preview &amp; Subscribe
+                        </button>
+                      {/if}
+                    </div>
+                  </article>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <form onsubmit={handleAddCustomNostr}>
+          <div class="form-grid">
+            <div class="field" style="grid-column: 1 / -1;">
+              <label for="nostr-url">Custom Nostr Relay URL (wss://, ws://, or .onion over SOCKS5)</label>
+              <input
+                id="nostr-url"
+                type="text"
+                required
+                placeholder="wss://relay.ditto.pub or wss://nos.lol"
+                bind:value={newNostrUrl}
+              />
+            </div>
+            <div class="field">
+              <label for="nostr-alias">Display Name (optional — auto-detected via NIP-11)</label>
+              <input id="nostr-alias" type="text" placeholder="e.g. Community Library Relay" bind:value={newNostrAlias} />
+            </div>
+            <div class="field" style="justify-content: center; gap: 8px;">
+              <label class="facet-toggle">
+                <input type="checkbox" bind:checked={newNostrNip35} />
+                Query NIP-35 Torrents in Discover
+              </label>
+              <label class="facet-toggle">
+                <input type="checkbox" bind:checked={newNostrDirectory} />
+                Use for Community Curator Directory
+              </label>
+              <label class="facet-toggle">
+                <input type="checkbox" bind:checked={newNostrBooksOnly} />
+                Filter NIP-35 to Books &amp; Academic Docs
+              </label>
+            </div>
+          </div>
+          <button
+            id="add-nostr-btn"
+            type="submit"
+            class="btn btn-primary"
+            disabled={addingNostr || !newNostrUrl.trim()}
+          >
+            {addingNostr ? 'Probing Nostr Relay…' : 'Connect Nostr Relay'}
           </button>
         </form>
       </section>

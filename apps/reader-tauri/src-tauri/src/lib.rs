@@ -18,9 +18,10 @@ use manifest::{
 };
 use reader_core::{
     build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, CuratorSyncSummary, DownloadJob,
-    DownloadRequest, OpdsCatalogPreset, OpdsCatalogView, PackImportReport, ParsedEpubBook,
-    ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress, StorageLocationUpdate,
-    UpdateCheckResult, WifiSyncStatus,
+    DownloadRequest, NostrDirectoryRefreshReport, NostrIdentityView, NostrPublishReport,
+    NostrRelayPreset, NostrRelaySubscription, OpdsCatalogPreset, OpdsCatalogView, PackImportReport,
+    ParsedEpubBook, ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress,
+    StorageLocationUpdate, UpdateCheckResult, WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -792,6 +793,144 @@ fn remove_opds_catalog(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddNostrRelayRequest {
+    pub id: Option<String>,
+    pub alias: Option<String>,
+    pub url: String,
+    #[serde(default = "default_true_ipc")]
+    pub nip35_enabled: bool,
+    #[serde(default = "default_true_ipc")]
+    pub directory_enabled: bool,
+    #[serde(default = "default_true_ipc")]
+    pub books_only: bool,
+    pub supports_nip50_hint: Option<bool>,
+}
+
+fn default_true_ipc() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateNostrRelayRequest {
+    pub id: String,
+    pub enabled: Option<bool>,
+    pub nip35_enabled: Option<bool>,
+    pub directory_enabled: Option<bool>,
+    pub books_only: Option<bool>,
+}
+
+#[tauri::command]
+fn list_nostr_relays(state: State<'_, AppState>) -> Result<Vec<NostrRelaySubscription>, String> {
+    Ok(state.engine.list_nostr_relays())
+}
+
+#[tauri::command]
+fn list_nostr_relay_presets(state: State<'_, AppState>) -> Result<Vec<NostrRelayPreset>, String> {
+    Ok(state.engine.list_nostr_relay_presets())
+}
+
+#[tauri::command]
+fn get_nostr_identity(state: State<'_, AppState>) -> Result<NostrIdentityView, String> {
+    state.engine.nostr_identity().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_nostr_relay(
+    state: State<'_, AppState>,
+    req: AddNostrRelayRequest,
+) -> Result<Vec<NostrRelaySubscription>, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .add_nostr_relay(
+                req.id,
+                req.alias,
+                req.url,
+                req.nip35_enabled,
+                req.directory_enabled,
+                req.books_only,
+                req.supports_nip50_hint,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn update_nostr_relay(
+    state: State<'_, AppState>,
+    req: UpdateNostrRelayRequest,
+) -> Result<Vec<NostrRelaySubscription>, String> {
+    state
+        .engine
+        .update_nostr_relay(
+            &req.id,
+            req.enabled,
+            req.nip35_enabled,
+            req.directory_enabled,
+            req.books_only,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_nostr_relay(
+    state: State<'_, AppState>,
+    id_or_url: String,
+) -> Result<Vec<NostrRelaySubscription>, String> {
+    state
+        .engine
+        .remove_nostr_relay(&id_or_url)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn discover_nostr_directory(
+    state: State<'_, AppState>,
+) -> Result<NostrDirectoryRefreshReport, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .discover_nostr_directory_curators()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn publish_curator_to_nostr(
+    state: State<'_, AppState>,
+    alias_or_id: String,
+    description_override: Option<String>,
+) -> Result<NostrPublishReport, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .publish_curator_to_nostr(&alias_or_id, description_override)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn publish_book_to_nostr(
+    state: State<'_, AppState>,
+    file_sha256: String,
+) -> Result<NostrPublishReport, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .publish_book_to_nostr(&file_sha256)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// First-run convenience command compiling a small local public-domain Phase 3 Tantivy shard
 /// + genuine `.epub` and `.pdf` fixtures so new users can test search, reading, and KOReader
 /// Wi-Fi Sync immediately without any CLI setup.
@@ -1282,6 +1421,15 @@ pub fn run() {
             add_opds_catalog,
             toggle_opds_catalog,
             remove_opds_catalog,
+            list_nostr_relays,
+            list_nostr_relay_presets,
+            get_nostr_identity,
+            add_nostr_relay,
+            update_nostr_relay,
+            remove_nostr_relay,
+            discover_nostr_directory,
+            publish_curator_to_nostr,
+            publish_book_to_nostr,
             start_download,
             list_downloads,
             list_local_library,
