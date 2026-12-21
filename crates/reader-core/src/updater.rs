@@ -441,16 +441,49 @@ mod tests {
                     "size": msi_bytes.len()
                 },
                 {
+                    "name": "Raivo.Archive_0.4.0_aarch64.dmg",
+                    "browser_download_url": format!("http://{addr}/Raivo.Archive_0.4.0_aarch64.dmg"),
+                    "size": msi_bytes.len()
+                },
+                {
+                    "name": "Raivo.Archive_0.4.0_x64.dmg",
+                    "browser_download_url": format!("http://{addr}/Raivo.Archive_0.4.0_x64.dmg"),
+                    "size": msi_bytes.len()
+                },
+                {
+                    "name": "Raivo.Archive_0.4.0_amd64.AppImage",
+                    "browser_download_url": format!("http://{addr}/Raivo.Archive_0.4.0_amd64.AppImage"),
+                    "size": msi_bytes.len()
+                },
+                {
+                    "name": "Raivo.Archive_0.4.0_aarch64.AppImage",
+                    "browser_download_url": format!("http://{addr}/Raivo.Archive_0.4.0_aarch64.AppImage"),
+                    "size": msi_bytes.len()
+                },
+                {
                     "name": "SHA256SUMS.txt",
                     "browser_download_url": format!("http://{addr}/SHA256SUMS.txt"),
-                    "size": 100
+                    "size": 400
                 }
             ]
         })
         .to_string();
 
-        let sums_good = format!("{good_sha}  Raivo Archive_0.4.0_x64_en-US.msi\n");
-        let sums_bad = format!("{}  Raivo Archive_0.4.0_x64_en-US.msi\n", "0".repeat(64));
+        let sums_good = format!(
+            "{good_sha}  Raivo Archive_0.4.0_x64_en-US.msi\n\
+             {good_sha}  Raivo.Archive_0.4.0_aarch64.dmg\n\
+             {good_sha}  Raivo.Archive_0.4.0_x64.dmg\n\
+             {good_sha}  Raivo.Archive_0.4.0_amd64.AppImage\n\
+             {good_sha}  Raivo.Archive_0.4.0_aarch64.AppImage\n"
+        );
+        let bad_sha = "0".repeat(64);
+        let sums_bad = format!(
+            "{bad_sha}  Raivo Archive_0.4.0_x64_en-US.msi\n\
+             {bad_sha}  Raivo.Archive_0.4.0_aarch64.dmg\n\
+             {bad_sha}  Raivo.Archive_0.4.0_x64.dmg\n\
+             {bad_sha}  Raivo.Archive_0.4.0_amd64.AppImage\n\
+             {bad_sha}  Raivo.Archive_0.4.0_aarch64.AppImage\n"
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let msi_clone = msi_bytes.clone();
@@ -471,7 +504,11 @@ mod tests {
                                 .unwrap_or("/");
                             let body: Vec<u8> = match path {
                                 "/latest" => release_json.as_bytes().to_vec(),
-                                "/Raivo.Archive_0.4.0_x64_en-US.msi" => msi_clone.clone(),
+                                "/Raivo.Archive_0.4.0_x64_en-US.msi"
+                                | "/Raivo.Archive_0.4.0_aarch64.dmg"
+                                | "/Raivo.Archive_0.4.0_x64.dmg"
+                                | "/Raivo.Archive_0.4.0_amd64.AppImage"
+                                | "/Raivo.Archive_0.4.0_aarch64.AppImage" => msi_clone.clone(),
                                 "/SHA256SUMS.txt" => sums_good.as_bytes().to_vec(),
                                 "/SHA256SUMS_bad.txt" => sums_bad.as_bytes().to_vec(),
                                 _ => {
@@ -497,6 +534,14 @@ mod tests {
             }
         });
 
+        let expected_asset = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("windows", _) => "Raivo.Archive_0.4.0_x64_en-US.msi",
+            ("macos", "aarch64") => "Raivo.Archive_0.4.0_aarch64.dmg",
+            ("macos", _) => "Raivo.Archive_0.4.0_x64.dmg",
+            (_, "aarch64") => "Raivo.Archive_0.4.0_aarch64.AppImage",
+            _ => "Raivo.Archive_0.4.0_amd64.AppImage",
+        };
+
         let check = check_latest_github_release(
             "0.3.0",
             &format!("http://{addr}/latest"),
@@ -506,10 +551,7 @@ mod tests {
         .unwrap();
         assert!(check.update_available);
         assert_eq!(check.latest_version, "0.4.0");
-        assert_eq!(
-            check.installer_asset_name.as_deref(),
-            Some("Raivo.Archive_0.4.0_x64_en-US.msi")
-        );
+        assert_eq!(check.installer_asset_name.as_deref(), Some(expected_asset));
 
         let dl = download_and_verify_update(
             &check,

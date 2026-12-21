@@ -309,7 +309,7 @@ jobs:
       - name: Restore cached libtorrent-rasterbar 2.0.16 (macOS Intel)
         if: matrix.arch_label == 'x64'
         id: lt-x64-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/lt-x64
           key: libtorrent-2.0.16-boost-1.86.0-macos-x64-v1
@@ -385,6 +385,13 @@ jobs:
           cmake --build "$WORK/build-lt" --parallel "$(sysctl -n hw.ncpu)"
           cmake --install "$WORK/build-lt"
           ls -la "$PREFIX/lib" "$PREFIX/lib/pkgconfig"
+
+      - name: Save cached libtorrent-rasterbar 2.0.16 immediately (macOS Intel)
+        if: matrix.arch_label == 'x64' && steps.lt-x64-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/lt-x64
+          key: libtorrent-2.0.16-boost-1.86.0-macos-x64-v1
 
       - name: Configure libtorrent-rasterbar environment (macOS Intel)
         if: matrix.arch_label == 'x64'
