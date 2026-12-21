@@ -721,6 +721,7 @@ pub fn compile_sign_and_assemble_site(
         bootstrap_relays,
         recommended_curators,
         key_rotation: None,
+        codec_artifacts: Vec::new(),
     };
 
     let policy = GovernancePolicy::single_key(&keypair.public_key_bytes());

@@ -56,13 +56,27 @@ pub struct ComicPagePayload {
     pub data_base64: String,
 }
 
-/// Unified reflowable reader entry point dispatching `epub`, `fb2` / `fb2.zip`, and `txt` / `md`.
+/// Unified reflowable reader entry point dispatching `rbk`/`rbook`, `epub`, `fb2`/`fb2.zip`, and `txt`/`md`.
 pub fn parse_readable_book_file(
     path: &Path,
     format_hint: &str,
     title_hint: &str,
 ) -> Result<ParsedEpubBook, ReaderCoreError> {
+    parse_readable_book_file_with_assets(path, format_hint, title_hint, &[])
+}
+
+/// Same as [`parse_readable_book_file`], additionally supplying local Tier 2 [`corpus_pack::GlobalAssetPool`]
+/// directories for resolving deduplicated covers and figures inside `.rbk` books.
+pub fn parse_readable_book_file_with_assets(
+    path: &Path,
+    format_hint: &str,
+    title_hint: &str,
+    asset_pools: &[&Path],
+) -> Result<ParsedEpubBook, ReaderCoreError> {
     let fmt = normalize_format_hint(format_hint, path);
+    if fmt == "rbk" || crate::canonical::is_rbk_file(path) {
+        return crate::canonical::parse_rbk_file(path, asset_pools);
+    }
     match fmt.as_str() {
         "epub" => parse_epub_file(path),
         "fb2" => parse_fb2_file(path),
@@ -73,23 +87,35 @@ pub fn parse_readable_book_file(
     }
 }
 
-/// Normalizes a format string or path double-extension (e.g., `.fb2.zip` -> `"fb2"`).
+/// Normalizes a format string or path double-extension (e.g., `.fb2.zip` -> `"fb2"`, `.rbook` -> `"rbk"`).
 pub fn normalize_format_hint(format_hint: &str, path: &Path) -> String {
     let lower_path = path.to_string_lossy().to_ascii_lowercase();
     if lower_path.ends_with(".fb2.zip") {
         return "fb2".to_owned();
     }
+    if lower_path.ends_with(".rbook") {
+        return "rbk".to_owned();
+    }
     let clean = format_hint.trim().trim_start_matches('.').to_ascii_lowercase();
     if clean == "fb2.zip" {
         return "fb2".to_owned();
     }
+    if clean == "rbook" {
+        return "rbk".to_owned();
+    }
     if !clean.is_empty() && clean != "zip" && clean != "bin" {
         return clean;
     }
-    path.extension()
+    let ext = path
+        .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "bin".to_owned())
+        .unwrap_or_else(|| "bin".to_owned());
+    if ext == "rbook" {
+        "rbk".to_owned()
+    } else {
+        ext
+    }
 }
 
 // ============================================================================
@@ -779,7 +805,7 @@ fn unpack_zip_entry(
             }
             Ok(out)
         }
-        CompressionFlag::ZipZstd | CompressionFlag::Unsupported => Err(ReaderCoreError::EpubParse(
+        _ => Err(ReaderCoreError::EpubParse(
             format!("unsupported ZIP compression for entry '{}'", entry.path),
         )),
     }

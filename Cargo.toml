@@ -2,7 +2,10 @@
 resolver = "2"
 members = [
     "crates/archive-schema",
+    "crates/canonical-ir",
     "crates/container-index",
+    "crates/neural-codec",
+    "crates/corpus-pack",
     "crates/libtorrent-bridge",
     "crates/bt-slicer",
     "crates/tantivy-p2p-vfs",
@@ -25,7 +28,10 @@ license-file = "LICENSE"
 
 [workspace.dependencies]
 archive-schema = { path = "crates/archive-schema" }
+canonical-ir = { path = "crates/canonical-ir" }
 container-index = { path = "crates/container-index" }
+neural-codec = { path = "crates/neural-codec" }
+corpus-pack = { path = "crates/corpus-pack" }
 libtorrent-bridge = { path = "crates/libtorrent-bridge" }
 bt-slicer = { path = "crates/bt-slicer" }
 tantivy-p2p-vfs = { path = "crates/tantivy-p2p-vfs" }

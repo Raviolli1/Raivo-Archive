@@ -1,0 +1,20 @@
+[package]
+name = "neural-codec"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Stage B pluggable lossless neural entropy codec: bit-exact integer-only Int8 RWKV predictor paired with 32-bit rANS coding and metadata-conditioned seekable chapter chunks."
+
+[dependencies]
+archive-schema.workspace = true
+canonical-ir.workspace = true
+hex.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+zstd.workspace = true

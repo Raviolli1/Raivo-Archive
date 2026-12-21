@@ -14,6 +14,9 @@
 //!   `CasStore` using `libtorrent-rasterbar` 2.0 (with optional I2P SAM routing).
 
 mod manifest;
+mod rpk_distill;
+mod train_dict;
+mod train_neural;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -28,20 +31,25 @@ use clap::{Parser, Subcommand};
 use container_index::{
     extract_and_verify_from_stream, TorrentMeta, VirtualTorrentStream,
 };
+use corpus_pack::DEFAULT_IMMUTABLE_DICT_BYTES;
 use libtorrent_bridge::{
     create_torrent, default_session_config, loopback_session_config, LibtorrentSession,
 };
+use neural_codec::DEFAULT_NEURAL_CHUNK_BYTES;
 use tracing::{info, warn};
 
 use crate::manifest::{
     read_core_manifest_parquet, write_v2_manifest_parquet, CoreManifestRow, V2CollectionEntry,
 };
+use crate::rpk_distill::{run_distill_rpk, DistillRpkArgs};
+use crate::train_dict::{run_train_dict, TrainDictArgs};
+use crate::train_neural::{run_train_neural, TrainNeuralArgs};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "core-distiller",
     version,
-    about = "Phase 2 rolling Core Library BitTorrent v2 packager and Cold-to-Hot P2P client"
+    about = "Phase 2 rolling Core Library BitTorrent v2 & Piece-Aligned Seekable Solid Pack (.rpk) packager"
 )]
 struct Cli {
     /// Increase logging verbosity (-v = debug, -vv = trace).
@@ -97,6 +105,221 @@ enum Commands {
         also_standalone_v2: bool,
 
         /// Continue processing remaining entries if a single source file is unreachable.
+        #[arg(long, default_value_t = false)]
+        skip_missing: bool,
+    },
+
+    /// Distill legacy books into piece-aligned seekable solid packs (`.rpk`) with locality sorting,
+    /// intra-frame edition-delta coding, `ZstdDictV1`, Tier 2 Global Asset Pool, and BitTorrent v2/hybrid indexing.
+    DistillRpk {
+        /// Optional path to Phase 1's `core_manifest.parquet` (extracts from Cold Tier containers/peers).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+
+        /// Optional directory of raw `.epub`, `.fb2`, `.fb2.zip`, `.pdf`, `.txt`, `.md`, or VLM-OCR JSON/JSONL books.
+        #[arg(long)]
+        input_dir: Option<PathBuf>,
+
+        /// Output directory for `packs/*.rpk`, `torrents/*.torrent`, `tier2_assets/`, and `rpk_container_offsets.parquet`.
+        #[arg(long)]
+        output_dir: PathBuf,
+
+        /// Optional directory of local legacy `.torrent` files (used with `--manifest`).
+        #[arg(long)]
+        torrents_dir: Option<PathBuf>,
+
+        /// Optional directory of local legacy payload files (used with `--manifest`).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+
+        /// Optional live Cold Tier peer endpoints (`ip:port`, repeatable) for zero-metadata BEP 3 slicing.
+        #[arg(long = "cold-peer")]
+        cold_peers: Vec<SocketAddr>,
+
+        /// Enable Mainline DHT peer discovery when no `--cold-peer` or local `--data-dir` matches.
+        #[arg(long, default_value_t = false)]
+        enable_dht: bool,
+
+        /// Maximum uncompressed bytes per thematic `.rpk` shard before rolling over to `-0002` (default: 4 GB).
+        #[arg(long, default_value_t = 4_000_000_000)]
+        collection_max_bytes: u64,
+
+        /// BitTorrent piece length & `.rpk` solid-frame alignment boundary in bytes (power of two, default: 512 KiB).
+        #[arg(long, default_value_t = 524_288)]
+        piece_size: u32,
+
+        /// Maximum books grouped into one piece-aligned solid frame (default: 16).
+        #[arg(long, default_value_t = 16)]
+        max_books_per_frame: usize,
+
+        /// Zstd compression level (`1..=19`, default: 6).
+        #[arg(long, default_value_t = 6)]
+        zstd_level: i32,
+
+        /// Disable per-shard `ZstdDictV1` dictionary training (uses self-contained solid Zstd frames).
+        #[arg(long, default_value_t = false)]
+        no_zstd_dict: bool,
+
+        /// Optional directory of Stage A/B pinned codecs (`*.pin.json` + `<codec_id>.zdict` / `<codec_id>.rnlm`),
+        /// auto-matched per `(language, domain)` shard with zero Piece 0 duplication.
+        #[arg(long)]
+        dict_dir: Option<PathBuf>,
+
+        /// Optional explicit Stage A external `.zdict` dictionary file applied across all shards.
+        #[arg(long)]
+        dict_file: Option<PathBuf>,
+
+        /// Optional explicit Stage B external frozen integer `.rnlm` model applied across all shards.
+        #[arg(long)]
+        neural_model: Option<PathBuf>,
+
+        /// Use Stage B `NeuralAns` models loaded from `--dict-dir` (instead of Stage A `ZstdDict`).
+        #[arg(long, default_value_t = false)]
+        neural_ans: bool,
+
+        /// Independent chapter-chunk size in bytes for Stage B `NeuralAns` (`1024..=131072`, default: 16 KiB).
+        #[arg(long, default_value_t = DEFAULT_NEURAL_CHUNK_BYTES)]
+        neural_chunk_size: usize,
+
+        /// Optional immutable codec ID paired with `--dict-file` or `--neural-model`.
+        #[arg(long)]
+        codec_id: Option<String>,
+
+        /// Disable intra-frame structural `EditionDelta` coding for sibling editions.
+        #[arg(long, default_value_t = false)]
+        no_edition_deltas: bool,
+
+        /// Build pure BitTorrent v2 (`BEP 52`) torrents instead of hybrid v1+v2.
+        #[arg(long, default_value_t = false)]
+        v2_only: bool,
+
+        /// Continue processing remaining entries if a source file is unreadable or unsupported.
+        #[arg(long, default_value_t = false)]
+        skip_missing: bool,
+    },
+
+    /// Train an immutable Stage A per-language/per-domain Zstandard dictionary (`raivo-dict-<lang>-<domain>-v<N>`),
+    /// package it as a BitTorrent v2 `.torrent`, emit a `CodecArtifactPin` JSON for `curator-cli init-manifest --codec-pin`,
+    /// and benchmark compression ratios & sub-millisecond decompression latency.
+    TrainDict {
+        /// Directory of canonical `.rbk` or raw `.epub`/`.fb2`/`.pdf`/`.txt`/`.md` books to train over.
+        #[arg(long)]
+        input_dir: PathBuf,
+
+        /// Output directory for `<codec_id>.zdict`, `<codec_id>.zdict.torrent`, `<codec_id>.pin.json`, and benchmark report.
+        #[arg(long)]
+        output_dir: PathBuf,
+
+        /// ISO 639-1 language tag (e.g. `en`, `ru`, `de`, `zh`, or `*`).
+        #[arg(long, default_value = "en")]
+        language: String,
+
+        /// Thematic domain tag (e.g. `prose`, `stem`, `physics`, or `*`).
+        #[arg(long, default_value = "prose")]
+        domain: String,
+
+        /// Immutable dictionary version number (`1` -> `raivo-dict-en-prose-v1`).
+        #[arg(long, default_value_t = 1)]
+        dict_version: u32,
+
+        /// Optional explicit codec identifier overriding `raivo-dict-<lang>-<domain>-v<N>`.
+        #[arg(long)]
+        codec_id: Option<String>,
+
+        /// Maximum dictionary size in bytes (`4096..=4194304`, default: 2 MiB).
+        #[arg(long, default_value_t = DEFAULT_IMMUTABLE_DICT_BYTES)]
+        max_dict_bytes: usize,
+
+        /// Zstd compression level used for the compression benchmark (`1..=19`, default: 6).
+        #[arg(long, default_value_t = 6)]
+        zstd_level: i32,
+
+        /// Repeatable HTTPS/IPFS/Tor mirror URLs (attached as `BEP 19` WebSeeds & `CodecArtifactPin.mirror_urls`).
+        #[arg(long = "mirror-url")]
+        mirror_urls: Vec<String>,
+
+        /// Optional human-readable description recorded inside `<codec_id>.pin.json`.
+        #[arg(long)]
+        description: Option<String>,
+
+        /// Continue processing remaining files if a source file is unreadable.
+        #[arg(long, default_value_t = false)]
+        skip_missing: bool,
+    },
+
+    /// Train a frozen bit-exact integer-quantized Stage B `NeuralAns` Int8 RWKV model (`.rnlm`),
+    /// package it as a pure `BEP 52` BitTorrent v2 `.torrent`, emit a `CodecArtifactPin` JSON
+    /// (`codec: "neural_ans"`), and benchmark metadata-conditioned bits/byte vs `zstd`.
+    TrainNeuralCodec {
+        /// Directory of canonical `.rbk` or raw `.epub`/`.fb2`/`.pdf`/`.txt`/`.md` books to train over.
+        #[arg(long)]
+        input_dir: PathBuf,
+
+        /// Output directory for `<codec_id>.rnlm`, `<codec_id>.rnlm.torrent`, `<codec_id>.pin.json`, and benchmark report.
+        #[arg(long)]
+        output_dir: PathBuf,
+
+        /// ISO 639-1 language tag (e.g. `en`, `ru`, `zh`, or `*`).
+        #[arg(long, default_value = "en")]
+        language: String,
+
+        /// Thematic domain tag (e.g. `prose`, `stem`, or `*`).
+        #[arg(long, default_value = "prose")]
+        domain: String,
+
+        /// Immutable model version number (`1` -> `raivo-rwkv-int8-en-prose-v1`).
+        #[arg(long, default_value_t = 1)]
+        model_version: u32,
+
+        /// Optional explicit codec identifier overriding `raivo-rwkv-int8-<lang>-<domain>-v<N>`.
+        #[arg(long)]
+        codec_id: Option<String>,
+
+        /// Int8 RWKV hidden width (`16..=1024`, default: 32; `1024` for 150M-param archival models).
+        #[arg(long, default_value_t = 32)]
+        d_model: usize,
+
+        /// Int8 RWKV Squared-ReLU FFN width (`32..=4096`, default: 64).
+        #[arg(long, default_value_t = 64)]
+        d_ffn: usize,
+
+        /// Number of Int8 RWKV layers (`1..=24`, default: 2).
+        #[arg(long, default_value_t = 2)]
+        n_layers: usize,
+
+        /// Deterministic integer chunk-local cache adapter blend in Q10 (`0..=4096`, default: 1024).
+        #[arg(long, default_value_t = 1_024)]
+        adaptive_mix_q10: u32,
+
+        /// Maximum byte context order (`0..=8`, default: 6) for the deterministic integer cache adapter.
+        #[arg(long, default_value_t = 6)]
+        adaptive_ctx_order: u32,
+
+        /// Independent chapter-chunk size in bytes (`1024..=131072`, default: 16 KiB).
+        #[arg(long, default_value_t = DEFAULT_NEURAL_CHUNK_BYTES)]
+        chunk_size: usize,
+
+        /// Number of offline readout SGD epochs (default: 1).
+        #[arg(long, default_value_t = 1)]
+        epochs: usize,
+
+        /// Maximum corpus bytes scanned during offline training (default: 1 MiB).
+        #[arg(long, default_value_t = 1_048_576)]
+        max_train_bytes: usize,
+
+        /// Deterministic PRNG seed for bit-reproducible model training.
+        #[arg(long, default_value_t = 0x5241_4956_4f5f_5631)]
+        seed: u64,
+
+        /// Repeatable HTTPS/IPFS/Tor mirror URLs (attached as `BEP 19` WebSeeds & `CodecArtifactPin.mirror_urls`).
+        #[arg(long = "mirror-url")]
+        mirror_urls: Vec<String>,
+
+        /// Optional human-readable description recorded inside `<codec_id>.pin.json`.
+        #[arg(long)]
+        description: Option<String>,
+
+        /// Continue processing remaining files if a source file is unreadable.
         #[arg(long, default_value_t = false)]
         skip_missing: bool,
     },
@@ -198,6 +421,118 @@ fn main() -> Result<()> {
             also_standalone_v2,
             skip_missing,
         ),
+
+        Commands::DistillRpk {
+            manifest,
+            input_dir,
+            output_dir,
+            torrents_dir,
+            data_dir,
+            cold_peers,
+            enable_dht,
+            collection_max_bytes,
+            piece_size,
+            max_books_per_frame,
+            zstd_level,
+            no_zstd_dict,
+            dict_dir,
+            dict_file,
+            neural_model,
+            neural_ans,
+            neural_chunk_size,
+            codec_id,
+            no_edition_deltas,
+            v2_only,
+            skip_missing,
+        } => run_distill_rpk(&DistillRpkArgs {
+            manifest,
+            input_dir,
+            output_dir,
+            torrents_dir,
+            data_dir,
+            cold_peers,
+            enable_dht,
+            collection_max_bytes,
+            piece_size,
+            max_books_per_frame,
+            zstd_level,
+            use_zstd_dict: !no_zstd_dict,
+            dict_dir,
+            dict_file,
+            neural_model,
+            use_neural_ans: neural_ans,
+            neural_chunk_size,
+            codec_id,
+            enable_edition_deltas: !no_edition_deltas,
+            v2_only,
+            skip_missing,
+        }),
+
+        Commands::TrainDict {
+            input_dir,
+            output_dir,
+            language,
+            domain,
+            dict_version,
+            codec_id,
+            max_dict_bytes,
+            zstd_level,
+            mirror_urls,
+            description,
+            skip_missing,
+        } => run_train_dict(&TrainDictArgs {
+            input_dir,
+            output_dir,
+            language,
+            domain,
+            dict_version,
+            codec_id,
+            max_dict_bytes,
+            zstd_level,
+            mirror_urls,
+            description,
+            skip_missing,
+        }),
+
+        Commands::TrainNeuralCodec {
+            input_dir,
+            output_dir,
+            language,
+            domain,
+            model_version,
+            codec_id,
+            d_model,
+            d_ffn,
+            n_layers,
+            adaptive_mix_q10,
+            adaptive_ctx_order,
+            chunk_size,
+            epochs,
+            max_train_bytes,
+            seed,
+            mirror_urls,
+            description,
+            skip_missing,
+        } => run_train_neural(&TrainNeuralArgs {
+            input_dir,
+            output_dir,
+            language,
+            domain,
+            model_version,
+            codec_id,
+            d_model,
+            d_ffn,
+            n_layers,
+            adaptive_mix_q10,
+            adaptive_ctx_order,
+            chunk_size,
+            epochs,
+            max_train_bytes,
+            seed,
+            mirror_urls,
+            description,
+            skip_missing,
+        }),
 
         Commands::Fetch {
             manifest,
@@ -682,7 +1017,7 @@ fn run_seed(
     Ok(())
 }
 
-fn load_torrents_by_v1_hash(dir: &Path) -> Result<HashMap<String, TorrentMeta>> {
+pub(crate) fn load_torrents_by_v1_hash(dir: &Path) -> Result<HashMap<String, TorrentMeta>> {
     let mut map = HashMap::new();
     if !dir.is_dir() {
         return Ok(map);
@@ -704,7 +1039,7 @@ fn load_torrents_by_v1_hash(dir: &Path) -> Result<HashMap<String, TorrentMeta>> 
     Ok(map)
 }
 
-fn sanitize_tag(raw: &str) -> String {
+pub(crate) fn sanitize_tag(raw: &str) -> String {
     let clean: String = raw
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())

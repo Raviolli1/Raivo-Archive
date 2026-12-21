@@ -6,12 +6,15 @@ import {
   checkForUpdates,
   discoverNostrDirectory,
   enableStarterCatalog,
+  exportBookEpub3,
+  exportBookHtml,
   exportSwarmTrackerPinCatalog,
   getAppStatus,
   getNostrIdentity,
   getStarterCatalogInfo,
   importSwarmTrackerCatalog,
   installLatestUpdate,
+  listInstalledCodecs,
   listLocalLibrary,
   listNostrRelayPresets,
   listNostrRelays,
@@ -53,6 +56,7 @@ describe('format utilities', () => {
     expect(sourceTierLabel('opds-promoted')).toBe('OPDS Library → Hot v2');
     expect(sourceTierLabel('nostr-bt-promoted')).toBe('Nostr NIP-35 → Hot v2');
     expect(sourceTierLabel('hot-v2-magnet')).toBe('Hot BT v2 Magnet');
+    expect(sourceTierLabel('rpk-extracted')).toBe('RPK Solid Pack');
   });
 });
 
@@ -156,6 +160,14 @@ describe('dual-mode reader backend contract', () => {
 
     const epub = await openEpubBook(shelf[0].file_sha256);
     expect(epub.chapters.length).toBeGreaterThanOrEqual(2);
+
+    const exportedEpub = await exportBookEpub3(shelf[0].file_sha256);
+    expect(exportedEpub.format).toBe('epub');
+    expect(exportedEpub.output_path.endsWith('.epub')).toBe(true);
+    const exportedHtml = await exportBookHtml(shelf[0].file_sha256);
+    expect(exportedHtml.format).toBe('html');
+    expect(exportedHtml.output_path.endsWith('.html')).toBe(true);
+    expect(Array.isArray(await listInstalledCodecs())).toBe(true);
 
     const sync = await startWifiSync(8088, true);
     expect(sync.running).toBe(true);

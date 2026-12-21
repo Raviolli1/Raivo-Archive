@@ -19,19 +19,23 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use archive_schema::ContainerOffsetRecord;
+use archive_schema::{CompressionFlag, ContainerOffsetRecord, ContainerType};
 use libtorrent_bridge::{
     create_torrent, priority, BridgeError, LibtorrentSession, SessionConfig,
 };
+use neural_codec::{NeuralCodecError, RnlmModel};
 use sha1::{Digest as _, Sha1};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use crate::cas::{CasError, CasStore, HotSwarmEntry};
-use crate::wire_slicer::{extract_and_verify_payload, slice_record_from_peers, WireSliceError};
+use crate::wire_slicer::{
+    extract_and_verify_payload_with_codec_resolvers, fetch_rpk_dictionary_from_peers,
+    slice_record_from_peers_with_codec_resolvers, WireSliceError,
+};
 
 static DL_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -41,6 +45,8 @@ pub enum ClientError {
     Libtorrent(#[from] BridgeError),
     #[error("CAS storage error: {0}")]
     Cas(#[from] CasError),
+    #[error("Stage B neural codec error: {0}")]
+    NeuralCodec(#[from] NeuralCodecError),
     #[error("BEP 3 wire slice error: {0}")]
     WireSlice(#[from] WireSliceError),
     #[error("I/O error: {0}")]
@@ -80,6 +86,11 @@ pub struct FetchRequest {
     pub cold_peers: Vec<SocketAddr>,
     /// Optional legacy v1 `.torrent` bytes for `libtorrent` selective piece-range fallback.
     pub cold_torrent_bytes: Option<Vec<u8>>,
+    /// Optional pre-loaded `.rpk` `ZstdDictV1` dictionary bytes (skips Piece 0 fetch completely).
+    pub rpk_dict: Option<Vec<u8>>,
+    /// Optional SHA-1 of Piece 0 of the `.rpk` swarm so `bt-slicer` can auto-fetch & cache
+    /// the shard's `ZstdDictV1` dictionary once per swarm when `rpk_dict` is not cached yet.
+    pub rpk_piece0_sha1: Option<[u8; 20]>,
     /// Optional institutional open-access HTTP URLs attached as `BEP 19` WebSeeds on promoted v2 torrents.
     pub web_seeds: Vec<String>,
     /// Timeout for Hot Tier attempt before falling back to Cold Tier.
@@ -99,6 +110,8 @@ impl FetchRequest {
             hot_peers: Vec::new(),
             cold_peers: Vec::new(),
             cold_torrent_bytes: None,
+            rpk_dict: None,
+            rpk_piece0_sha1: None,
             web_seeds: Vec::new(),
             hot_timeout: Duration::from_secs(10),
             cold_timeout: Duration::from_secs(20),
@@ -128,6 +141,8 @@ pub struct HybridArchiveClient {
     cas: CasStore,
     /// Active Hot Tier seeding handles keyed by `bt2_merkle_root` hex.
     active_hot_handles: Mutex<HashMap<String, i64>>,
+    /// In-memory cache of verified Stage B frozen integer `.rnlm` models keyed by `model_sha256` hex.
+    loaded_neural_models: Mutex<HashMap<String, Arc<RnlmModel>>>,
     dht_enabled: bool,
 }
 
@@ -141,6 +156,7 @@ impl HybridArchiveClient {
             session,
             cas,
             active_hot_handles: Mutex::new(HashMap::new()),
+            loaded_neural_models: Mutex::new(HashMap::new()),
             dht_enabled: session_cfg.enable_dht,
         };
         client.resume_hot_swarms()?;
@@ -187,6 +203,206 @@ impl HybridArchiveClient {
             resumed += 1;
         }
         Ok(resumed)
+    }
+
+    /// Verifies (`SHA-256` + `expected_len`) and globally caches a Stage A pinned codec artifact
+    /// (e.g. `raivo-dict-en-prose-v1`) in [`CasStore`] so every `.rpk` swarm referencing its
+    /// `dict_sha256` can be wire-sliced in 1 piece with zero Piece 0 traffic.
+    pub fn install_verified_codec_artifact(
+        &self,
+        expected_sha256: &str,
+        expected_len: u64,
+        bytes: &[u8],
+    ) -> Result<PathBuf, ClientError> {
+        Ok(self
+            .cas
+            .put_verified_codec_artifact(expected_sha256, expected_len, bytes)?)
+    }
+
+    /// Ensures a pinned Stage A codec artifact (`RootManifestPayload.codec_artifacts` entry) is
+    /// verified and cached locally in [`CasStore`].
+    ///
+    /// - Fast path: if already verified on disk under `<cas>/dicts/sha256/<sha256>.zdict`, returns
+    ///   immediately with `FetchTier::LocalCache` and `0` network bytes.
+    /// - Cold fetch: downloads once over BitTorrent v2 (`torrent_bytes`, `peers`, and `BEP 19`
+    ///   `web_seeds`), verifies `SHA-256 == expected_sha256` and `byte_len == expected_len`, and
+    ///   atomically caches it for all future `.rpk` shards.
+    pub fn fetch_and_cache_codec_artifact(
+        &self,
+        expected_sha256: &str,
+        expected_len: u64,
+        torrent_bytes: Option<&[u8]>,
+        peers: &[SocketAddr],
+        web_seeds: &[String],
+        timeout: Duration,
+    ) -> Result<(PathBuf, FetchTier, u64), ClientError> {
+        if let Some(cached) = self.cas.get_rpk_dict_by_sha256(expected_sha256)? {
+            if cached.len() as u64 == expected_len {
+                let path = self.cas.rpk_dict_sha256_path(expected_sha256)?;
+                return Ok((path, FetchTier::LocalCache, 0));
+            }
+        }
+
+        let Some(tbytes) = torrent_bytes else {
+            return Err(ClientError::NoTransportSource);
+        };
+
+        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = self
+            .cas
+            .root()
+            .join("tmp")
+            .join(format!("codec_dl_{}_{}", std::process::id(), seq));
+        fs::create_dir_all(&stage_dir)?;
+
+        let hid = self
+            .session
+            .add_torrent_bytes(tbytes, &stage_dir, false, false, false)?;
+
+        for url in web_seeds {
+            let _ = self.session.add_url_seed(hid, url);
+        }
+        for peer in peers {
+            let _ = self
+                .session
+                .connect_peer(hid, &peer.ip().to_string(), peer.port());
+        }
+
+        let wait_res = self.session.wait_for_seeding(hid, timeout);
+        let download_res = match wait_res {
+            Ok(st) => {
+                let target_file = stage_dir.join(&st.name);
+                let bytes = fs::read(&target_file)?;
+                let downloaded = st.total_payload_download.max(bytes.len() as u64);
+                Ok((bytes, downloaded))
+            }
+            Err(err) => Err(ClientError::Libtorrent(err)),
+        };
+
+        let _ = self.session.remove_torrent(hid, true);
+        let _ = fs::remove_dir_all(&stage_dir);
+
+        let (bytes, downloaded) = download_res?;
+        let saved_path =
+            self.cas
+                .put_verified_codec_artifact(expected_sha256, expected_len, &bytes)?;
+        info!(
+            codec_sha256 = %expected_sha256,
+            bytes = expected_len,
+            raw_downloaded = downloaded,
+            "verified and cached pinned Stage A codec artifact in CAS"
+        );
+        Ok((saved_path, FetchTier::HotSwarmV2, downloaded))
+    }
+
+    /// Verifies (`SHA-256`, `expected_len`, and `RNLM1` binary structure), caches on disk under
+    /// `<cas>/models/sha256/`, and loads a Stage B frozen integer `.rnlm` neural model into memory.
+    pub fn install_verified_neural_model(
+        &self,
+        expected_sha256: &str,
+        expected_len: u64,
+        bytes: &[u8],
+    ) -> Result<PathBuf, ClientError> {
+        let model = Arc::new(RnlmModel::from_verified_bytes(expected_sha256, bytes)?);
+        let saved_path =
+            self.cas
+                .put_verified_neural_model(expected_sha256, expected_len, bytes)?;
+        self.loaded_neural_models
+            .lock()
+            .unwrap()
+            .insert(model.sha256_hex.clone(), model);
+        Ok(saved_path)
+    }
+
+    /// Ensures a pinned Stage B neural model (`RootManifestPayload.codec_artifacts` entry with
+    /// `codec = neural_ans`) is downloaded ONCE via `BEP 52` BitTorrent v2 + WebSeeds, verified
+    /// by `SHA-256` + `byte_len` + `RNLM1` schema, cached on disk, and pre-loaded in memory!
+    pub fn fetch_and_cache_neural_model(
+        &self,
+        expected_sha256: &str,
+        expected_len: u64,
+        torrent_bytes: Option<&[u8]>,
+        peers: &[SocketAddr],
+        web_seeds: &[String],
+        timeout: Duration,
+    ) -> Result<(PathBuf, FetchTier, u64), ClientError> {
+        let norm = expected_sha256.to_ascii_lowercase();
+        if let Some(cached_bytes) = self.cas.get_neural_model_by_sha256(&norm)? {
+            if cached_bytes.len() as u64 == expected_len {
+                let path = self.cas.neural_model_sha256_path(&norm)?;
+                let mut guard = self.loaded_neural_models.lock().unwrap();
+                if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(norm.clone()) {
+                    let model = Arc::new(RnlmModel::from_verified_bytes(&norm, &cached_bytes)?);
+                    e.insert(model);
+                }
+                return Ok((path, FetchTier::LocalCache, 0));
+            }
+        }
+
+        let Some(tbytes) = torrent_bytes else {
+            return Err(ClientError::NoTransportSource);
+        };
+
+        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = self
+            .cas
+            .root()
+            .join("tmp")
+            .join(format!("neural_dl_{}_{}", std::process::id(), seq));
+        fs::create_dir_all(&stage_dir)?;
+
+        let hid = self
+            .session
+            .add_torrent_bytes(tbytes, &stage_dir, false, false, false)?;
+
+        for url in web_seeds {
+            let _ = self.session.add_url_seed(hid, url);
+        }
+        for peer in peers {
+            let _ = self
+                .session
+                .connect_peer(hid, &peer.ip().to_string(), peer.port());
+        }
+
+        let wait_res = self.session.wait_for_seeding(hid, timeout);
+        let download_res = match wait_res {
+            Ok(st) => {
+                let target_file = stage_dir.join(&st.name);
+                let bytes = fs::read(&target_file)?;
+                let downloaded = st.total_payload_download.max(bytes.len() as u64);
+                Ok((bytes, downloaded))
+            }
+            Err(err) => Err(ClientError::Libtorrent(err)),
+        };
+
+        let _ = self.session.remove_torrent(hid, true);
+        let _ = fs::remove_dir_all(&stage_dir);
+
+        let (bytes, downloaded) = download_res?;
+        let saved_path = self.install_verified_neural_model(&norm, expected_len, &bytes)?;
+        info!(
+            model_sha256 = %norm,
+            bytes = expected_len,
+            raw_downloaded = downloaded,
+            "verified and cached pinned Stage B neural model (.rnlm) in CAS"
+        );
+        Ok((saved_path, FetchTier::HotSwarmV2, downloaded))
+    }
+
+    /// Resolves a verified Stage B `.rnlm` model by raw 32-byte `model_sha256`, checking the
+    /// in-memory `Arc<RnlmModel>` cache first and falling back to `<cas>/models/sha256/`.
+    fn resolve_cached_neural_model(&self, model_sha256: &[u8; 32]) -> Option<Arc<RnlmModel>> {
+        let sha_hex = hex::encode(model_sha256);
+        if let Some(m) = self.loaded_neural_models.lock().unwrap().get(&sha_hex) {
+            return Some(Arc::clone(m));
+        }
+        let bytes = self.cas.get_neural_model_by_sha256(&sha_hex).ok()??;
+        let model = Arc::new(RnlmModel::from_verified_bytes(&sha_hex, &bytes).ok()?);
+        self.loaded_neural_models
+            .lock()
+            .unwrap()
+            .insert(sha_hex, Arc::clone(&model));
+        Some(model)
     }
 
     /// Fetches a verified book/paper via Local CAS -> Hot Tier v2 -> Cold Tier slice,
@@ -350,22 +566,85 @@ impl HybridArchiveClient {
             }
         }
 
+        // Resolve optional `.rpk` ZstdDictV1 dictionary (caller-provided -> CasStore swarm cache -> Piece 0 one-time fetch).
+        let mut dict_bytes_fetched = 0u64;
+        let resolved_rpk_dict: Option<Vec<u8>> = if req.record.container_type
+            == ContainerType::RaivoPack
+            && req.record.compression_flag == CompressionFlag::ZstdDict
+        {
+            if let Some(ref provided) = req.rpk_dict {
+                let _ = self
+                    .cas
+                    .put_rpk_dict(provided, req.record.v1_infohash.as_deref());
+                Some(provided.clone())
+            } else if let Some(cached) = req
+                .record
+                .v1_infohash
+                .as_deref()
+                .and_then(|ih| self.cas.get_rpk_dict_for_swarm(ih).ok().flatten())
+            {
+                Some(cached)
+            } else if let (Some(p0_sha1), false) = (req.rpk_piece0_sha1, peers.is_empty()) {
+                match fetch_rpk_dictionary_from_peers(
+                    &req.record,
+                    p0_sha1,
+                    &peers,
+                    req.cold_total_stream_len,
+                    req.cold_timeout,
+                ) {
+                    Ok((Some((_, dict)), fetched)) => {
+                        dict_bytes_fetched = fetched;
+                        let _ = self
+                            .cas
+                            .put_rpk_dict(&dict, req.record.v1_infohash.as_deref());
+                        Some(dict)
+                    }
+                    Ok((None, fetched)) => {
+                        dict_bytes_fetched = fetched;
+                        None
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed fetching .rpk Piece 0 dictionary over BEP 3");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let cas_dict_resolver = |dict_sha256: &[u8; 32]| -> Option<Vec<u8>> {
+            let sha_hex = hex::encode(dict_sha256);
+            self.cas.get_rpk_dict_by_sha256(&sha_hex).ok().flatten()
+        };
+        let cas_neural_resolver = |model_sha256: &[u8; 32]| -> Option<Arc<RnlmModel>> {
+            self.resolve_cached_neural_model(model_sha256)
+        };
+
         // Prefer zero-metadata BEP 3 wire slicer whenever peer addresses are known.
         if !peers.is_empty() {
-            match slice_record_from_peers(
+            match slice_record_from_peers_with_codec_resolvers(
                 &req.record,
                 &peers,
                 req.cold_total_stream_len,
+                resolved_rpk_dict.as_deref(),
+                cas_dict_resolver,
+                cas_neural_resolver,
                 req.cold_timeout,
             ) {
                 Ok(outcome) => {
                     debug!(
                         peer = %outcome.peer_used,
-                        raw_bytes = outcome.raw_piece_bytes_downloaded,
+                        raw_bytes = outcome.raw_piece_bytes_downloaded + dict_bytes_fetched,
                         extracted = outcome.bytes.len(),
                         "fetched Cold Tier file via zero-metadata BEP 3 wire slicer"
                     );
-                    return Ok((outcome.bytes, outcome.raw_piece_bytes_downloaded));
+                    return Ok((
+                        outcome.bytes,
+                        outcome.raw_piece_bytes_downloaded + dict_bytes_fetched,
+                    ));
                 }
                 Err(err) => {
                     if req.cold_torrent_bytes.is_none() {
@@ -433,16 +712,64 @@ impl HybridArchiveClient {
                 }
                 combined.extend_from_slice(&piece_bytes);
             }
-            let raw_downloaded = combined.len() as u64;
+
+            let pieces_count = (req.record.end_piece - req.record.start_piece + 1) as usize;
             let dummy_peer: SocketAddr = "127.0.0.1:0".parse().unwrap();
-            let outcome = extract_and_verify_payload(
+            let base_downloaded = combined.len() as u64;
+
+            // Fast path: resolve external pinned Stage A dict OR Stage B neural model directly
+            // from CasStore by `RpfFrameHeader.dict_sha256` with ZERO Piece 0 network traffic!
+            match extract_and_verify_payload_with_codec_resolvers(
                 &req.record,
                 &combined,
-                raw_downloaded,
-                (req.record.end_piece - req.record.start_piece + 1) as usize,
+                base_downloaded,
+                pieces_count,
                 dummy_peer,
-            )?;
-            Ok((outcome.bytes, raw_downloaded))
+                resolved_rpk_dict.as_deref(),
+                cas_dict_resolver,
+                cas_neural_resolver,
+            ) {
+                Ok(outcome) => Ok((outcome.bytes, base_downloaded)),
+                Err(first_err) => {
+                    // Lazy inline Piece 0 fallback only if it's an inline-dict `.rpk` missing from CAS
+                    let can_try_piece0 = req.record.container_type == ContainerType::RaivoPack
+                        && req.record.compression_flag == CompressionFlag::ZstdDict
+                        && resolved_rpk_dict.is_none()
+                        && req.record.start_piece > 0;
+                    if !can_try_piece0 {
+                        return Err(ClientError::WireSlice(first_err));
+                    }
+                    self.session
+                        .prioritize_piece_range(hid, 0, 0, priority::TOP)?;
+                    self.session
+                        .wait_for_piece_range(hid, 0, 0, req.cold_timeout)?;
+                    let p0 = self
+                        .session
+                        .read_piece_blocking(hid, 0, Duration::from_secs(5))?;
+                    let extra_dict_bytes = p0.len() as u64;
+                    let fallback_dict =
+                        if let Ok(Some((_, dict))) = container_index::parse_rpk_dictionary_from_piece0(&p0) {
+                            let _ = self
+                                .cas
+                                .put_rpk_dict(&dict, req.record.v1_infohash.as_deref());
+                            Some(dict)
+                        } else {
+                            None
+                        };
+                    let raw_downloaded = base_downloaded + extra_dict_bytes;
+                    let outcome = extract_and_verify_payload_with_codec_resolvers(
+                        &req.record,
+                        &combined,
+                        raw_downloaded,
+                        pieces_count,
+                        dummy_peer,
+                        fallback_dict.as_deref(),
+                        cas_dict_resolver,
+                        cas_neural_resolver,
+                    )?;
+                    Ok((outcome.bytes, raw_downloaded))
+                }
+            }
         })();
 
         let _ = self.session.remove_torrent(hid, true);

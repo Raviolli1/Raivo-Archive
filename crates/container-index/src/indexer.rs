@@ -15,6 +15,7 @@ use archive_schema::{
 use thiserror::Error;
 use tracing::{debug, warn};
 
+use crate::rpk::{scan_rpk, RpkError};
 use crate::tar::{scan_tar, TarScanError};
 use crate::torrent::{TorrentError, TorrentFileEntry, TorrentMeta};
 use crate::zip::{scan_zip, ZipScanError};
@@ -35,6 +36,12 @@ pub enum IndexError {
         #[source]
         source: ZipScanError,
     },
+    #[error("RPK scan error in '{path}': {source}")]
+    Rpk {
+        path: PathBuf,
+        #[source]
+        source: RpkError,
+    },
     #[error("I/O error accessing '{path}': {source}")]
     Io {
         path: PathBuf,
@@ -54,13 +61,13 @@ pub enum IndexError {
 /// Configuration flags for indexing a torrent and its containers.
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
-    /// If true, inspect `.tar` and `.zip` files on disk under `data_root` to
+    /// If true, inspect `.tar`, `.zip`, and `.rpk` files on disk under `data_root` to
     /// emit per-member byte offsets rather than indexing the container as one loose file.
     pub inspect_containers: bool,
     /// If true, compute SHA-256, MD5, and BEP 52 Merkle root for every indexed
     /// logical file (requires reading payload bytes from `data_root`).
     pub hash_payloads: bool,
-    /// If true, fail with [`IndexError::MissingContainer`] when a `.tar` or `.zip`
+    /// If true, fail with [`IndexError::MissingContainer`] when a `.tar`, `.zip`, or `.rpk`
     /// file in the torrent cannot be found under `data_root`. If false, emit the
     /// container itself as a `LooseFile` with a warning.
     pub require_containers: bool,
@@ -86,9 +93,10 @@ pub struct IndexSummary {
     pub loose_records: usize,
     pub tar_records: usize,
     pub zip_records: usize,
+    pub rpk_records: usize,
 }
 
-/// Indexes all non-pad files in `meta`, optionally inspecting `.tar`/`.zip`
+/// Indexes all non-pad files in `meta`, optionally inspecting `.tar`/`.zip`/`.rpk`
 /// containers located under `data_root`.
 pub fn index_torrent(
     meta: &TorrentMeta,
@@ -107,10 +115,11 @@ pub fn index_torrent(
         let lower_path = entry.path.to_ascii_lowercase();
         let is_tar = lower_path.ends_with(".tar");
         let is_zip = lower_path.ends_with(".zip");
+        let is_rpk = lower_path.ends_with(".rpk");
 
         let disk_path = data_root.and_then(|root| resolve_on_disk(root, meta, entry));
 
-        if options.inspect_containers && (is_tar || is_zip) {
+        if options.inspect_containers && (is_tar || is_zip || is_rpk) {
             match disk_path.as_ref() {
                 Some(path) => {
                     verify_disk_length(path, entry.length)?;
@@ -235,6 +244,70 @@ pub fn index_torrent(
                                 local_header_offset: Some(member.local_header_offset),
                             });
                             summary.zip_records += 1;
+                        }
+                        continue;
+                    } else if is_rpk {
+                        let mut f = File::open(path).map_err(|e| IndexError::Io {
+                            path: path.clone(),
+                            source: e,
+                        })?;
+                        let (trailer, rpk_index) =
+                            scan_rpk(&mut f).map_err(|source| IndexError::Rpk {
+                                path: path.clone(),
+                                source,
+                            })?;
+                        debug!(
+                            torrent = %meta.name,
+                            container = %entry.path,
+                            frames = rpk_index.frames.len(),
+                            books = rpk_index.books.len(),
+                            "indexed RaivoPack (.rpk) container"
+                        );
+                        let dict_offset_opt = (trailer.dict_len > 0).then_some(trailer.dict_offset);
+                        for book in rpk_index.books {
+                            let Some(frame) = rpk_index.frames.get(book.frame_index as usize)
+                            else {
+                                continue;
+                            };
+                            let global_offset = entry.v1_offset + frame.file_offset;
+                            let (start_piece, end_piece, intra_piece_offset) = compute_piece_span(
+                                global_offset,
+                                frame.wire_len,
+                                meta.piece_length,
+                            );
+                            let piece_sha1_list =
+                                meta.piece_hashes_range(start_piece, end_piece)?;
+                            let compression_flag =
+                                CompressionFlag::try_from_u8(frame.compression_flag)
+                                    .unwrap_or(CompressionFlag::Unsupported);
+
+                            records.push(ContainerOffsetRecord {
+                                file_sha256: Some(book.rbk_sha256),
+                                file_md5: Some(book.rbk_md5),
+                                bt2_merkle_root: book.rbk_bt2_merkle_root,
+                                v1_infohash: v1_hex.clone(),
+                                v2_infohash: v2_hex.clone(),
+                                torrent_name: meta.name.clone(),
+                                torrent_file_index: file_index,
+                                torrent_file_path: entry.path.clone(),
+                                inner_path: Some(format!("{}.rbk", book.edition_id)),
+                                container_type: ContainerType::RaivoPack,
+                                piece_length: meta.piece_length,
+                                torrent_total_length: meta.total_v1_stream_length,
+                                start_piece,
+                                end_piece,
+                                piece_sha1_list,
+                                global_byte_offset: global_offset,
+                                intra_piece_offset,
+                                container_byte_offset: frame.file_offset,
+                                byte_length: frame.wire_len,
+                                uncompressed_length: book.rbk_byte_len,
+                                compression_flag,
+                                raw_compression_method: book.entry_index,
+                                crc32: Some(book.rbk_crc32),
+                                local_header_offset: dict_offset_opt,
+                            });
+                            summary.rpk_records += 1;
                         }
                         continue;
                     }

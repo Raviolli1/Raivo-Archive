@@ -223,6 +223,77 @@ pub struct RecommendedCurator {
     pub local_shard_dir: Option<String>,
 }
 
+/// Identifies which pluggable corpus codec an immutable pinned artifact belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodecKind {
+    /// Stage A: Immutable per-language / per-domain Zstandard dictionary (`~1–4 MiB`, pure Rust).
+    ZstdDict,
+    /// Stage B: Deterministic fixed-point int8 neural / context ANS model artifact.
+    NeuralAns,
+}
+
+/// Content-addressed codec artifact pinned and Ed25519-signed inside [`RootManifestPayload`]
+/// (e.g. `raivo-dict-en-prose-v1`, `raivo-dict-en-stem-v1`, or future Stage B `NeuralAns` weights).
+///
+/// Clients verify `SHA-256(bytes) == artifact_sha256` and cache the immutable artifact once
+/// globally — matching the exact integrity pattern of `catalog.zdict`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodecArtifactPin {
+    /// Immutable human-readable codec ID (e.g. `"raivo-dict-en-prose-v1"`).
+    pub codec_id: String,
+    /// Pluggable codec family (`zstd_dict` for Stage A, `neural_ans` for Stage B).
+    pub codec: CodecKind,
+    /// Target ISO language code (`"en"`, `"ru"`, `"fr"`, `"zh"`) or `"*"` for universal.
+    pub language: String,
+    /// Target domain bucket (`"prose"`, `"stem"`, `"physics"`, `"literature"`) or `"*"`.
+    pub domain: String,
+    /// Lowercase 64-hex SHA-256 of the immutable artifact bytes (`dict_sha256` / `model_sha256`).
+    pub artifact_sha256: String,
+    /// BitTorrent v2 infohash (`btmh:1220<64-hex>` or `<64-hex>`) seeding this codec artifact.
+    pub bt2_infohash: String,
+    /// Exact artifact byte length (e.g. `1_048_576`..`4_194_304` for Stage A 1–4 MiB dicts).
+    pub byte_len: u64,
+    /// Optional HTTP(S) / IPFS / Tor `.onion` mirror URLs for zero-peer bootstrap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_urls: Vec<String>,
+    /// Optional training provenance or human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl CodecArtifactPin {
+    /// Validates structural invariants of a single content-addressed codec artifact pin.
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        let cid = self.codec_id.trim();
+        if cid.is_empty()
+            || !cid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(ManifestError::InvalidManifestField {
+                field: "codec_artifacts[].codec_id",
+                reason: "codec_id must be non-empty ASCII [a-zA-Z0-9._-]".into(),
+            });
+        }
+        if self.language.trim().is_empty() || self.domain.trim().is_empty() {
+            return Err(ManifestError::InvalidManifestField {
+                field: "codec_artifacts[].language",
+                reason: "language and domain must be non-empty (or '*')".into(),
+            });
+        }
+        parse_sha256_hex(&self.artifact_sha256, "codec_artifacts[].artifact_sha256")?;
+        normalize_bt2_hash(&self.bt2_infohash)?;
+        if self.byte_len == 0 {
+            return Err(ManifestError::InvalidManifestField {
+                field: "codec_artifacts[].byte_len",
+                reason: "byte_len must be > 0".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Unsigned root manifest payload published by a curator or curator quorum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootManifestPayload {
@@ -253,6 +324,10 @@ pub struct RootManifestPayload {
     /// Optional Web-of-Trust sibling curators vouched for by this curator.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommended_curators: Vec<RecommendedCurator>,
+    /// Optional pinned content-addressed codec artifacts (`ZstdDict` dicts & future `NeuralAns` models)
+    /// verified and cached once by clients (`dict_sha256` / `model_sha256` + `bt2_infohash`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codec_artifacts: Vec<CodecArtifactPin>,
 }
 
 impl RootManifestPayload {
@@ -301,7 +376,53 @@ impl RootManifestPayload {
             }
             rec.governance.validate()?;
         }
+        let mut seen_codec_ids = HashSet::new();
+        for pin in &self.codec_artifacts {
+            pin.validate()?;
+            let cid = pin.codec_id.trim();
+            if !seen_codec_ids.insert(cid.to_ascii_lowercase()) {
+                return Err(ManifestError::InvalidManifestField {
+                    field: "codec_artifacts[].codec_id",
+                    reason: format!("duplicate codec_id '{cid}'"),
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// Finds a pinned codec artifact by its lowercase/uppercase 64-hex `artifact_sha256`.
+    pub fn find_codec_artifact_by_sha256(&self, sha256: &str) -> Option<&CodecArtifactPin> {
+        self.codec_artifacts
+            .iter()
+            .find(|c| c.artifact_sha256.eq_ignore_ascii_case(sha256))
+    }
+
+    /// Resolves the best-matching pinned codec artifact for `(codec, language, domain)`,
+    /// checking exact `(lang, domain)` -> `(lang, "*")` -> `("*", domain)` -> `("*", "*")`.
+    pub fn find_codec_artifact_for_bucket(
+        &self,
+        codec: CodecKind,
+        language: &str,
+        domain: &str,
+    ) -> Option<&CodecArtifactPin> {
+        let lang = language.trim().to_ascii_lowercase();
+        let dom = domain.trim().to_ascii_lowercase();
+        let candidates = [
+            (lang.as_str(), dom.as_str()),
+            (lang.as_str(), "*"),
+            ("*", dom.as_str()),
+            ("*", "*"),
+        ];
+        for (l, d) in candidates {
+            if let Some(pin) = self.codec_artifacts.iter().find(|c| {
+                c.codec == codec
+                    && c.language.eq_ignore_ascii_case(l)
+                    && c.domain.eq_ignore_ascii_case(d)
+            }) {
+                return Some(pin);
+            }
+        }
+        None
     }
 
     /// Deterministic canonical JSON representation (lexicographically sorted keys at every object depth).
@@ -560,7 +681,64 @@ mod tests {
             ],
             key_rotation: None,
             recommended_curators: vec![],
+            codec_artifacts: vec![],
         }
+    }
+
+    #[test]
+    fn pinned_codec_artifacts_validate_resolve_and_sign_strictly() {
+        let kp = CuratorKeypair::generate().unwrap();
+        let policy = GovernancePolicy::single_key(&kp.public_key_bytes());
+        let mut payload = sample_payload(kp.ed25519_uri(), 10);
+        payload.codec_artifacts.push(CodecArtifactPin {
+            codec_id: "raivo-dict-en-prose-v1".into(),
+            codec: CodecKind::ZstdDict,
+            language: "en".into(),
+            domain: "prose".into(),
+            artifact_sha256: "aa".repeat(32),
+            bt2_infohash: format!("btmh:1220{}", "bb".repeat(32)),
+            byte_len: 2 * 1024 * 1024,
+            mirror_urls: vec!["https://codecs.example.invalid/raivo-dict-en-prose-v1.zdict".into()],
+            description: Some("2 MiB immutable English prose canonical .rbk Zstd dictionary".into()),
+        });
+        payload.codec_artifacts.push(CodecArtifactPin {
+            codec_id: "raivo-dict-en-stem-v1".into(),
+            codec: CodecKind::ZstdDict,
+            language: "en".into(),
+            domain: "stem".into(),
+            artifact_sha256: "cc".repeat(32),
+            bt2_infohash: format!("btmh:1220{}", "dd".repeat(32)),
+            byte_len: 2 * 1024 * 1024,
+            mirror_urls: vec![],
+            description: None,
+        });
+
+        let signed = SignedRootManifest::sign_new(payload, &kp).unwrap();
+        signed.verify(&policy, Some(10)).unwrap();
+
+        // Lookup by SHA-256 and by (codec, language, domain) bucket
+        assert_eq!(
+            signed
+                .payload
+                .find_codec_artifact_by_sha256(&"aa".repeat(32))
+                .map(|c| c.codec_id.as_str()),
+            Some("raivo-dict-en-prose-v1")
+        );
+        assert_eq!(
+            signed
+                .payload
+                .find_codec_artifact_for_bucket(CodecKind::ZstdDict, "en", "stem")
+                .map(|c| c.codec_id.as_str()),
+            Some("raivo-dict-en-stem-v1")
+        );
+
+        // Tampering with pinned dict_sha256 invalidates the curator's Ed25519 signature!
+        let mut tampered = signed.clone();
+        tampered.payload.codec_artifacts[0].artifact_sha256 = "ff".repeat(32);
+        assert!(matches!(
+            tampered.verify(&policy, Some(10)),
+            Err(ManifestError::InvalidSignature { .. })
+        ));
     }
 
     #[test]

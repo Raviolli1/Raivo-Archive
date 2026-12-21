@@ -8,9 +8,10 @@
 //! - Optional 6-digit pairing PIN (`?pin=...`, `X-Sync-Pin`, or HTTP Basic Auth) for shared Wi-Fi safety.
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
@@ -19,6 +20,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use crate::canonical::{
+    discover_adjacent_asset_pools, is_rbk_file, render_rbk_bytes_to_epub3, render_rbk_bytes_to_html,
+};
 use crate::error::ReaderCoreError;
 use crate::seeder::CachedBookEntry;
 
@@ -54,6 +58,18 @@ impl WifiSyncServer {
         require_pin: bool,
         initial_books: Vec<CachedBookEntry>,
     ) -> Result<Self, ReaderCoreError> {
+        Self::start_with_assets(bind_ip, port, require_pin, initial_books, None)
+    }
+
+    /// Starts the local Wi-Fi Sync server with an optional Tier 2 [`corpus_pack::GlobalAssetPool`]
+    /// directory used when synthesizing EPUB 3.3 / HTML5 on the fly from `.rbk` books.
+    pub fn start_with_assets(
+        bind_ip: &str,
+        port: u16,
+        require_pin: bool,
+        initial_books: Vec<CachedBookEntry>,
+        tier2_assets_dir: Option<PathBuf>,
+    ) -> Result<Self, ReaderCoreError> {
         let listener = TcpListener::bind((bind_ip, port))
             .map_err(|e| ReaderCoreError::WifiSync(format!("bind {bind_ip}:{port} failed: {e}")))?;
         let local_addr = listener.local_addr()?;
@@ -81,6 +97,7 @@ impl WifiSyncServer {
         let books_bg = Arc::clone(&books);
         let stop_bg = Arc::clone(&stop);
         let pin_bg = pin.clone();
+        let assets_bg = tier2_assets_dir.map(Arc::new);
 
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::SeqCst) {
@@ -91,8 +108,14 @@ impl WifiSyncServer {
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                         let books_req = Arc::clone(&books_bg);
                         let pin_req = pin_bg.clone();
+                        let assets_req = assets_bg.clone();
                         thread::spawn(move || {
-                            let _ = handle_http_request(stream, &books_req, pin_req.as_deref());
+                            let _ = handle_http_request(
+                                stream,
+                                &books_req,
+                                pin_req.as_deref(),
+                                assets_req.as_deref().map(PathBuf::as_path),
+                            );
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -164,6 +187,7 @@ fn handle_http_request(
     stream: TcpStream,
     books: &RwLock<HashMap<String, CachedBookEntry>>,
     expected_pin: Option<&str>,
+    tier2_assets_dir: Option<&Path>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
@@ -275,12 +299,71 @@ fn handle_http_request(
     }
 
     if let Some(rest) = path.strip_prefix("/books/") {
-        let sha = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+        let mut segs = rest.split('/');
+        let sha = segs.next().unwrap_or("").to_ascii_lowercase();
+        let req_filename = segs.next().unwrap_or("").to_ascii_lowercase();
+        let query_fmt = parse_query_param(query, "format").map(|f| f.to_ascii_lowercase());
         let entry = books
             .read()
             .ok()
             .and_then(|g| g.get(&sha).cloned());
         if let Some(book) = entry {
+            if is_canonical_rbk_entry(&book) {
+                let want_html = query_fmt.as_deref() == Some("html")
+                    || req_filename.ends_with(".html")
+                    || req_filename.ends_with(".htm");
+                let want_raw_rbk = query_fmt.as_deref() == Some("rbk")
+                    || query_fmt.as_deref() == Some("rbook")
+                    || req_filename.ends_with(".rbk")
+                    || req_filename.ends_with(".rbook");
+
+                if !want_raw_rbk {
+                    if let Ok(raw_rbk) = fs::read(&book.file_path) {
+                        let adjacent = discover_adjacent_asset_pools(&book.file_path);
+                        let mut pools: Vec<&Path> = Vec::new();
+                        if let Some(d) = tier2_assets_dir {
+                            pools.push(d);
+                        }
+                        for adj in &adjacent {
+                            if !pools.contains(&adj.as_path()) {
+                                pools.push(adj.as_path());
+                            }
+                        }
+
+                        if want_html {
+                            if let Ok((_, html)) = render_rbk_bytes_to_html(&raw_rbk, &pools) {
+                                let body = html.into_bytes();
+                                let safe_name = safe_download_filename(&book.title, "html");
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nContent-Disposition: inline; filename=\"{safe_name}\"\r\nETag: \"{}-html\"\r\nConnection: close\r\n\r\n",
+                                    body.len(),
+                                    book.file_sha256
+                                );
+                                let s = reader.get_mut();
+                                s.write_all(header.as_bytes())?;
+                                if method == "GET" {
+                                    s.write_all(&body)?;
+                                }
+                                return s.flush();
+                            }
+                        } else if let Ok((_, epub_bytes)) = render_rbk_bytes_to_epub3(&raw_rbk, &pools) {
+                            let safe_name = safe_download_filename(&book.title, "epub");
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/epub+zip\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{safe_name}\"\r\nETag: \"{}-epub3\"\r\nConnection: close\r\n\r\n",
+                                epub_bytes.len(),
+                                book.file_sha256
+                            );
+                            let s = reader.get_mut();
+                            s.write_all(header.as_bytes())?;
+                            if method == "GET" {
+                                s.write_all(&epub_bytes)?;
+                            }
+                            return s.flush();
+                        }
+                    }
+                }
+            }
+
             if let Ok(mut file) = File::open(&book.file_path) {
                 let len = file.metadata().map(|m| m.len()).unwrap_or(book.size_bytes);
                 let mime = mime_for_format(&book.format);
@@ -303,6 +386,11 @@ fn handle_http_request(
     write_simple_response(reader.get_mut(), 404, "Not Found", "text/plain", b"Not Found")
 }
 
+fn is_canonical_rbk_entry(book: &CachedBookEntry) -> bool {
+    let fmt = book.format.trim().to_ascii_lowercase();
+    fmt == "rbk" || fmt == "rbook" || is_rbk_file(&book.file_path)
+}
+
 fn render_opds_feed(books: &[CachedBookEntry], pin_suffix: &str) -> String {
     let mut xml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -317,9 +405,7 @@ fn render_opds_feed(books: &[CachedBookEntry], pin_suffix: &str) -> String {
     );
 
     for b in books {
-        let filename = safe_download_filename(&b.title, &b.format);
-        let mime = mime_for_format(&b.format);
-        let href = format!("/books/{}/{}{}", b.file_sha256, filename, pin_suffix);
+        let is_rbk = is_canonical_rbk_entry(b);
         let author = b.author.as_deref().unwrap_or("Unknown Author");
         xml.push_str("  <entry>\n");
         xml.push_str(&format!("    <id>urn:sha256:{}</id>\n", b.file_sha256));
@@ -334,17 +420,46 @@ fn render_opds_feed(books: &[CachedBookEntry], pin_suffix: &str) -> String {
                 escape_xml(lang)
             ));
         }
-        xml.push_str(&format!(
-            "    <summary>{} · {} bytes</summary>\n",
-            escape_xml(&b.format.to_ascii_uppercase()),
-            b.size_bytes
-        ));
-        xml.push_str(&format!(
-            "    <link rel=\"http://opds-spec.org/acquisition\" href=\"{}\" type=\"{}\" length=\"{}\"/>\n",
-            escape_xml(&href),
-            mime,
-            b.size_bytes
-        ));
+        if is_rbk {
+            let epub_name = safe_download_filename(&b.title, "epub");
+            let html_name = safe_download_filename(&b.title, "html");
+            let rbk_name = safe_download_filename(&b.title, "rbk");
+            let epub_href = format!("/books/{}/{}{}", b.file_sha256, epub_name, pin_suffix);
+            let html_href = format!("/books/{}/{}{}", b.file_sha256, html_name, pin_suffix);
+            let rbk_href = format!("/books/{}/{}{}", b.file_sha256, rbk_name, pin_suffix);
+            xml.push_str(&format!(
+                "    <summary>RBK → EPUB 3.3 (on the fly) · {} bytes canonical</summary>\n",
+                b.size_bytes
+            ));
+            xml.push_str(&format!(
+                "    <link rel=\"http://opds-spec.org/acquisition\" href=\"{}\" type=\"application/epub+zip\"/>\n",
+                escape_xml(&epub_href)
+            ));
+            xml.push_str(&format!(
+                "    <link rel=\"http://opds-spec.org/acquisition\" href=\"{}\" type=\"text/html\"/>\n",
+                escape_xml(&html_href)
+            ));
+            xml.push_str(&format!(
+                "    <link rel=\"http://opds-spec.org/acquisition\" href=\"{}\" type=\"application/vnd.raivo.rbook\" length=\"{}\"/>\n",
+                escape_xml(&rbk_href),
+                b.size_bytes
+            ));
+        } else {
+            let filename = safe_download_filename(&b.title, &b.format);
+            let mime = mime_for_format(&b.format);
+            let href = format!("/books/{}/{}{}", b.file_sha256, filename, pin_suffix);
+            xml.push_str(&format!(
+                "    <summary>{} · {} bytes</summary>\n",
+                escape_xml(&b.format.to_ascii_uppercase()),
+                b.size_bytes
+            ));
+            xml.push_str(&format!(
+                "    <link rel=\"http://opds-spec.org/acquisition\" href=\"{}\" type=\"{}\" length=\"{}\"/>\n",
+                escape_xml(&href),
+                mime,
+                b.size_bytes
+            ));
+        }
         xml.push_str("  </entry>\n");
     }
 
@@ -355,18 +470,48 @@ fn render_opds_feed(books: &[CachedBookEntry], pin_suffix: &str) -> String {
 fn render_eink_portal(books: &[CachedBookEntry], pin_suffix: &str) -> String {
     let mut rows = String::new();
     for b in books {
-        let filename = safe_download_filename(&b.title, &b.format);
-        let href = format!("/books/{}/{}{}", b.file_sha256, filename, pin_suffix);
         let author = b.author.as_deref().unwrap_or("Unknown Author");
         let kb = b.size_bytes.div_ceil(1024);
-        rows.push_str(&format!(
-            "<li><a href=\"{}\"><strong>{}</strong></a> — {} <span>[{} · {} KiB]</span></li>\n",
-            escape_xml(&href),
-            escape_xml(&b.title),
-            escape_xml(author),
-            escape_xml(&b.format.to_ascii_uppercase()),
-            kb
-        ));
+        if is_canonical_rbk_entry(b) {
+            let epub_href = format!(
+                "/books/{}/{}{}",
+                b.file_sha256,
+                safe_download_filename(&b.title, "epub"),
+                pin_suffix
+            );
+            let html_href = format!(
+                "/books/{}/{}{}",
+                b.file_sha256,
+                safe_download_filename(&b.title, "html"),
+                pin_suffix
+            );
+            let rbk_href = format!(
+                "/books/{}/{}{}",
+                b.file_sha256,
+                safe_download_filename(&b.title, "rbk"),
+                pin_suffix
+            );
+            rows.push_str(&format!(
+                "<li><a href=\"{}\"><strong>{}</strong></a> — {} <span>[RBK → EPUB 3.3 · {} KiB]</span> · <a href=\"{}\">HTML</a> · <a href=\"{}\">RBK</a></li>\n",
+                escape_xml(&epub_href),
+                escape_xml(&b.title),
+                escape_xml(author),
+                kb,
+                escape_xml(&html_href),
+                escape_xml(&rbk_href),
+            ));
+        } else {
+            let filename = safe_download_filename(&b.title, &b.format);
+            let href = format!("/books/{}/{}{}", b.file_sha256, filename, pin_suffix);
+            rows.push_str(&format!(
+                "<li><a href=\"{}\"><strong>{}</strong></a> — {} <span>[{} · {} KiB]</span></li>\n",
+                escape_xml(&href),
+                escape_xml(&b.title),
+                escape_xml(author),
+                escape_xml(&b.format.to_ascii_uppercase()),
+                kb
+            ));
+        }
     }
     if rows.is_empty() {
         rows.push_str("<li>No books downloaded locally yet.</li>");
@@ -445,6 +590,8 @@ fn parse_query_param(query: &str, key: &str) -> Option<String> {
 pub(crate) fn mime_for_format(format: &str) -> &'static str {
     match format.trim().to_ascii_lowercase().as_str() {
         "epub" => "application/epub+zip",
+        "rbk" | "rbook" => "application/vnd.raivo.rbook",
+        "html" | "htm" => "text/html; charset=utf-8",
         "pdf" => "application/pdf",
         "fb2" | "fb2.zip" => "application/x-fictionbook+xml",
         "djvu" => "image/vnd.djvu",

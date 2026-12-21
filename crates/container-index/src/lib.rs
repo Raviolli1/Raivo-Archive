@@ -3,6 +3,7 @@
 pub mod bencode;
 pub mod indexer;
 pub mod parquet_io;
+pub mod rpk;
 pub mod tar;
 pub mod torrent;
 pub mod verify;
@@ -13,9 +14,17 @@ pub use parquet_io::{
     container_offset_arrow_schema, read_records_parquet, write_records_jsonl,
     write_records_parquet, ContainerParquetWriter, ParquetIoError,
 };
+pub use rpk::{
+    decode_rpk_frame_entry, decode_rpk_frame_entry_with_custom_codec,
+    parse_rpk_dictionary_from_piece0, read_rpk_dictionary, scan_rpk, RpfFrameHeader, RpkBookEntry,
+    RpkDecodedEntry, RpkError, RpkFooterIndex, RpkFrameMeta, RpkHeader, RpkPackStats, RpkTrailer,
+    RPF_HEADER_LEN, RPF_MAGIC, RPK_FLAG_EXTERNAL_CODEC_DICT, RPK_FLAG_EXTERNAL_NEURAL_MODEL,
+    RPK_HEADER_LEN, RPK_MAGIC, RPK_TRAILER_LEN,
+};
 pub use torrent::{TorrentError, TorrentFileEntry, TorrentMeta, TorrentVersion};
 pub use verify::{
-    extract_and_verify_from_stream, VerifiedSlice, VerifyError, VirtualTorrentStream,
+    extract_and_verify_from_stream, extract_and_verify_from_stream_with_dict, VerifiedSlice,
+    VerifyError, VirtualTorrentStream,
 };
 pub use zip::{
     is_deferred_lfh_zip_record, locate_zip_central_directory_from_tail,

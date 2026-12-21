@@ -19,12 +19,13 @@ use manifest::{
 use pin_daemon::PinCatalogFile;
 use reader_core::{
     build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, ComicPagePayload,
-    CuratorSyncSummary, DownloadJob, DownloadRequest, NostrDirectoryRefreshReport,
-    NostrIdentityView, NostrPublishReport, NostrRelayPreset, NostrRelaySubscription,
-    OpdsCatalogPreset, OpdsCatalogView, PackImportReport, ParsedComicBook, ParsedEpubBook,
-    PublishPreview, PublishShardRequest, PublishShardResult, PublishedShardProfile, ReaderEngine,
-    ReaderSearchRequest, ReaderSettings, ReadingProgress, StorageLocationUpdate,
-    SwarmTrackerImportReport, SwarmTrackerPreview, UpdateCheckResult, WifiSyncStatus,
+    CuratorSyncSummary, DownloadJob, DownloadRequest, ExportedBookFile, InstalledCodecInfo,
+    NostrDirectoryRefreshReport, NostrIdentityView, NostrPublishReport, NostrRelayPreset,
+    NostrRelaySubscription, OpdsCatalogPreset, OpdsCatalogView, PackImportReport, ParsedComicBook,
+    ParsedEpubBook, PublishPreview, PublishShardRequest, PublishShardResult, PublishedShardProfile,
+    ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress, RpkPackOverview,
+    StorageLocationUpdate, SwarmTrackerImportReport, SwarmTrackerPreview, UpdateCheckResult,
+    WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -465,6 +466,151 @@ async fn open_readable_book(
 }
 
 #[tauri::command]
+async fn export_book_epub3(
+    state: State<'_, AppState>,
+    file_sha256: String,
+    output_path: Option<String>,
+) -> Result<ExportedBookFile, String> {
+    let engine = Arc::clone(&state.engine);
+    let out = output_path
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .export_book_as_epub3(&file_sha256, out.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn export_book_html(
+    state: State<'_, AppState>,
+    file_sha256: String,
+    output_path: Option<String>,
+) -> Result<ExportedBookFile, String> {
+    let engine = Arc::clone(&state.engine);
+    let out = output_path
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .export_book_as_html(&file_sha256, out.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn inspect_rpk_pack(
+    state: State<'_, AppState>,
+    rpk_path: String,
+) -> Result<RpkPackOverview, String> {
+    let engine = Arc::clone(&state.engine);
+    let path = PathBuf::from(rpk_path.trim());
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.inspect_local_rpk(&path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_rpk_book(
+    state: State<'_, AppState>,
+    rpk_path: String,
+    edition_id_or_index: String,
+) -> Result<ParsedEpubBook, String> {
+    let engine = Arc::clone(&state.engine);
+    let path = PathBuf::from(rpk_path.trim());
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .open_book_from_rpk(&path, &edition_id_or_index)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn export_rpk_book(
+    state: State<'_, AppState>,
+    rpk_path: String,
+    edition_id_or_index: String,
+    format: String,
+    output_path: Option<String>,
+) -> Result<ExportedBookFile, String> {
+    let engine = Arc::clone(&state.engine);
+    let path = PathBuf::from(rpk_path.trim());
+    let out = output_path
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .export_book_from_rpk(&path, &edition_id_or_index, &format, out.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_rpk_book(
+    state: State<'_, AppState>,
+    rpk_path: String,
+    edition_id_or_index: String,
+) -> Result<CachedBookEntry, String> {
+    let engine = Arc::clone(&state.engine);
+    let path = PathBuf::from(rpk_path.trim());
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .import_book_from_rpk(&path, &edition_id_or_index)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn install_codec_artifact(
+    state: State<'_, AppState>,
+    path: String,
+    expected_sha256: Option<String>,
+) -> Result<InstalledCodecInfo, String> {
+    let engine = Arc::clone(&state.engine);
+    let p = PathBuf::from(path.trim());
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .install_codec_artifact(&p, expected_sha256.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_installed_codecs(state: State<'_, AppState>) -> Result<Vec<InstalledCodecInfo>, String> {
+    Ok(state.engine.list_installed_codecs())
+}
+
+#[tauri::command]
+async fn sync_pinned_codecs(
+    state: State<'_, AppState>,
+) -> Result<Vec<InstalledCodecInfo>, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.sync_pinned_codecs().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn inspect_cbz_book(
     state: State<'_, AppState>,
     file_sha256: String,
@@ -750,6 +896,105 @@ async fn pick_catalog_file(app: tauri::AppHandle) -> Result<Option<String>, Stri
     {
         let _ = app;
         Err("File picker is only available on desktop platforms.".into())
+    }
+}
+
+#[tauri::command]
+async fn pick_rpk_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let picked = app
+                .dialog()
+                .file()
+                .set_title("Choose Raivo Solid Pack (.rpk)")
+                .add_filter("Raivo Solid Pack", &["rpk"])
+                .blocking_pick_file();
+            Ok(picked.and_then(|fp| {
+                fp.into_path()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Err("File picker is only available on desktop platforms.".into())
+    }
+}
+
+#[tauri::command]
+async fn pick_codec_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let picked = app
+                .dialog()
+                .file()
+                .set_title("Choose Verified Codec Artifact (.zdict / .rnlm)")
+                .add_filter("Raivo Codec Artifacts", &["zdict", "rnlm"])
+                .blocking_pick_file();
+            Ok(picked.and_then(|fp| {
+                fp.into_path()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Err("File picker is only available on desktop platforms.".into())
+    }
+}
+
+#[tauri::command]
+async fn pick_export_save_path(
+    app: tauri::AppHandle,
+    default_name: String,
+    format: String,
+) -> Result<Option<String>, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let clean_fmt = format.trim().trim_start_matches('.').to_ascii_lowercase();
+        let (title, filter_name, ext) = match clean_fmt.as_str() {
+            "html" | "htm" => ("Export Standalone HTML5 Book", "HTML Document", "html"),
+            "rbk" | "rbook" => ("Export Canonical Raivo Book (.rbk)", "Raivo Canonical Book", "rbk"),
+            _ => ("Export EPUB 3.3 Book", "EPUB 3.3 Ebook", "epub"),
+        };
+        let suggested = if default_name.trim().is_empty() {
+            format!("book.{ext}")
+        } else if default_name.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+            default_name
+        } else {
+            format!("{default_name}.{ext}")
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            let picked = app
+                .dialog()
+                .file()
+                .set_title(title)
+                .set_file_name(&suggested)
+                .add_filter(filter_name, &[ext])
+                .blocking_save_file();
+            Ok(picked.and_then(|fp| {
+                fp.into_path()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, default_name, format);
+        Ok(None)
     }
 }
 
@@ -1532,6 +1777,7 @@ pub fn bootstrap_sample_public_domain_library(
                 mirror_urls: vec![],
                 local_shard_dir: Some(shard_c.to_string_lossy().into_owned()),
             }],
+            codec_artifacts: vec![],
         },
         &k1,
     )
@@ -1559,6 +1805,7 @@ pub fn bootstrap_sample_public_domain_library(
                 mirror_urls: vec![],
                 local_shard_dir: Some(shard_c.to_string_lossy().into_owned()),
             }],
+            codec_artifacts: vec![],
         },
         &k2,
     )
@@ -1769,6 +2016,15 @@ pub fn run() {
             import_local_book,
             open_epub_book,
             open_readable_book,
+            export_book_epub3,
+            export_book_html,
+            inspect_rpk_pack,
+            open_rpk_book,
+            export_rpk_book,
+            import_rpk_book,
+            install_codec_artifact,
+            list_installed_codecs,
+            sync_pinned_codecs,
             inspect_cbz_book,
             read_cbz_page_base64,
             open_book_external,
@@ -1788,6 +2044,9 @@ pub fn run() {
             publish_curator_shard,
             pick_folder_path,
             pick_catalog_file,
+            pick_rpk_file,
+            pick_codec_file,
+            pick_export_save_path,
             open_local_folder,
             check_for_updates,
             install_latest_update,

@@ -10,6 +10,8 @@
     deleteLocalBook,
     discoverNostrDirectory,
     enableStarterCatalog,
+    exportBookEpub3,
+    exportBookHtml,
     exportCuratorInvite,
     exportCuratorPack,
     exportSwarmTrackerPinCatalog,
@@ -33,6 +35,7 @@
     openBooksFolder,
     openReleasePage,
     pickBooksStorageFolder,
+    pickExportSavePath,
     previewCuratorInput,
     previewSwarmTracker,
     publishBookToNostr,
@@ -70,6 +73,7 @@
   import CuratorImportModal from './lib/components/CuratorImportModal.svelte';
   import PublishShardModal from './lib/components/PublishShardModal.svelte';
   import ReaderModal from './lib/components/ReaderModal.svelte';
+  import RpkBrowserModal from './lib/components/RpkBrowserModal.svelte';
   import WifiSyncModal from './lib/components/WifiSyncModal.svelte';
   import WorkDetailDrawer from './lib/components/WorkDetailDrawer.svelte';
   import type {
@@ -95,6 +99,8 @@
     PublishShardResult,
     PublishedShardProfile,
     ReaderSettings,
+    RpkBookSummary,
+    RpkReaderSource,
     SearchSort,
     StarterCatalogInfo,
     SwarmTrackerPreview,
@@ -130,11 +136,15 @@
   let refreshingNostrDir = $state<boolean>(false);
   let publishingCuratorAlias = $state<string | null>(null);
   let publishingBookSha = $state<string | null>(null);
+  let exportingBookSha = $state<string | null>(null);
   let downloadingSha = $state<Record<string, boolean>>({});
   let openReaderBook = $state<CachedBookEntry | null>(null);
+  let openReaderRpk = $state<RpkReaderSource | null>(null);
   let selectedDetailHit = $state<FederatedSearchHit | null>(null);
   let showWifiModal = $state<boolean>(false);
   let showPublishModal = $state<boolean>(false);
+  let showRpkModal = $state<boolean>(false);
+  let rpkInitialPath = $state<string>('');
   let publishInitialLibrary = $state<boolean>(false);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -275,6 +285,7 @@
       return raw;
     }
     return [
+      { value: 'rbk', count: 0 },
       { value: 'epub', count: 0 },
       { value: 'pdf', count: 0 },
       { value: 'fb2', count: 0 },
@@ -1094,11 +1105,18 @@
 
   async function handleImportBook(ev: SubmitEvent) {
     ev.preventDefault();
-    if (!importPath.trim()) return;
+    const trimmed = importPath.trim();
+    if (!trimmed) return;
+    if (trimmed.toLowerCase().endsWith('.rpk')) {
+      rpkInitialPath = trimmed;
+      showRpkModal = true;
+      importPath = '';
+      return;
+    }
     notice = null;
     try {
       const added = await importLocalBook({
-        path: importPath.trim(),
+        path: trimmed,
         title: importTitle.trim() || null,
         author: null,
         language: null,
@@ -1114,6 +1132,64 @@
     } catch (err) {
       notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  async function handleExportBook(book: CachedBookEntry, format: 'epub' | 'html') {
+    exportingBookSha = book.file_sha256;
+    notice = null;
+    try {
+      const safeStem =
+        book.title
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 64) || 'book';
+      let chosenPath: string | null = null;
+      if (isTauriRuntime()) {
+        chosenPath = await pickExportSavePath(safeStem, format);
+        if (chosenPath === null) return;
+      }
+      const res =
+        format === 'epub'
+          ? await exportBookEpub3(book.file_sha256, chosenPath)
+          : await exportBookHtml(book.file_sha256, chosenPath);
+      notice = {
+        kind: 'info',
+        text: t('modal.reader.exported_to', {
+          format: res.format.toUpperCase(),
+          size: formatBytes(res.byte_len),
+          path: res.output_path,
+        }),
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      exportingBookSha = null;
+    }
+  }
+
+  function handleOpenBookFromRpk(rpkPath: string, entry: RpkBookSummary) {
+    showRpkModal = false;
+    openReaderRpk = { rpkPath, editionId: entry.edition_id };
+    openReaderBook = {
+      file_sha256: entry.rbk_sha256 || entry.edition_id,
+      work_cluster_id: entry.work_cluster_id,
+      title: entry.title,
+      author: entry.author,
+      format: 'rbk',
+      language: entry.language,
+      year: null,
+      size_bytes: entry.rbk_byte_len,
+      bt2_merkle_root: null,
+      v2_infohash: null,
+      v2_torrent_path: null,
+      file_path: rpkPath,
+      acquired_at: Math.floor(Date.now() / 1000),
+      last_accessed_at: Math.floor(Date.now() / 1000),
+      pinned_by_user: false,
+      seeding_active: false,
+      bytes_uploaded: 0,
+      source_tier: 'rpk-extracted',
+    };
   }
 
   async function handleSaveSettings(ev: SubmitEvent) {
@@ -2203,19 +2279,32 @@
       {/if}
 
       <section class="panel">
-        <div class="meter-header" style="margin-bottom: 4px;">
+        <div class="meter-header" style="margin-bottom: 4px; flex-wrap: wrap; gap: 8px;">
           <div>
             <h2 style="margin-bottom: 2px;">{t('library.import_title')}</h2>
             <p class="panel-sub" style="margin-bottom: 0;">{t('library.import_sub')}</p>
           </div>
-          <button
-            id="library-publish-shard-btn"
-            type="button"
-            class="btn btn-primary btn-sm"
-            onclick={() => openPublishStudio(true)}
-          >
-            {t('publish.open_from_library')}
-          </button>
+          <div class="action-row">
+            <button
+              id="library-browse-rpk-btn"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              onclick={() => {
+                rpkInitialPath = '';
+                showRpkModal = true;
+              }}
+            >
+              {t('library.browse_rpk')}
+            </button>
+            <button
+              id="library-publish-shard-btn"
+              type="button"
+              class="btn btn-primary btn-sm"
+              onclick={() => openPublishStudio(true)}
+            >
+              {t('publish.open_from_library')}
+            </button>
+          </div>
         </div>
         <form class="form-grid" style="margin-top: 12px;" onsubmit={handleImportBook}>
           <div class="field">
@@ -2223,7 +2312,7 @@
             <input
               id="import-path"
               type="text"
-              placeholder="/path/to/book.epub (.fb2, .cbz, .pdf, .djvu, .mobi, .txt)"
+              placeholder="/path/to/book.rbk (.rpk, .epub, .fb2, .cbz, .pdf, .djvu, .mobi, .txt)"
               bind:value={importPath}
             />
           </div>
@@ -2286,9 +2375,33 @@
               </div>
               <div class="book-actions">
                 <div class="action-row" style="flex-wrap: wrap;">
-                  <button class="btn btn-primary" onclick={() => (openReaderBook = book)}>
+                  <button
+                    class="btn btn-primary"
+                    onclick={() => {
+                      openReaderRpk = null;
+                      openReaderBook = book;
+                    }}
+                  >
                     {t('library.open_reader')}
                   </button>
+                  {#if book.format.toLowerCase() === 'rbk' || book.format.toLowerCase() === 'rbook'}
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      disabled={exportingBookSha === book.file_sha256}
+                      onclick={() => void handleExportBook(book, 'epub')}
+                    >
+                      {t('modal.reader.export_epub')}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost"
+                      disabled={exportingBookSha === book.file_sha256}
+                      onclick={() => void handleExportBook(book, 'html')}
+                    >
+                      {t('modal.reader.export_html')}
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="btn btn-secondary"
@@ -3302,8 +3415,12 @@
 {#if openReaderBook}
   <ReaderModal
     book={openReaderBook}
+    rpkSource={openReaderRpk}
     locale={activeLocale}
-    onclose={() => (openReaderBook = null)}
+    onclose={() => {
+      openReaderBook = null;
+      openReaderRpk = null;
+    }}
     onopenwifi={() => (showWifiModal = true)}
   />
 {/if}
@@ -3319,6 +3436,7 @@
     ondownloadmirror={(doc, mirror, all) => void handleDownloadPreferredMirror(doc, mirror, all)}
     onread={(book) => {
       selectedDetailHit = null;
+      openReaderRpk = null;
       openReaderBook = book;
     }}
     onopenexternal={(book) => void handleOpenExternalBook(book)}
@@ -3327,6 +3445,17 @@
       showWifiModal = true;
     }}
     ontogglepin={(book) => void handleTogglePin(book)}
+    onexport={(book, fmt) => void handleExportBook(book, fmt)}
+  />
+{/if}
+
+{#if showRpkModal}
+  <RpkBrowserModal
+    initialPath={rpkInitialPath}
+    locale={activeLocale}
+    onclose={() => (showRpkModal = false)}
+    onopenbook={(rpkPath, entry) => handleOpenBookFromRpk(rpkPath, entry)}
+    onimported={() => void refreshAll()}
   />
 {/if}
 

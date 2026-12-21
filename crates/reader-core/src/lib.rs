@@ -10,6 +10,7 @@
 //! - [`WifiSyncServer`]: Local Wi-Fi OPDS 1.2 feed (KOReader, Moon+, PocketBook) + zero-JS
 //!   E-Ink browser portal with optional 6-digit pairing PIN.
 
+pub mod canonical;
 pub mod config;
 pub mod engine;
 pub mod epub;
@@ -22,6 +23,14 @@ pub mod seeder;
 pub mod updater;
 pub mod wifi_sync;
 
+pub use canonical::{
+    canonical_book_to_parsed, extract_rbk_from_rpk, inspect_rpk_pack,
+    install_codec_artifact_into_cas, is_rbk_bytes, is_rbk_file, is_rpk_bytes,
+    list_installed_codecs_in_dirs, open_rpk_book_parsed, parse_rbk_bytes, parse_rbk_file,
+    render_book_bytes_to_epub3, render_book_bytes_to_html, render_rbk_bytes_to_epub3,
+    render_rbk_bytes_to_html, ExportedBookFile, InstalledCodecInfo, RpkBookSummary,
+    RpkPackOverview,
+};
 pub use config::{
     normalize_ui_locale, ReaderSettings, DEFAULT_ROLLING_CACHE_BYTES, DEFAULT_UI_LOCALE,
     DEFAULT_UPLOAD_LIMIT_KBPS,
@@ -39,8 +48,9 @@ pub use epub::{
 pub use error::ReaderCoreError;
 pub use formats::{
     inspect_cbz_bytes, inspect_cbz_file, normalize_format_hint, parse_fb2_bytes, parse_fb2_file,
-    parse_readable_book_file, parse_txt_bytes, parse_txt_file, read_cbz_page_bytes,
-    read_cbz_page_file, ComicPageInfo, ComicPagePayload, ParsedComicBook,
+    parse_readable_book_file, parse_readable_book_file_with_assets, parse_txt_bytes,
+    parse_txt_file, read_cbz_page_bytes, read_cbz_page_file, ComicPageInfo, ComicPagePayload,
+    ParsedComicBook,
 };
 pub use manifest::WorkMirrorSource;
 pub use nostr::{

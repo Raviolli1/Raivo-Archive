@@ -30,6 +30,7 @@
     onopenexternal: (book: CachedBookEntry) => void;
     onopenwifi: () => void;
     ontogglepin?: (book: CachedBookEntry) => void;
+    onexport?: (book: CachedBookEntry, format: 'epub' | 'html') => void;
   }
 
   let {
@@ -44,6 +45,7 @@
     onopenexternal,
     onopenwifi,
     ontogglepin,
+    onexport,
   }: Props = $props();
 
   const t = $derived(createTranslator(locale));
@@ -287,6 +289,14 @@
               <button class="btn btn-secondary" onclick={onopenwifi}>
                 {t('discover.ereader_btn')}
               </button>
+              {#if onexport && (cached.format.toLowerCase() === 'rbk' || cached.format.toLowerCase() === 'rbook')}
+                <button class="btn btn-secondary" onclick={() => onexport?.(cached, 'epub')}>
+                  {t('modal.reader.export_epub')}
+                </button>
+                <button class="btn btn-ghost" onclick={() => onexport?.(cached, 'html')}>
+                  {t('modal.reader.export_html')}
+                </button>
+              {/if}
               {#if ontogglepin}
                 <button class="btn btn-ghost" onclick={() => ontogglepin?.(cached)}>
                   {cached.pinned_by_user ? t('library.unpin') : t('library.pin')}

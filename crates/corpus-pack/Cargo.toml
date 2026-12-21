@@ -1,0 +1,24 @@
+[package]
+name = "corpus-pack"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Piece-aligned seekable solid packs (.rpk), locality sorting, intra-frame edition-delta coding, ZstdDictV1 domain dictionary training, and Global Tier 2 Content-Addressed Asset Pool."
+
+[dependencies]
+archive-schema.workspace = true
+canonical-ir.workspace = true
+container-index.workspace = true
+crc32fast.workspace = true
+hex.workspace = true
+neural-codec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+sha1.workspace = true
+tempfile.workspace = true

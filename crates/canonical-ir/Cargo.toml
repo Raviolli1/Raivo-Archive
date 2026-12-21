@@ -1,0 +1,21 @@
+[package]
+name = "canonical-ir"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Raivo Canonical Book IR (.rbook): deterministic RFC 8949 CBOR AST, semantic importers (EPUB, FB2, TXT/MD, born-digital PDF, VLM-OCR), on-the-fly EPUB 3/HTML renderers, and Git-for-Books structural edition diffing"
+
+[dependencies]
+archive-schema.workspace = true
+base64.workspace = true
+container-index.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

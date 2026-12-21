@@ -40,9 +40,9 @@ pub use federation::{
 pub use tantivy_p2p_vfs::FacetBucket;
 pub use keygen::{verify_ed25519_strict, CuratorKeyFile, CuratorKeypair};
 pub use model::{
-    format_bt2_uri, normalize_bt2_hash, CuratorSignature, DeltaPointer, GovernancePolicy,
-    KeyRotationNotice, RecommendedCurator, RootManifestPayload, SignedRootManifest,
-    VerifiedManifestReport, MANIFEST_SCHEMA_VERSION,
+    format_bt2_uri, normalize_bt2_hash, CodecArtifactPin, CodecKind, CuratorSignature,
+    DeltaPointer, GovernancePolicy, KeyRotationNotice, RecommendedCurator, RootManifestPayload,
+    SignedRootManifest, VerifiedManifestReport, MANIFEST_SCHEMA_VERSION,
 };
 pub use nostr::{
     fetch_relay_nip11_info, generate_nostr_secret_key, nostr_pubkey_hex, sign_nostr_event,

@@ -1568,6 +1568,7 @@ mod tests {
             bootstrap_relays: vec!["onion:testlibrary.onion/manifest.json".into()],
             key_rotation: None,
             recommended_curators: vec![],
+            codec_artifacts: vec![],
         };
         let mut m = SignedRootManifest::sign_new(payload, signers[0]).unwrap();
         for kp in &signers[1..] {

@@ -73,7 +73,7 @@ pub fn parse_epub_bytes(bytes: &[u8]) -> Result<ParsedEpubBook, ReaderCoreError>
                 dec.read_to_end(&mut out)?;
                 out
             }
-            CompressionFlag::ZipZstd | CompressionFlag::Unsupported => continue,
+            _ => continue,
         };
         entry_map.insert(normalize_zip_path(&entry.path), unpacked);
     }

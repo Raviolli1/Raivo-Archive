@@ -409,6 +409,7 @@ mod tests {
                 bootstrap_relays: vec![],
                 key_rotation: None,
                 recommended_curators: vec![],
+                codec_artifacts: vec![],
             },
             kp,
         )

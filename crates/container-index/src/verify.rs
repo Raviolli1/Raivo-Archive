@@ -10,12 +10,13 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use archive_schema::{CompressionFlag, ContainerOffsetRecord, MultiHasher};
+use archive_schema::{CompressionFlag, ContainerOffsetRecord, ContainerType, MultiHasher};
 use flate2::read::DeflateDecoder;
 use sha1::{Digest as _, Sha1};
 use thiserror::Error;
 
 use crate::indexer::resolve_on_disk;
+use crate::rpk::{decode_rpk_frame_entry, RpkDecodedEntry, RpkError};
 use crate::torrent::TorrentMeta;
 
 #[derive(Debug, Error)]
@@ -53,6 +54,10 @@ pub enum VerifyError {
     MissingTorrentFile(String),
     #[error("ZIP local file header resolution failed: {0}")]
     ZipHeader(String),
+    #[error("RaivoPack (.rpk) decode error: {0}")]
+    Rpk(#[from] RpkError),
+    #[error("RaivoPack entry is a structural EditionDelta; use corpus-pack or bt-slicer to reconstruct")]
+    RaivoPackDeltaRequiresReconstructor,
 }
 
 /// Verified extraction output alongside the number of raw piece bytes fetched.
@@ -72,6 +77,17 @@ pub fn extract_and_verify_from_stream<R: Read + Seek>(
     stream: &mut R,
     total_stream_len: u64,
     record: &ContainerOffsetRecord,
+) -> Result<VerifiedSlice, VerifyError> {
+    extract_and_verify_from_stream_with_dict(stream, total_stream_len, record, None)
+}
+
+/// Same as [`extract_and_verify_from_stream`], accepting an optional trained Zstd dictionary
+/// for `ContainerType::RaivoPack` frames encoded with `CompressionFlag::ZstdDict`.
+pub fn extract_and_verify_from_stream_with_dict<R: Read + Seek>(
+    stream: &mut R,
+    total_stream_len: u64,
+    record: &ContainerOffsetRecord,
+    rpk_dict: Option<&[u8]>,
 ) -> Result<VerifiedSlice, VerifyError> {
     if record.piece_sha1_list.is_empty() {
         return Err(VerifyError::MissingPieceHashes);
@@ -120,15 +136,27 @@ pub fn extract_and_verify_from_stream<R: Read + Seek>(
         &raw_pieces_buf[slice_start..slice_end]
     };
 
-    let extracted = match record.compression_flag {
-        CompressionFlag::None => stored_payload.to_vec(),
-        CompressionFlag::ZipDeflate => {
-            let mut dec = DeflateDecoder::new(stored_payload);
-            let mut out = Vec::with_capacity(record.uncompressed_length as usize);
-            dec.read_to_end(&mut out)?;
-            out
+    let extracted = if record.container_type == ContainerType::RaivoPack {
+        match decode_rpk_frame_entry(stored_payload, record.raw_compression_method, rpk_dict)? {
+            RpkDecodedEntry::FullRbk(bytes) => bytes,
+            RpkDecodedEntry::EditionDelta { .. } => {
+                return Err(VerifyError::RaivoPackDeltaRequiresReconstructor);
+            }
         }
-        other => return Err(VerifyError::UnsupportedCompression(other)),
+    } else {
+        match record.compression_flag {
+            CompressionFlag::None => stored_payload.to_vec(),
+            CompressionFlag::ZipDeflate => {
+                let mut dec = DeflateDecoder::new(stored_payload);
+                let mut out = Vec::with_capacity(record.uncompressed_length as usize);
+                dec.read_to_end(&mut out)?;
+                out
+            }
+            CompressionFlag::ZipZstd => {
+                zstd::bulk::decompress(stored_payload, record.uncompressed_length as usize)?
+            }
+            other => return Err(VerifyError::UnsupportedCompression(other)),
+        }
     };
 
     if extracted.len() as u64 != record.uncompressed_length {

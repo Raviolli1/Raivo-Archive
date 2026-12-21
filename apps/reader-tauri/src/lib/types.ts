@@ -613,6 +613,70 @@ export interface PublishShardResult {
   warnings: string[];
 }
 
+export interface RpkBookSummary {
+  index: number;
+  edition_id: string;
+  work_cluster_id: string;
+  title: string;
+  author: string | null;
+  language: string | null;
+  domain: string | null;
+  frame_index: number;
+  entry_index: number;
+  is_delta: boolean;
+  base_edition_id: string | null;
+  rbk_byte_len: number;
+  source_byte_len: number;
+  rbk_sha256: string;
+  asset_count: number;
+}
+
+export interface RpkPackOverview {
+  path: string;
+  shard_name: string;
+  piece_length: number;
+  compression_stage:
+    | 'neural_ans'
+    | 'zstd_dict_external'
+    | 'zstd_dict_inline'
+    | 'zstd_solid'
+    | 'none'
+    | string;
+  codec_id: string | null;
+  dict_sha256: string | null;
+  external_codec_required: boolean;
+  external_codec_installed: boolean;
+  book_count: number;
+  base_book_count: number;
+  delta_book_count: number;
+  frame_count: number;
+  total_source_bytes: number;
+  total_raw_rbk_bytes: number;
+  final_rpk_bytes: number;
+  books: RpkBookSummary[];
+}
+
+export interface ExportedBookFile {
+  format: string;
+  output_path: string;
+  byte_len: number;
+  file_sha256: string;
+  title: string;
+}
+
+export interface InstalledCodecInfo {
+  codec_id: string;
+  codec: 'zstd_dict' | 'neural_ans' | string;
+  artifact_sha256: string;
+  byte_len: number;
+  cached_path: string;
+}
+
+export interface RpkReaderSource {
+  rpkPath: string;
+  editionId: string;
+}
+
 
 
 

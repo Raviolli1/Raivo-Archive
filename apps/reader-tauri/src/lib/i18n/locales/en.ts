@@ -372,6 +372,28 @@ export const en = {
   'publish.copied': 'Copied',
   'publish.publish_another': 'Publish Another Update',
   'publish.done': 'Done',
+  'modal.reader.export_epub': 'EPUB 3.3',
+  'modal.reader.export_html': 'HTML',
+  'modal.reader.exporting': 'Exporting…',
+  'modal.reader.exported_to': 'Exported {format} ({size}) → {path}',
+  'library.browse_rpk': 'Browse .rpk Pack',
+  'rpk.modal_title': 'Raivo Solid Pack (.rpk) Browser',
+  'rpk.modal_sub':
+    'Inspect piece-aligned canonical packs in O(1), read any edition directly, or synthesize EPUB 3.3 and HTML5 on the fly.',
+  'rpk.path_label': 'Local .rpk File Path',
+  'rpk.inspect_btn': 'Inspect Pack',
+  'rpk.inspecting': 'Scanning pack footer…',
+  'rpk.filter_placeholder': 'Filter books by title, author, language…',
+  'rpk.codec_ready': 'Codec verified & ready',
+  'rpk.codec_missing': 'External codec required',
+  'rpk.install_codec': 'Install Codec (.zdict / .rnlm)',
+  'rpk.read_now': 'Read',
+  'rpk.save_shelf': 'Add to Shelf',
+  'rpk.delta_badge': 'Delta',
+  'rpk.base_badge': 'Base',
+  'rpk.stats_books': '{count} books ({deltas} deltas)',
+  'rpk.stats_frames': '{count} frames',
+  'rpk.empty_filter': 'No books match your filter.',
 } as const;
 
 export type MessageKey = keyof typeof en;

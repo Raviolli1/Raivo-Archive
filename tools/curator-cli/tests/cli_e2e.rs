@@ -168,7 +168,42 @@ fn curator_cli_quorum_lifecycle_anti_rollback_and_federated_search() {
     )
     .unwrap();
 
-    // 4. Create sequence=5 manifest directly from Phase 3 `index_manifest.json`, signed by k1 only
+    // 4. Create sequence=5 manifest directly from Phase 3 `index_manifest.json` + Stage A & Stage B `--codec-pin`s
+    let codec_pin_path = root.join("raivo-dict-en-prose-v1.pin.json");
+    fs::write(
+        &codec_pin_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "codec_id": "raivo-dict-en-prose-v1",
+            "codec": "zstd_dict",
+            "language": "en",
+            "domain": "prose",
+            "artifact_sha256": "c".repeat(64),
+            "bt2_infohash": format!("btmh:1220{}", "d".repeat(64)),
+            "byte_len": 2_097_152u64,
+            "mirror_urls": ["https://mirror.raivo.example/codecs/raivo-dict-en-prose-v1.zdict"],
+            "description": "Stage A English prose immutable Zstd dictionary"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let neural_pin_path = root.join("raivo-rwkv-int8-en-prose-v1.pin.json");
+    fs::write(
+        &neural_pin_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "codec_id": "raivo-rwkv-int8-en-prose-v1",
+            "codec": "neural_ans",
+            "language": "en",
+            "domain": "prose",
+            "artifact_sha256": "e".repeat(64),
+            "bt2_infohash": format!("btmh:1220{}", "f".repeat(64)),
+            "byte_len": 157_286_400u64,
+            "mirror_urls": ["https://mirror.raivo.example/models/raivo-rwkv-int8-en-prose-v1.rnlm"],
+            "description": "Stage B frozen 150M-param bit-exact Int8 RWKV neural entropy codec"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
     let manifest_v5 = root.join("manifest_v5.json");
     let (ok, stdout, stderr) = run_cli(&[
         "init-manifest",
@@ -184,12 +219,26 @@ fn curator_cli_quorum_lifecycle_anti_rollback_and_federated_search() {
         shard_a_dir.join("index_manifest.json").to_str().unwrap(),
         "--relay",
         "onion:openscience77777777777777777777777777777777777777777777ad.onion",
+        "--codec-pin",
+        codec_pin_path.to_str().unwrap(),
+        "--codec-pin",
+        neural_pin_path.to_str().unwrap(),
         "--output",
         manifest_v5.to_str().unwrap(),
     ]);
     assert!(ok, "init-manifest failed: {stderr}");
     let init_out: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(init_out["codec_artifacts"].as_u64(), Some(2));
     assert!(init_out["bep44_compact_bytes"].as_u64().unwrap() <= 1000);
+    let saved_manifest: Value = serde_json::from_slice(&fs::read(&manifest_v5).unwrap()).unwrap();
+    assert_eq!(
+        saved_manifest["payload"]["codec_artifacts"][0]["codec_id"].as_str(),
+        Some("raivo-dict-en-prose-v1")
+    );
+    assert_eq!(
+        saved_manifest["payload"]["codec_artifacts"][1]["codec_id"].as_str(),
+        Some("raivo-rwkv-int8-en-prose-v1")
+    );
 
     // 5. Verify MUST fail with only 1-of-3 signature!
     let (ok_1of3, _, stderr_1of3) = run_cli(&[

@@ -12,7 +12,9 @@ import type {
   CuratorSyncSummary,
   DiscoveredCurator,
   DownloadJob,
+  ExportedBookFile,
   FederatedSearchResponse,
+  InstalledCodecInfo,
   NostrDirectoryRefreshReport,
   NostrIdentityView,
   NostrPublishReport,
@@ -31,6 +33,7 @@ import type {
   ReaderSearchRequest,
   ReaderSettings,
   ReadingProgress,
+  RpkPackOverview,
   SampleBootstrapResult,
   StarterCatalogInfo,
   StorageLocationUpdate,
@@ -1783,6 +1786,134 @@ export async function openLocalFolder(path: string): Promise<void> {
   if (isTauriRuntime()) {
     return invoke<void>('open_local_folder', { path });
   }
+}
+
+export async function exportBookEpub3(
+  fileSha256: string,
+  outputPath: string | null = null
+): Promise<ExportedBookFile> {
+  if (isTauriRuntime()) {
+    return invoke<ExportedBookFile>('export_book_epub3', { fileSha256, outputPath });
+  }
+  const book = previewBooks.find((b) => b.file_sha256 === fileSha256);
+  const title = book?.title ?? 'Raivo Book';
+  return {
+    format: 'epub',
+    output_path: outputPath ?? `~/.local/share/org.raivoarchive.reader/exports/${title}.epub`,
+    byte_len: 142_300,
+    file_sha256: 'e'.repeat(64),
+    title,
+  };
+}
+
+export async function exportBookHtml(
+  fileSha256: string,
+  outputPath: string | null = null
+): Promise<ExportedBookFile> {
+  if (isTauriRuntime()) {
+    return invoke<ExportedBookFile>('export_book_html', { fileSha256, outputPath });
+  }
+  const book = previewBooks.find((b) => b.file_sha256 === fileSha256);
+  const title = book?.title ?? 'Raivo Book';
+  return {
+    format: 'html',
+    output_path: outputPath ?? `~/.local/share/org.raivoarchive.reader/exports/${title}.html`,
+    byte_len: 98_420,
+    file_sha256: 'h'.repeat(64),
+    title,
+  };
+}
+
+export async function inspectRpkPack(rpkPath: string): Promise<RpkPackOverview> {
+  if (isTauriRuntime()) {
+    return invoke<RpkPackOverview>('inspect_rpk_pack', { rpkPath });
+  }
+  throw new Error('Inspecting local .rpk solid packs requires the native Tauri v2 app.');
+}
+
+export async function openRpkBook(
+  rpkPath: string,
+  editionIdOrIndex: string
+): Promise<ParsedEpubBook> {
+  if (isTauriRuntime()) {
+    return invoke<ParsedEpubBook>('open_rpk_book', { rpkPath, editionIdOrIndex });
+  }
+  return openEpubBook(editionIdOrIndex);
+}
+
+export async function exportRpkBook(
+  rpkPath: string,
+  editionIdOrIndex: string,
+  format: 'epub' | 'html' | 'rbk',
+  outputPath: string | null = null
+): Promise<ExportedBookFile> {
+  if (isTauriRuntime()) {
+    return invoke<ExportedBookFile>('export_rpk_book', {
+      rpkPath,
+      editionIdOrIndex,
+      format,
+      outputPath,
+    });
+  }
+  throw new Error('Exporting from local .rpk packs requires the native Tauri v2 app.');
+}
+
+export async function importRpkBook(
+  rpkPath: string,
+  editionIdOrIndex: string
+): Promise<CachedBookEntry> {
+  if (isTauriRuntime()) {
+    return invoke<CachedBookEntry>('import_rpk_book', { rpkPath, editionIdOrIndex });
+  }
+  throw new Error('Importing from local .rpk packs requires the native Tauri v2 app.');
+}
+
+export async function installCodecArtifact(
+  path: string,
+  expectedSha256: string | null = null
+): Promise<InstalledCodecInfo> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledCodecInfo>('install_codec_artifact', { path, expectedSha256 });
+  }
+  throw new Error('Installing verified codec artifacts requires the native Tauri v2 app.');
+}
+
+export async function listInstalledCodecs(): Promise<InstalledCodecInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledCodecInfo[]>('list_installed_codecs');
+  }
+  return [];
+}
+
+export async function syncPinnedCodecs(): Promise<InstalledCodecInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledCodecInfo[]>('sync_pinned_codecs');
+  }
+  return [];
+}
+
+export async function pickRpkFile(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_rpk_file');
+  }
+  return null;
+}
+
+export async function pickCodecFile(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_codec_file');
+  }
+  return null;
+}
+
+export async function pickExportSavePath(
+  defaultName: string,
+  format: 'epub' | 'html' | 'rbk'
+): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_export_save_path', { defaultName, format });
+  }
+  return null;
 }
 
 

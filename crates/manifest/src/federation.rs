@@ -843,6 +843,7 @@ mod tests {
                     reason: Some("Upgrade single key to 2-of-2 multi-curator quorum".into()),
                 }),
                 recommended_curators: vec![],
+                codec_artifacts: vec![],
             },
             &old_key,
         )
@@ -867,6 +868,7 @@ mod tests {
                 bootstrap_relays: vec![],
                 key_rotation: None,
                 recommended_curators: vec![],
+                codec_artifacts: vec![],
             },
             &old_key,
         )
@@ -894,6 +896,7 @@ mod tests {
                 bootstrap_relays: vec![],
                 key_rotation: None,
                 recommended_curators: vec![],
+                codec_artifacts: vec![],
             },
             &new_k1,
         )
@@ -980,6 +983,7 @@ mod tests {
                         local_shard_dir: None,
                     },
                 ],
+                codec_artifacts: vec![],
             },
             &cur_a,
         )
@@ -1014,6 +1018,7 @@ mod tests {
                     mirror_urls: vec!["https://mirror.example.invalid/x.json".into()],
                     local_shard_dir: None,
                 }],
+                codec_artifacts: vec![],
             },
             &cur_b,
         )

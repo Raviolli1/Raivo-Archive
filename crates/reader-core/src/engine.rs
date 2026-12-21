@@ -38,12 +38,19 @@ use tantivy_p2p_vfs::{
 };
 use tracing::{info, warn};
 
+use crate::canonical::{
+    discover_adjacent_asset_pools, extract_rbk_from_rpk, inspect_rpk_pack,
+    install_codec_artifact_into_cas, is_rbk_bytes, list_installed_codecs_in_dirs,
+    open_rpk_book_parsed, render_book_bytes_to_epub3, render_book_bytes_to_html,
+    render_rbk_bytes_to_epub3, render_rbk_bytes_to_html, sanitize_export_stem, write_exported_book,
+    ExportedBookFile, InstalledCodecInfo, RpkPackOverview,
+};
 use crate::config::{normalize_ui_locale, ReaderSettings};
 use crate::epub::ParsedEpubBook;
 use crate::error::ReaderCoreError;
 use crate::formats::{
-    inspect_cbz_file, normalize_format_hint, parse_fb2_bytes, parse_readable_book_file,
-    read_cbz_page_file, ComicPagePayload, ParsedComicBook,
+    inspect_cbz_file, normalize_format_hint, parse_fb2_bytes,
+    parse_readable_book_file_with_assets, read_cbz_page_file, ComicPagePayload, ParsedComicBook,
 };
 use crate::nostr::{
     builtin_nostr_relay_presets, discover_nostr_community_curators, make_nostr_relay_subscription,
@@ -312,6 +319,22 @@ impl ReaderEngine {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn tier2_assets_dir(&self) -> PathBuf {
+        self.data_dir.join("tier2_assets")
+    }
+
+    pub fn codecs_dir(&self) -> PathBuf {
+        self.data_dir.join("codecs")
+    }
+
+    pub fn slicer_cas_dir(&self) -> PathBuf {
+        self.data_dir.join("slicer_cas")
+    }
+
+    pub fn exports_dir(&self) -> PathBuf {
+        self.data_dir.join("exports")
     }
 
     pub fn effective_books_dir(&self) -> PathBuf {
@@ -2395,8 +2418,8 @@ impl ReaderEngine {
         Ok(bytes)
     }
 
-    /// Imports a local book file (`.epub`, `.pdf`, `.fb2`, `.fb2.zip`, `.cbz`, `.cbr`,
-    /// `.djvu`, `.mobi`, `.azw3`, `.txt`) directly into the rolling cache & Hot v2 seeder.
+    /// Imports a local book file (`.rbk`, `.rbook`, `.epub`, `.pdf`, `.fb2`, `.fb2.zip`, `.cbz`,
+    /// `.cbr`, `.djvu`, `.mobi`, `.azw3`, `.txt`) directly into the rolling cache & Hot v2 seeder.
     pub fn import_local_book(
         &self,
         source_path: &Path,
@@ -2406,51 +2429,94 @@ impl ReaderEngine {
         year: Option<i64>,
     ) -> Result<CachedBookEntry, ReaderCoreError> {
         let bytes = fs::read(source_path)?;
-        let ext = normalize_format_hint("", source_path);
+        let mut ext = normalize_format_hint("", source_path);
+        if is_rbk_bytes(&bytes) {
+            ext = "rbk".to_owned();
+        }
 
-        let (resolved_title, resolved_author, resolved_lang) = if ext == "epub" {
-            match crate::epub::parse_epub_bytes(&bytes) {
-                Ok(parsed) => (
-                    title.unwrap_or(parsed.title),
-                    author.or(parsed.author),
-                    language.or(parsed.language),
-                ),
-                Err(_) => (
+        let (resolved_title, resolved_author, resolved_lang, resolved_year, work_cluster_id) =
+            if ext == "rbk" {
+                match canonical_ir::decode_rbook(&bytes) {
+                    Ok(book) => {
+                        let book_author = if book.metadata.authors.is_empty() {
+                            None
+                        } else {
+                            Some(book.metadata.authors.join(", "))
+                        };
+                        let wcid = if book.work_cluster_id.trim().is_empty() {
+                            None
+                        } else {
+                            Some(book.work_cluster_id)
+                        };
+                        (
+                            title.unwrap_or(book.metadata.title),
+                            author.or(book_author),
+                            language.or(book.metadata.language),
+                            year.or(book.metadata.year),
+                            wcid,
+                        )
+                    }
+                    Err(_) => (
+                        title.unwrap_or_else(|| fallback_title_from_path(source_path)),
+                        author,
+                        language,
+                        year,
+                        None,
+                    ),
+                }
+            } else if ext == "epub" {
+                match crate::epub::parse_epub_bytes(&bytes) {
+                    Ok(parsed) => (
+                        title.unwrap_or(parsed.title),
+                        author.or(parsed.author),
+                        language.or(parsed.language),
+                        year,
+                        None,
+                    ),
+                    Err(_) => (
+                        title.unwrap_or_else(|| fallback_title_from_path(source_path)),
+                        author,
+                        language,
+                        year,
+                        None,
+                    ),
+                }
+            } else if ext == "fb2" {
+                match parse_fb2_bytes(&bytes) {
+                    Ok(parsed) => (
+                        title.unwrap_or(parsed.title),
+                        author.or(parsed.author),
+                        language.or(parsed.language),
+                        year,
+                        None,
+                    ),
+                    Err(_) => (
+                        title.unwrap_or_else(|| fallback_title_from_path(source_path)),
+                        author,
+                        language,
+                        year,
+                        None,
+                    ),
+                }
+            } else {
+                (
                     title.unwrap_or_else(|| fallback_title_from_path(source_path)),
                     author,
                     language,
-                ),
-            }
-        } else if ext == "fb2" {
-            match parse_fb2_bytes(&bytes) {
-                Ok(parsed) => (
-                    title.unwrap_or(parsed.title),
-                    author.or(parsed.author),
-                    language.or(parsed.language),
-                ),
-                Err(_) => (
-                    title.unwrap_or_else(|| fallback_title_from_path(source_path)),
-                    author,
-                    language,
-                ),
-            }
-        } else {
-            (
-                title.unwrap_or_else(|| fallback_title_from_path(source_path)),
-                author,
-                language,
-            )
-        };
+                    year,
+                    None,
+                )
+            };
 
         let session = Arc::clone(&self.session.lock().unwrap());
         let (entry, _) = self.cache.lock().unwrap().store_and_promote(
             &bytes,
-            None,
+            work_cluster_id,
             resolved_title,
             resolved_author,
             ext,
             resolved_lang,
-            year,
+            resolved_year,
             "local-import".to_owned(),
             vec![],
             &session,
@@ -2489,16 +2555,315 @@ impl ReaderEngine {
         Ok(removed)
     }
 
-    /// Opens a locally cached reflowable book (`.epub`, `.fb2`, `.fb2.zip`, `.txt`, `.md`)
-    /// in the built-in native chapter reader.
+    /// Opens a locally cached reflowable book (`.rbk`, `.epub`, `.fb2`, `.fb2.zip`, `.txt`, `.md`)
+    /// in the built-in native chapter reader, automatically resolving local Tier 2 assets.
     pub fn open_readable_book(&self, file_sha256: &str) -> Result<ParsedEpubBook, ReaderCoreError> {
         let entry = self.cache.lock().unwrap().touch(file_sha256)?;
-        parse_readable_book_file(&entry.file_path, &entry.format, &entry.title)
+        let tier2_dir = self.tier2_assets_dir();
+        parse_readable_book_file_with_assets(
+            &entry.file_path,
+            &entry.format,
+            &entry.title,
+            &[tier2_dir.as_path()],
+        )
     }
 
     /// Backward-compatible alias for [`Self::open_readable_book`].
     pub fn open_epub_book(&self, file_sha256: &str) -> Result<ParsedEpubBook, ReaderCoreError> {
         self.open_readable_book(file_sha256)
+    }
+
+    /// Synthesizes and writes a spec-compliant **EPUB 3.3** file on the fly from a locally cached
+    /// `.rbk` (or reflowable) book, embedding any resolved Tier 2 cover/figure assets.
+    pub fn export_book_as_epub3(
+        &self,
+        file_sha256: &str,
+        output_path: Option<&Path>,
+    ) -> Result<ExportedBookFile, ReaderCoreError> {
+        let entry = self.cache.lock().unwrap().touch(file_sha256)?;
+        let bytes = fs::read(&entry.file_path)?;
+        let tier2_dir = self.tier2_assets_dir();
+        let adjacent = discover_adjacent_asset_pools(&entry.file_path);
+        let mut pools: Vec<&Path> = vec![tier2_dir.as_path()];
+        for adj in &adjacent {
+            if !pools.contains(&adj.as_path()) {
+                pools.push(adj.as_path());
+            }
+        }
+        let (title, epub_bytes) =
+            render_book_bytes_to_epub3(&bytes, &entry.format, &entry.title, &pools)?;
+        let dest = output_path.map(Path::to_path_buf).unwrap_or_else(|| {
+            self.exports_dir()
+                .join(format!("{}.epub", sanitize_export_stem(&title)))
+        });
+        write_exported_book(&dest, "epub", &title, &epub_bytes)
+    }
+
+    /// Synthesizes and writes a self-contained, zero-JS **HTML5** document on the fly from a
+    /// locally cached `.rbk` (or reflowable) book, with Tier 2 assets inlined as `data:` URIs.
+    pub fn export_book_as_html(
+        &self,
+        file_sha256: &str,
+        output_path: Option<&Path>,
+    ) -> Result<ExportedBookFile, ReaderCoreError> {
+        let entry = self.cache.lock().unwrap().touch(file_sha256)?;
+        let bytes = fs::read(&entry.file_path)?;
+        let tier2_dir = self.tier2_assets_dir();
+        let adjacent = discover_adjacent_asset_pools(&entry.file_path);
+        let mut pools: Vec<&Path> = vec![tier2_dir.as_path()];
+        for adj in &adjacent {
+            if !pools.contains(&adj.as_path()) {
+                pools.push(adj.as_path());
+            }
+        }
+        let (title, html) =
+            render_book_bytes_to_html(&bytes, &entry.format, &entry.title, &pools)?;
+        let dest = output_path.map(Path::to_path_buf).unwrap_or_else(|| {
+            self.exports_dir()
+                .join(format!("{}.html", sanitize_export_stem(&title)))
+        });
+        write_exported_book(&dest, "html", &title, html.as_bytes())
+    }
+
+    /// Performs an $O(1)$ tail scan of a local `.rpk` piece-aligned seekable solid pack and
+    /// reports every indexed book, compression stage (`ZstdDict` / `NeuralAns`), and codec status.
+    pub fn inspect_local_rpk(&self, rpk_path: &Path) -> Result<RpkPackOverview, ReaderCoreError> {
+        let codecs_dir = self.codecs_dir();
+        let cas_dir = self.slicer_cas_dir();
+        inspect_rpk_pack(rpk_path, &[codecs_dir.as_path()], Some(cas_dir.as_path()))
+    }
+
+    /// Opens a single book straight out of a local `.rpk` pack into the built-in native reader
+    /// in one frame seek (handling `FullRbk`, `EditionDelta`, Stage A `ZstdDict`, and Stage B `NeuralAns`).
+    pub fn open_book_from_rpk(
+        &self,
+        rpk_path: &Path,
+        edition_id_or_index: &str,
+    ) -> Result<ParsedEpubBook, ReaderCoreError> {
+        let codecs_dir = self.codecs_dir();
+        let cas_dir = self.slicer_cas_dir();
+        let tier2_dir = self.tier2_assets_dir();
+        open_rpk_book_parsed(
+            rpk_path,
+            edition_id_or_index,
+            &[codecs_dir.as_path()],
+            Some(cas_dir.as_path()),
+            &[tier2_dir.as_path()],
+        )
+    }
+
+    /// Exports a single book directly from a local `.rpk` pack as `"epub"` (EPUB 3.3), `"html"`
+    /// (standalone HTML5), or `"rbk"` (verified canonical `.rbk`).
+    pub fn export_book_from_rpk(
+        &self,
+        rpk_path: &Path,
+        edition_id_or_index: &str,
+        format: &str,
+        output_path: Option<&Path>,
+    ) -> Result<ExportedBookFile, ReaderCoreError> {
+        let codecs_dir = self.codecs_dir();
+        let cas_dir = self.slicer_cas_dir();
+        let (rbk_bytes, book) = extract_rbk_from_rpk(
+            rpk_path,
+            edition_id_or_index,
+            &[codecs_dir.as_path()],
+            Some(cas_dir.as_path()),
+        )?;
+
+        let tier2_dir = self.tier2_assets_dir();
+        let adjacent = discover_adjacent_asset_pools(rpk_path);
+        let mut pools: Vec<&Path> = vec![tier2_dir.as_path()];
+        for adj in &adjacent {
+            if !pools.contains(&adj.as_path()) {
+                pools.push(adj.as_path());
+            }
+        }
+
+        let clean_fmt = format.trim().trim_start_matches('.').to_ascii_lowercase();
+        let (ext, payload) = match clean_fmt.as_str() {
+            "epub" | "epub3" => {
+                let (_, epub) = render_rbk_bytes_to_epub3(&rbk_bytes, &pools)?;
+                ("epub", epub)
+            }
+            "html" | "htm" => {
+                let (_, html) = render_rbk_bytes_to_html(&rbk_bytes, &pools)?;
+                ("html", html.into_bytes())
+            }
+            "rbk" | "rbook" => ("rbk", rbk_bytes),
+            other => {
+                return Err(ReaderCoreError::InvalidRequest(format!(
+                    "unsupported export format '{other}'; expected 'epub', 'html', or 'rbk'"
+                )));
+            }
+        };
+
+        let dest = output_path.map(Path::to_path_buf).unwrap_or_else(|| {
+            self.exports_dir()
+                .join(format!("{}.{ext}", sanitize_export_stem(&book.metadata.title)))
+        });
+        write_exported_book(&dest, ext, &book.metadata.title, &payload)
+    }
+
+    /// Extracts a verified canonical `.rbk` book from a local `.rpk` pack in one frame seek and
+    /// stores + promotes it into the user's rolling local library, Hot BT v2 seeder, and Wi-Fi Sync shelf.
+    pub fn import_book_from_rpk(
+        &self,
+        rpk_path: &Path,
+        edition_id_or_index: &str,
+    ) -> Result<CachedBookEntry, ReaderCoreError> {
+        let codecs_dir = self.codecs_dir();
+        let cas_dir = self.slicer_cas_dir();
+        let (rbk_bytes, book) = extract_rbk_from_rpk(
+            rpk_path,
+            edition_id_or_index,
+            &[codecs_dir.as_path()],
+            Some(cas_dir.as_path()),
+        )?;
+
+        let author = if book.metadata.authors.is_empty() {
+            None
+        } else {
+            Some(book.metadata.authors.join(", "))
+        };
+        let wcid = if book.work_cluster_id.trim().is_empty() {
+            None
+        } else {
+            Some(book.work_cluster_id)
+        };
+
+        let session = Arc::clone(&self.session.lock().unwrap());
+        let (entry, _) = self.cache.lock().unwrap().store_and_promote(
+            &rbk_bytes,
+            wcid,
+            book.metadata.title,
+            author,
+            "rbk".to_owned(),
+            book.metadata.language,
+            book.metadata.year,
+            "rpk-extracted".to_owned(),
+            vec![],
+            &session,
+        )?;
+        self.refresh_wifi_sync_catalog();
+        Ok(entry)
+    }
+
+    /// Installs and SHA-256-verifies a Stage A (`.zdict`) or Stage B (`.rnlm`) codec artifact into
+    /// the engine's CAS cache (`slicer_cas`) for both P2P wire slicing and local `.rpk` opening.
+    pub fn install_codec_artifact(
+        &self,
+        source_path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<InstalledCodecInfo, ReaderCoreError> {
+        install_codec_artifact_into_cas(source_path, expected_sha256, &self.slicer_cas_dir())
+    }
+
+    /// Lists all locally cached & verified Stage A (`ZstdDict`) and Stage B (`NeuralAns`) codecs.
+    pub fn list_installed_codecs(&self) -> Vec<InstalledCodecInfo> {
+        let codecs_dir = self.codecs_dir();
+        list_installed_codecs_in_dirs(&self.slicer_cas_dir(), &[codecs_dir.as_path()])
+    }
+
+    /// Downloads and strictly SHA-256-verifies any Stage A (`ZstdDict`) or Stage B (`NeuralAns`)
+    /// codec artifacts pinned inside subscribed curators' verified `RootManifestPayload`s via
+    /// their declared HTTP/HTTPS `web_seeds`, caching them into `slicer_cas`.
+    pub fn sync_pinned_codecs(&self) -> Result<Vec<InstalledCodecInfo>, ReaderCoreError> {
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+        let pins: Vec<manifest::CodecArtifactPin> = self
+            .subscriptions
+            .lock()
+            .unwrap()
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled)
+            .filter_map(|s| s.latest_manifest.as_ref())
+            .flat_map(|m| m.payload.codec_artifacts.clone())
+            .collect();
+
+        let cas = bt_slicer::CasStore::open(self.slicer_cas_dir())?;
+        let mut synced = Vec::new();
+        for pin in pins {
+            if pin.validate().is_err() {
+                continue;
+            }
+            let is_neural = pin.codec == manifest::CodecKind::NeuralAns;
+            let codec_label = if is_neural { "neural_ans" } else { "zstd_dict" };
+            let already_cached = if is_neural {
+                cas.get_neural_model_by_sha256(&pin.artifact_sha256)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            } else {
+                cas.get_rpk_dict_by_sha256(&pin.artifact_sha256)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            };
+            if already_cached {
+                let path = if is_neural {
+                    cas.neural_model_sha256_path(&pin.artifact_sha256)?
+                } else {
+                    cas.rpk_dict_sha256_path(&pin.artifact_sha256)?
+                };
+                synced.push(InstalledCodecInfo {
+                    codec_id: pin.codec_id,
+                    codec: codec_label.to_owned(),
+                    artifact_sha256: pin.artifact_sha256,
+                    byte_len: pin.byte_len,
+                    cached_path: path,
+                });
+                continue;
+            }
+
+            let max_bytes = (pin.byte_len as usize).saturating_add(1024).min(512 * 1024 * 1024);
+            for url in &pin.mirror_urls {
+                match fetch_url_bytes(
+                    url,
+                    socks5_proxy.as_deref(),
+                    Duration::from_secs(60),
+                    max_bytes,
+                    Some("application/octet-stream"),
+                ) {
+                    Ok(bytes) => {
+                        let cached = if is_neural {
+                            if neural_codec::RnlmModel::from_verified_bytes(
+                                &pin.artifact_sha256,
+                                &bytes,
+                            )
+                            .is_err()
+                            {
+                                continue;
+                            }
+                            cas.put_verified_neural_model(
+                                &pin.artifact_sha256,
+                                pin.byte_len,
+                                &bytes,
+                            )
+                        } else {
+                            cas.put_verified_codec_artifact(
+                                &pin.artifact_sha256,
+                                pin.byte_len,
+                                &bytes,
+                            )
+                        };
+                        if let Ok(cached_path) = cached {
+                            synced.push(InstalledCodecInfo {
+                                codec_id: pin.codec_id.clone(),
+                                codec: codec_label.to_owned(),
+                                artifact_sha256: pin.artifact_sha256.clone(),
+                                byte_len: pin.byte_len,
+                                cached_path,
+                            });
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(codec_id = %pin.codec_id, url = %url, %err, "failed fetching pinned codec artifact from mirror");
+                    }
+                }
+            }
+        }
+        Ok(synced)
     }
 
     /// Inspects a locally cached `.cbz` comic/manga/scanned-book archive and returns its
@@ -2550,7 +2915,8 @@ impl ReaderEngine {
         self.cache.lock().unwrap().get_progress(file_sha256)
     }
 
-    /// Starts the local KOReader / OPDS 1.2 + E-Ink HTML Wi-Fi Sync server.
+    /// Starts the local KOReader / OPDS 1.2 + E-Ink HTML Wi-Fi Sync server (synthesizing EPUB 3.3
+    /// and HTML5 on the fly for cached `.rbk` canonical books with local Tier 2 assets).
     pub fn start_wifi_sync(
         &self,
         port_override: Option<u16>,
@@ -2570,7 +2936,13 @@ impl ReaderEngine {
         if let Some(prev) = guard.take() {
             prev.stop();
         }
-        let server = WifiSyncServer::start(bind_ip, port, require_pin, books)?;
+        let server = WifiSyncServer::start_with_assets(
+            bind_ip,
+            port,
+            require_pin,
+            books,
+            Some(self.tier2_assets_dir()),
+        )?;
         let status = server.status();
         *guard = Some(server);
         Ok(status)
@@ -3072,7 +3444,13 @@ fn infer_format_from_swarm_name(name: &str) -> String {
     if lower.ends_with(".fb2.zip") {
         return "fb2".to_owned();
     }
-    for ext in ["epub", "pdf", "fb2", "djvu", "mobi", "azw3", "cbz", "cbr", "txt", "zip", "tar"] {
+    if lower.ends_with(".rbook") {
+        return "rbk".to_owned();
+    }
+    for ext in [
+        "rbk", "rpk", "epub", "pdf", "fb2", "djvu", "mobi", "azw3", "cbz", "cbr", "txt", "zip",
+        "tar",
+    ] {
         if lower.ends_with(&format!(".{ext}")) {
             return ext.to_owned();
         }
@@ -3359,6 +3737,11 @@ fn validate_book_magic_header(
     url: &str,
 ) -> Result<(), ReaderCoreError> {
     let fmt = expected_format.trim().to_ascii_lowercase();
+    if (fmt == "rbk" || fmt == "rbook") && !is_rbk_bytes(bytes) {
+        return Err(ReaderCoreError::DownloadFailed(format!(
+            "open-access URL '{url}' did not return a valid canonical Raivo Book (.rbk) document"
+        )));
+    }
     if fmt == "pdf" && !bytes.starts_with(b"%PDF-") {
         return Err(ReaderCoreError::DownloadFailed(format!(
             "open-access URL '{url}' did not return a valid PDF document"
@@ -3735,6 +4118,7 @@ mod tests {
                 mirror_urls: vec![],
                 local_shard_dir: None,
             }],
+            codec_artifacts: vec![],
         };
         let signed = SignedRootManifest::sign_new(payload, &kp).unwrap();
         signed.save_json(&catalog_dir.join("root_manifest.json")).unwrap();

@@ -30,6 +30,16 @@ pub enum ReaderCoreError {
     Privacy(#[from] pin_daemon::PinDaemonError),
     #[error("container index error: {0}")]
     Container(#[from] container_index::zip::ZipScanError),
+    #[error("RPK pack error: {0}")]
+    Rpk(#[from] container_index::RpkError),
+    #[error("canonical book (.rbk) error: {0}")]
+    Canonical(#[from] canonical_ir::CanonicalError),
+    #[error("corpus pack (.rpk) error: {0}")]
+    CorpusPack(#[from] corpus_pack::CorpusPackError),
+    #[error("neural codec (.rnlm) error: {0}")]
+    NeuralCodec(#[from] neural_codec::NeuralCodecError),
+    #[error("CAS storage error: {0}")]
+    Cas(#[from] bt_slicer::CasError),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
     #[error("I/O error: {0}")]

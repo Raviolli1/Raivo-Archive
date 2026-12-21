@@ -29,6 +29,8 @@ pub enum CasError {
     Sha256Mismatch { expected: String, actual: String },
     #[error("MD5 verification failed: expected {expected}, got {actual}")]
     Md5Mismatch { expected: String, actual: String },
+    #[error("artifact byte length mismatch: expected {expected} bytes, got {actual} bytes")]
+    LengthMismatch { expected: u64, actual: u64 },
 }
 
 /// Metadata for a verified payload stored inside [`CasStore`].
@@ -66,12 +68,181 @@ impl CasStore {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join("sha256"))?;
         fs::create_dir_all(root.join("torrents"))?;
+        fs::create_dir_all(root.join("dicts").join("by-swarm"))?;
+        fs::create_dir_all(root.join("dicts").join("sha256"))?;
+        fs::create_dir_all(root.join("models").join("sha256"))?;
         fs::create_dir_all(root.join("tmp"))?;
         Ok(Self { root })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Computes canonical path `<root>/dicts/sha256/<64-hex-sha256>.zdict` for a pinned Stage A codec dictionary.
+    pub fn rpk_dict_sha256_path(&self, dict_sha256_hex: &str) -> Result<PathBuf, CasError> {
+        let norm = dict_sha256_hex.to_ascii_lowercase();
+        if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CasError::InvalidDigest(norm, 64));
+        }
+        Ok(self
+            .root
+            .join("dicts")
+            .join("sha256")
+            .join(format!("{norm}.zdict")))
+    }
+
+    /// Computes canonical path `<root>/models/sha256/<64-hex-sha256>.rnlm` for a pinned Stage B neural model.
+    pub fn neural_model_sha256_path(&self, model_sha256_hex: &str) -> Result<PathBuf, CasError> {
+        let norm = model_sha256_hex.to_ascii_lowercase();
+        if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CasError::InvalidDigest(norm, 64));
+        }
+        Ok(self
+            .root
+            .join("models")
+            .join("sha256")
+            .join(format!("{norm}.rnlm")))
+    }
+
+    /// Strictly verifies `expected_len` and `expected_sha256` before atomically caching a pinned
+    /// Stage B frozen integer neural model (`.rnlm`) under `<root>/models/sha256/`.
+    pub fn put_verified_neural_model(
+        &self,
+        expected_sha256: &str,
+        expected_len: u64,
+        bytes: &[u8],
+    ) -> Result<PathBuf, CasError> {
+        let target = self.neural_model_sha256_path(expected_sha256)?;
+        if bytes.len() as u64 != expected_len {
+            return Err(CasError::LengthMismatch {
+                expected: expected_len,
+                actual: bytes.len() as u64,
+            });
+        }
+        let actual_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
+        if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+            return Err(CasError::Sha256Mismatch {
+                expected: expected_sha256.to_ascii_lowercase(),
+                actual: actual_sha,
+            });
+        }
+        if !target.is_file() {
+            self.atomic_write(&target, bytes)?;
+        }
+        Ok(target)
+    }
+
+    /// Looks up a cached Stage B `.rnlm` model by its 64-hex `model_sha256`, strictly
+    /// re-verifying SHA-256 integrity on read.
+    pub fn get_neural_model_by_sha256(
+        &self,
+        model_sha256_hex: &str,
+    ) -> Result<Option<Vec<u8>>, CasError> {
+        let path = self.neural_model_sha256_path(model_sha256_hex)?;
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path)?;
+        let actual_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        if !actual_sha.eq_ignore_ascii_case(model_sha256_hex) {
+            return Err(CasError::Sha256Mismatch {
+                expected: model_sha256_hex.to_ascii_lowercase(),
+                actual: actual_sha,
+            });
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Atomically caches a verified `.rpk` `ZstdDictV1` dictionary by both SHA-256 and optional swarm v1 infohash.
+    pub fn put_rpk_dict(
+        &self,
+        dict_bytes: &[u8],
+        swarm_v1_infohash: Option<&str>,
+    ) -> Result<String, CasError> {
+        let sha_hex = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(dict_bytes));
+        let by_sha = self.rpk_dict_sha256_path(&sha_hex)?;
+        if !by_sha.is_file() {
+            self.atomic_write(&by_sha, dict_bytes)?;
+        }
+        if let Some(ih) = swarm_v1_infohash {
+            let norm = ih.to_ascii_lowercase();
+            if norm.len() == 40 && norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let by_swarm = self
+                    .root
+                    .join("dicts")
+                    .join("by-swarm")
+                    .join(format!("{norm}.zdict"));
+                if !by_swarm.is_file() {
+                    self.atomic_write(&by_swarm, dict_bytes)?;
+                }
+            }
+        }
+        Ok(sha_hex)
+    }
+
+    /// Strictly verifies `expected_len` and `expected_sha256` before atomically caching a pinned
+    /// Stage A codec artifact (e.g. `raivo-dict-en-prose-v1`) globally under `<root>/dicts/sha256/`.
+    pub fn put_verified_codec_artifact(
+        &self,
+        expected_sha256: &str,
+        expected_len: u64,
+        bytes: &[u8],
+    ) -> Result<PathBuf, CasError> {
+        let target = self.rpk_dict_sha256_path(expected_sha256)?;
+        if bytes.len() as u64 != expected_len {
+            return Err(CasError::LengthMismatch {
+                expected: expected_len,
+                actual: bytes.len() as u64,
+            });
+        }
+        let actual_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
+        if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+            return Err(CasError::Sha256Mismatch {
+                expected: expected_sha256.to_ascii_lowercase(),
+                actual: actual_sha,
+            });
+        }
+        if !target.is_file() {
+            self.atomic_write(&target, bytes)?;
+        }
+        Ok(target)
+    }
+
+    /// Looks up a cached Stage A codec dictionary by its 64-hex `dict_sha256`, strictly
+    /// re-verifying SHA-256 integrity on read so corrupted cache entries can never poison decoding.
+    pub fn get_rpk_dict_by_sha256(&self, dict_sha256_hex: &str) -> Result<Option<Vec<u8>>, CasError> {
+        let path = self.rpk_dict_sha256_path(dict_sha256_hex)?;
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path)?;
+        let actual_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        if !actual_sha.eq_ignore_ascii_case(dict_sha256_hex) {
+            return Err(CasError::Sha256Mismatch {
+                expected: dict_sha256_hex.to_ascii_lowercase(),
+                actual: actual_sha,
+            });
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Looks up a previously cached `.rpk` `ZstdDictV1` dictionary for a swarm's `v1_infohash`.
+    pub fn get_rpk_dict_for_swarm(&self, swarm_v1_infohash: &str) -> Result<Option<Vec<u8>>, CasError> {
+        let norm = swarm_v1_infohash.to_ascii_lowercase();
+        if norm.len() != 40 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let path = self
+            .root
+            .join("dicts")
+            .join("by-swarm")
+            .join(format!("{norm}.zdict"));
+        if path.is_file() {
+            Ok(Some(fs::read(path)?))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Computes canonical sharded path `<root>/sha256/<ab>/<cd>/<sha256>`.

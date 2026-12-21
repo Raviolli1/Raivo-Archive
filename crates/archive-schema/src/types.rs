@@ -31,6 +31,8 @@ pub enum ContainerType {
     Tar = 1,
     /// Member inside a `.zip` or ZIP64 container.
     Zip = 2,
+    /// Member inside a piece-aligned seekable solid Raivo Pack (`.rpk`) container.
+    RaivoPack = 3,
 }
 
 impl ContainerType {
@@ -43,6 +45,7 @@ impl ContainerType {
             Self::LooseFile => "loose",
             Self::Tar => "tar",
             Self::Zip => "zip",
+            Self::RaivoPack => "rpk",
         }
     }
 
@@ -51,6 +54,7 @@ impl ContainerType {
             0 => Ok(Self::LooseFile),
             1 => Ok(Self::Tar),
             2 => Ok(Self::Zip),
+            3 => Ok(Self::RaivoPack),
             other => Err(SchemaError::InvalidContainerType(other)),
         }
     }
@@ -64,8 +68,12 @@ pub enum CompressionFlag {
     None = 0,
     /// Raw RFC 1951 DEFLATE stream (ZIP method 8).
     ZipDeflate = 1,
-    /// Zstandard stream (ZIP method 93).
+    /// Standard Zstandard stream (ZIP method 93 or self-contained `.rpk` solid Zstd frame).
     ZipZstd = 2,
+    /// Domain-dictionary Zstandard solid frame (`.rpk` `ZstdDictV1`).
+    ZstdDict = 3,
+    /// Deterministic fixed-point neural/context ANS entropy-coded frame (`.rpk` `NeuralAns`).
+    NeuralAns = 4,
     /// Other/unsupported compression method; inspect `raw_compression_method`.
     Unsupported = 255,
 }
@@ -89,6 +97,8 @@ impl CompressionFlag {
             0 => Ok(Self::None),
             1 => Ok(Self::ZipDeflate),
             2 => Ok(Self::ZipZstd),
+            3 => Ok(Self::ZstdDict),
+            4 => Ok(Self::NeuralAns),
             255 => Ok(Self::Unsupported),
             other => Err(SchemaError::InvalidCompressionFlag(other)),
         }

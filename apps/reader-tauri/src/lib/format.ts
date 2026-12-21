@@ -31,6 +31,8 @@ export function sourceTierLabel(tier: string | null | undefined): string {
       return 'Local Cache';
     case 'local-import':
       return 'Local Import';
+    case 'rpk-extracted':
+      return 'RPK Solid Pack';
     default:
       return tier ?? 'Swarm';
   }

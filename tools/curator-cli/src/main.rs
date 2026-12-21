@@ -13,12 +13,13 @@ use libtorrent_bridge::{
     default_session_config, loopback_dht_session_config, LibtorrentSession,
 };
 use manifest::{
-    format_bt2_uri, normalize_bt2_hash, parse_ed25519_pubkey, parse_raivo_uri, CompactDhtPointer,
-    CuratorInvite, CuratorKeypair, CuratorPack, CuratorSubscription, CuratorSubscriptionStore,
-    DeltaPointer, FederatedCatalogSearcher, GovernancePolicy, LibtorrentBep44Transport,
-    LocalFileMirrorTransport, MultiTransportResolver, NostrEnvelopeTransport, NostrManifestEvent,
-    RaivoLink, RecommendedCurator, RootManifestPayload, SignedRootManifest, TorOnionHttpTransport,
-    BEP44_DEFAULT_SALT, CURATOR_PACK_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION,
+    format_bt2_uri, normalize_bt2_hash, parse_ed25519_pubkey, parse_raivo_uri, CodecArtifactPin,
+    CompactDhtPointer, CuratorInvite, CuratorKeypair, CuratorPack, CuratorSubscription,
+    CuratorSubscriptionStore, DeltaPointer, FederatedCatalogSearcher, GovernancePolicy,
+    LibtorrentBep44Transport, LocalFileMirrorTransport, MultiTransportResolver,
+    NostrEnvelopeTransport, NostrManifestEvent, RaivoLink, RecommendedCurator,
+    RootManifestPayload, SignedRootManifest, TorOnionHttpTransport, BEP44_DEFAULT_SALT,
+    CURATOR_PACK_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION,
 };
 use reader_core::{
     compile_sign_and_assemble_site, default_publish_trust_priority, ingest_publish_sources,
@@ -97,6 +98,9 @@ enum Commands {
         /// Repeatable Web-of-Trust peer curator `raivo://subscribe?...` invite links to vouch for.
         #[arg(long = "recommend-invite")]
         recommend_invites: Vec<String>,
+        /// Repeatable Stage A/B `CodecArtifactPin` JSON files (`*.pin.json` from `core-distiller train-dict`) to pin in the root manifest.
+        #[arg(long = "codec-pin")]
+        codec_pins: Vec<PathBuf>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -386,6 +390,7 @@ fn main() -> Result<()> {
             offline_sqlite_bt2,
             relays,
             recommend_invites,
+            codec_pins,
             output,
         } => cmd_init_manifest(
             key,
@@ -399,6 +404,7 @@ fn main() -> Result<()> {
             offline_sqlite_bt2,
             relays,
             recommend_invites,
+            codec_pins,
             output,
         ),
         Commands::CoSign {
@@ -692,6 +698,7 @@ fn cmd_init_manifest(
     offline_sqlite_bt2: Option<String>,
     relays: Vec<String>,
     recommend_invites: Vec<String>,
+    codec_pins: Vec<PathBuf>,
     output: PathBuf,
 ) -> Result<()> {
     let (kp, _) = CuratorKeypair::load_key_file(&key)?;
@@ -762,6 +769,17 @@ fn cmd_init_manifest(
         }
     }
 
+    let mut codec_artifacts = Vec::with_capacity(codec_pins.len());
+    for pin_path in &codec_pins {
+        let raw = fs::read(pin_path)
+            .with_context(|| format!("failed reading --codec-pin '{}'", pin_path.display()))?;
+        let pin: CodecArtifactPin = serde_json::from_slice(&raw)
+            .with_context(|| format!("failed parsing CodecArtifactPin JSON '{}'", pin_path.display()))?;
+        pin.validate()
+            .with_context(|| format!("invalid CodecArtifactPin in '{}'", pin_path.display()))?;
+        codec_artifacts.push(pin);
+    }
+
     let payload = RootManifestPayload {
         schema_version: MANIFEST_SCHEMA_VERSION,
         curator_pubkey,
@@ -777,6 +795,7 @@ fn cmd_init_manifest(
         bootstrap_relays: relays,
         key_rotation: None,
         recommended_curators,
+        codec_artifacts,
     };
 
     let signed = SignedRootManifest::sign_new(payload, &kp)?;
@@ -787,6 +806,7 @@ fn cmd_init_manifest(
         "saved_to": output,
         "sequence": signed.payload.sequence,
         "signatures": signed.signatures.len(),
+        "codec_artifacts": signed.payload.codec_artifacts.len(),
         "bep44_compact_bytes": compact_len,
         "payload_sha256": hex::encode(signed.payload.payload_sha256()?),
     });

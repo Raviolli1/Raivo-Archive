@@ -3,28 +3,40 @@
   import * as pdfjsLib from 'pdfjs-dist';
   import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
   import {
+    exportBookEpub3,
+    exportBookHtml,
+    exportRpkBook,
     getReadingProgress,
     inspectCbzBook,
+    isTauriRuntime,
     openBookExternal,
     openReadableBook,
+    openRpkBook,
+    pickExportSavePath,
     readCbzPageBase64,
     readPdfBase64,
     saveReadingProgress,
   } from '../backend';
   import { formatBytes } from '../format';
   import { createTranslator, type UiLocaleCode } from '../i18n';
-  import type { CachedBookEntry, ParsedComicBook, ParsedEpubBook } from '../types';
+  import type {
+    CachedBookEntry,
+    ParsedComicBook,
+    ParsedEpubBook,
+    RpkReaderSource,
+  } from '../types';
 
   pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
   interface Props {
     book: CachedBookEntry;
+    rpkSource?: RpkReaderSource | null;
     locale?: UiLocaleCode;
     onclose: () => void;
     onopenwifi?: () => void;
   }
 
-  let { book, locale = 'en', onclose, onopenwifi }: Props = $props();
+  let { book, rpkSource = null, locale = 'en', onclose, onopenwifi }: Props = $props();
 
   const t = $derived(createTranslator(locale));
 
@@ -35,13 +47,21 @@
     const fmt = fmtRaw.trim().toLowerCase();
     if (fmt === 'pdf') return 'pdf';
     if (fmt === 'cbz') return 'cbz';
-    if (fmt === 'epub' || fmt === 'fb2' || fmt === 'fb2.zip' || fmt === 'txt' || fmt === 'md') {
+    if (
+      fmt === 'rbk' ||
+      fmt === 'rbook' ||
+      fmt === 'epub' ||
+      fmt === 'fb2' ||
+      fmt === 'fb2.zip' ||
+      fmt === 'txt' ||
+      fmt === 'md'
+    ) {
       return 'reflowable';
     }
     return 'external';
   }
 
-  const mode = $derived<ReaderMode>(detectMode(book.format));
+  const mode = $derived<ReaderMode>(rpkSource ? 'reflowable' : detectMode(book.format));
 
   let theme = $state<ReaderTheme>('paper');
   let fontSize = $state<number>(18);
@@ -50,8 +70,10 @@
   let error = $state<string | null>(null);
   let externalFeedback = $state<string | null>(null);
   let launchingExternal = $state<boolean>(false);
+  let exportingFormat = $state<'epub' | 'html' | null>(null);
+  let exportFeedback = $state<string | null>(null);
 
-  // Reflowable book state (EPUB, FB2, FB2.ZIP, TXT)
+  // Reflowable book state (RBK, EPUB, FB2, FB2.ZIP, TXT)
   let epub = $state<ParsedEpubBook | null>(null);
   let chapterIndex = $state<number>(0);
 
@@ -152,6 +174,39 @@
     }
   }
 
+  async function handleExport(fmt: 'epub' | 'html') {
+    exportingFormat = fmt;
+    exportFeedback = null;
+    error = null;
+    try {
+      const safeStem = book.title
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 64) || 'book';
+      let chosenPath: string | null = null;
+      if (isTauriRuntime()) {
+        chosenPath = await pickExportSavePath(safeStem, fmt);
+        if (chosenPath === null) {
+          return;
+        }
+      }
+      const res = rpkSource
+        ? await exportRpkBook(rpkSource.rpkPath, rpkSource.editionId, fmt, chosenPath)
+        : fmt === 'epub'
+          ? await exportBookEpub3(book.file_sha256, chosenPath)
+          : await exportBookHtml(book.file_sha256, chosenPath);
+      exportFeedback = t('modal.reader.exported_to', {
+        format: res.format.toUpperCase(),
+        size: formatBytes(res.byte_len),
+        path: res.output_path,
+      });
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    } finally {
+      exportingFormat = null;
+    }
+  }
+
   function handleKeydown(ev: KeyboardEvent) {
     if (ev.key === 'Escape') {
       onclose();
@@ -203,7 +258,9 @@
         loading = false;
         await renderCbzPage(startPage);
       } else if (mode === 'reflowable') {
-        const parsed = await openReadableBook(book.file_sha256);
+        const parsed = rpkSource
+          ? await openRpkBook(rpkSource.rpkPath, rpkSource.editionId)
+          : await openReadableBook(book.file_sha256);
         epub = parsed;
         chapterIndex =
           saved && saved.chapter_index < parsed.chapters.length ? saved.chapter_index : 0;
@@ -238,7 +295,7 @@
       {/if}
       <div style="margin-inline-start: 6px;">
         <strong style="font-family: var(--font-serif);">{book.title}</strong>
-        <span class="tag tag-format" style="margin-inline-start: 6px;">{book.format}</span>
+        <span class="tag tag-format" style="margin-inline-start: 6px;">{rpkSource ? 'rpk → rbk' : book.format}</span>
         {#if book.author}
           <span style="margin-inline-start: 8px; opacity: 0.72; font-size: 0.88rem;">{book.author}</span>
         {/if}
@@ -298,17 +355,42 @@
           class={`btn ${theme === 'night' ? 'btn-primary' : 'btn-ghost'}`}
           onclick={() => (theme = 'night')}>{t('modal.reader.night')}</button
         >
+        <button
+          id="reader-export-epub-btn"
+          class="btn btn-secondary btn-sm"
+          disabled={exportingFormat !== null}
+          onclick={() => void handleExport('epub')}
+        >
+          {exportingFormat === 'epub' ? t('modal.reader.exporting') : t('modal.reader.export_epub')}
+        </button>
+        <button
+          id="reader-export-html-btn"
+          class="btn btn-ghost btn-sm"
+          disabled={exportingFormat !== null}
+          onclick={() => void handleExport('html')}
+        >
+          {exportingFormat === 'html' ? t('modal.reader.exporting') : t('modal.reader.export_html')}
+        </button>
       {/if}
 
-      <button
-        class="btn btn-ghost"
-        disabled={launchingExternal}
-        onclick={() => void handleOpenExternal()}
-      >
-        {t('modal.reader.open_system')}
-      </button>
+      {#if !rpkSource}
+        <button
+          class="btn btn-ghost"
+          disabled={launchingExternal}
+          onclick={() => void handleOpenExternal()}
+        >
+          {t('modal.reader.open_system')}
+        </button>
+      {/if}
     </div>
   </header>
+
+  {#if exportFeedback}
+    <div class="notice notice-info" style="margin: 8px 18px 0; justify-content: space-between;">
+      <span class="mono" style="font-size: 0.82rem;">{exportFeedback}</span>
+      <button class="btn btn-ghost btn-sm" onclick={() => (exportFeedback = null)}>✕</button>
+    </div>
+  {/if}
 
   <div class="reader-body">
     {#if mode === 'reflowable' && epub && showToc}

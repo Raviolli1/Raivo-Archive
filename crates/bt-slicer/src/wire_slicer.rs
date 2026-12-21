@@ -14,10 +14,12 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use archive_schema::{CompressionFlag, ContainerOffsetRecord, MultiHasher};
+use archive_schema::{CompressionFlag, ContainerOffsetRecord, ContainerType, MultiHasher};
 use flate2::read::DeflateDecoder;
+use neural_codec::RnlmModel;
 use sha1::{Digest as _, Sha1};
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -79,6 +81,8 @@ pub enum WireSliceError {
     UncompressedLengthMismatch { expected: u64, actual: u64 },
     #[error("unsupported compression flag {0:?}")]
     UnsupportedCompression(CompressionFlag),
+    #[error("RaivoPack (.rpk) decode/reconstruct error: {0}")]
+    Rpk(String),
     #[error("timed out fetching pieces {start}..={end}")]
     Timeout { start: u32, end: u32 },
     #[error("all {attempted} peer(s) failed to serve pieces {start}..={end}: {last_error}")]
@@ -105,16 +109,75 @@ pub struct WireSliceOutcome {
 /// Attempts to fetch strictly `[record.start_piece ..= record.end_piece]` across
 /// candidate `peers` using the zero-metadata `BEP 3` wire protocol, verifying
 /// every piece `SHA-1` and returning the extracted, decompressed, verified file.
-///
-/// `total_torrent_len` is optional; when provided, exact short-final-piece sizing
-/// is known immediately. When omitted, short final pieces are detected automatically
-/// via `SHA-1` prefix matching on block boundaries.
 pub fn slice_record_from_peers(
     record: &ContainerOffsetRecord,
     peers: &[SocketAddr],
     total_torrent_len: Option<u64>,
     timeout: Duration,
 ) -> Result<WireSliceOutcome, WireSliceError> {
+    slice_record_from_peers_with_dict(record, peers, total_torrent_len, None, timeout)
+}
+
+/// Same as [`slice_record_from_peers`], accepting an optional trained `ZstdDictV1` dictionary
+/// for `ContainerType::RaivoPack` frames compressed with `CompressionFlag::ZstdDict`.
+pub fn slice_record_from_peers_with_dict(
+    record: &ContainerOffsetRecord,
+    peers: &[SocketAddr],
+    total_torrent_len: Option<u64>,
+    rpk_dict: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<WireSliceOutcome, WireSliceError> {
+    slice_record_from_peers_with_dict_resolver(
+        record,
+        peers,
+        total_torrent_len,
+        rpk_dict,
+        |_| None,
+        timeout,
+    )
+}
+
+/// Same as [`slice_record_from_peers_with_dict`], accepting a `dict_resolver` closure keyed by
+/// the 32-byte `RpfFrameHeader.dict_sha256` embedded inside the sliced solid frame header.
+/// Enables strictly 1-piece slicing of external pinned Stage A dictionaries with zero Piece 0 I/O!
+pub fn slice_record_from_peers_with_dict_resolver<F>(
+    record: &ContainerOffsetRecord,
+    peers: &[SocketAddr],
+    total_torrent_len: Option<u64>,
+    rpk_dict: Option<&[u8]>,
+    dict_resolver: F,
+    timeout: Duration,
+) -> Result<WireSliceOutcome, WireSliceError>
+where
+    F: FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+{
+    slice_record_from_peers_with_codec_resolvers(
+        record,
+        peers,
+        total_torrent_len,
+        rpk_dict,
+        dict_resolver,
+        |_| None,
+        timeout,
+    )
+}
+
+/// Same as [`slice_record_from_peers_with_dict_resolver`], additionally accepting a Stage B
+/// `neural_resolver` closure keyed by `RpfFrameHeader.dict_sha256` (`model_sha256`) for strictly
+/// 1-piece slicing of `CompressionFlag::NeuralAns` `.rpk` swarms!
+pub fn slice_record_from_peers_with_codec_resolvers<F, N>(
+    record: &ContainerOffsetRecord,
+    peers: &[SocketAddr],
+    total_torrent_len: Option<u64>,
+    rpk_dict: Option<&[u8]>,
+    mut dict_resolver: F,
+    mut neural_resolver: N,
+    timeout: Duration,
+) -> Result<WireSliceOutcome, WireSliceError>
+where
+    F: FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    N: FnMut(&[u8; 32]) -> Option<Arc<RnlmModel>>,
+{
     let infohash = parse_v1_infohash(record)?;
     let expected_pieces = (record.end_piece - record.start_piece + 1) as usize;
     if record.piece_sha1_list.len() != expected_pieces {
@@ -138,12 +201,15 @@ pub fn slice_record_from_peers(
     for &peer in peers {
         match fetch_pieces_from_peer(peer, infohash, record, total_torrent_len, timeout) {
             Ok((raw_pieces_buf, raw_bytes_downloaded)) => {
-                let outcome = extract_and_verify_payload(
+                let outcome = extract_and_verify_payload_with_codec_resolvers(
                     record,
                     &raw_pieces_buf,
                     raw_bytes_downloaded,
                     expected_pieces,
                     peer,
+                    rpk_dict,
+                    &mut dict_resolver,
+                    &mut neural_resolver,
                 )?;
                 return Ok(outcome);
             }
@@ -158,6 +224,55 @@ pub fn slice_record_from_peers(
         attempted: peers.len(),
         start: record.start_piece,
         end: record.end_piece,
+        last_error: last_err,
+    })
+}
+
+/// Fetches Piece 0 of a `.rpk` swarm over `BEP 3` to retrieve and SHA-256-verify
+/// its shared `ZstdDictV1` domain dictionary once per swarm.
+pub fn fetch_rpk_dictionary_from_peers(
+    record: &ContainerOffsetRecord,
+    piece0_sha1: [u8; 20],
+    peers: &[SocketAddr],
+    total_torrent_len: Option<u64>,
+    timeout: Duration,
+) -> Result<(Option<container_index::rpk::RpkDictionary>, u64), WireSliceError> {
+    let infohash = parse_v1_infohash(record)?;
+    if peers.is_empty() {
+        return Err(WireSliceError::AllPeersFailed {
+            attempted: 0,
+            start: 0,
+            end: 0,
+            last_error: "empty peer list".into(),
+        });
+    }
+
+    let mut p0_rec = record.clone();
+    p0_rec.start_piece = 0;
+    p0_rec.end_piece = 0;
+    p0_rec.piece_sha1_list = vec![piece0_sha1];
+    p0_rec.global_byte_offset = 0;
+    p0_rec.intra_piece_offset = 0;
+    p0_rec.byte_length = record.piece_length as u64;
+
+    let mut last_err = String::new();
+    for &peer in peers {
+        match fetch_pieces_from_peer(peer, infohash, &p0_rec, total_torrent_len, timeout) {
+            Ok((piece0_buf, raw_downloaded)) => {
+                let parsed = container_index::parse_rpk_dictionary_from_piece0(&piece0_buf)
+                    .map_err(|e| WireSliceError::Rpk(e.to_string()))?;
+                return Ok((parsed, raw_downloaded));
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+    }
+
+    Err(WireSliceError::AllPeersFailed {
+        attempted: peers.len(),
+        start: 0,
+        end: 0,
         last_error: last_err,
     })
 }
@@ -513,6 +628,81 @@ pub fn extract_and_verify_payload(
     pieces_fetched: usize,
     peer_used: SocketAddr,
 ) -> Result<WireSliceOutcome, WireSliceError> {
+    extract_and_verify_payload_with_dict(
+        record,
+        raw_pieces_buf,
+        raw_piece_bytes_downloaded,
+        pieces_fetched,
+        peer_used,
+        None,
+    )
+}
+
+/// Same as [`extract_and_verify_payload`], accepting an optional trained `ZstdDictV1` dictionary
+/// for `ContainerType::RaivoPack` solid frames (reconstructing both `FullRbk` and intra-frame `EditionDelta`).
+pub fn extract_and_verify_payload_with_dict(
+    record: &ContainerOffsetRecord,
+    raw_pieces_buf: &[u8],
+    raw_piece_bytes_downloaded: u64,
+    pieces_fetched: usize,
+    peer_used: SocketAddr,
+    rpk_dict: Option<&[u8]>,
+) -> Result<WireSliceOutcome, WireSliceError> {
+    extract_and_verify_payload_with_dict_resolver(
+        record,
+        raw_pieces_buf,
+        raw_piece_bytes_downloaded,
+        pieces_fetched,
+        peer_used,
+        rpk_dict,
+        |_| None,
+    )
+}
+
+/// Same as [`extract_and_verify_payload_with_dict`], accepting a `dict_resolver` closure keyed by
+/// the 32-byte `RpfFrameHeader.dict_sha256` embedded inside the sliced solid frame header.
+pub fn extract_and_verify_payload_with_dict_resolver<F>(
+    record: &ContainerOffsetRecord,
+    raw_pieces_buf: &[u8],
+    raw_piece_bytes_downloaded: u64,
+    pieces_fetched: usize,
+    peer_used: SocketAddr,
+    rpk_dict: Option<&[u8]>,
+    dict_resolver: F,
+) -> Result<WireSliceOutcome, WireSliceError>
+where
+    F: FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+{
+    extract_and_verify_payload_with_codec_resolvers(
+        record,
+        raw_pieces_buf,
+        raw_piece_bytes_downloaded,
+        pieces_fetched,
+        peer_used,
+        rpk_dict,
+        dict_resolver,
+        |_| None,
+    )
+}
+
+/// Same as [`extract_and_verify_payload_with_dict_resolver`], additionally accepting a Stage B
+/// `neural_resolver` keyed by `RpfFrameHeader.dict_sha256` (`model_sha256`) to decode
+/// `CompressionFlag::NeuralAns` solid frames in 1 BitTorrent piece with zero Piece 0 traffic!
+#[allow(clippy::too_many_arguments)]
+pub fn extract_and_verify_payload_with_codec_resolvers<F, N>(
+    record: &ContainerOffsetRecord,
+    raw_pieces_buf: &[u8],
+    raw_piece_bytes_downloaded: u64,
+    pieces_fetched: usize,
+    peer_used: SocketAddr,
+    rpk_dict: Option<&[u8]>,
+    mut dict_resolver: F,
+    mut neural_resolver: N,
+) -> Result<WireSliceOutcome, WireSliceError>
+where
+    F: FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    N: FnMut(&[u8; 32]) -> Option<Arc<RnlmModel>>,
+{
     let slice_start = record.intra_piece_offset as usize;
     let stored = if container_index::is_deferred_lfh_zip_record(record) {
         container_index::resolve_lfh_payload_slice(raw_pieces_buf, slice_start, record.byte_length)
@@ -534,19 +724,56 @@ pub fn extract_and_verify_payload(
         &raw_pieces_buf[slice_start..slice_end]
     };
 
-    let extracted = match record.compression_flag {
-        CompressionFlag::None => stored.to_vec(),
-        CompressionFlag::ZipDeflate => {
-            let mut dec = DeflateDecoder::new(stored);
-            let mut out = Vec::with_capacity(record.uncompressed_length as usize);
-            dec.read_to_end(&mut out)
-                .map_err(|source| WireSliceError::Io {
-                    peer: peer_used,
-                    source,
-                })?;
-            out
+    let extracted = if record.container_type == ContainerType::RaivoPack {
+        let resolved_dict_owned: Option<Vec<u8>> =
+            if rpk_dict.is_none() && record.compression_flag == CompressionFlag::ZstdDict {
+                container_index::RpfFrameHeader::decode(stored)
+                    .ok()
+                    .filter(|hdr| hdr.dict_sha256 != [0u8; 32])
+                    .and_then(|hdr| dict_resolver(&hdr.dict_sha256))
+            } else {
+                None
+            };
+        let resolved_neural: Option<Arc<RnlmModel>> =
+            if record.compression_flag == CompressionFlag::NeuralAns {
+                container_index::RpfFrameHeader::decode(stored)
+                    .ok()
+                    .filter(|hdr| hdr.dict_sha256 != [0u8; 32])
+                    .and_then(|hdr| neural_resolver(&hdr.dict_sha256))
+            } else {
+                None
+            };
+        let effective_dict = rpk_dict.or(resolved_dict_owned.as_deref());
+        corpus_pack::reconstruct_rbk_from_rpk_frame_with_codecs(
+            stored,
+            record.raw_compression_method,
+            effective_dict,
+            resolved_neural.as_deref(),
+        )
+        .map_err(|e| WireSliceError::Rpk(e.to_string()))?
+    } else {
+        match record.compression_flag {
+            CompressionFlag::None => stored.to_vec(),
+            CompressionFlag::ZipDeflate => {
+                let mut dec = DeflateDecoder::new(stored);
+                let mut out = Vec::with_capacity(record.uncompressed_length as usize);
+                dec.read_to_end(&mut out)
+                    .map_err(|source| WireSliceError::Io {
+                        peer: peer_used,
+                        source,
+                    })?;
+                out
+            }
+            CompressionFlag::ZipZstd => {
+                zstd::bulk::decompress(stored, record.uncompressed_length as usize).map_err(
+                    |source| WireSliceError::Io {
+                        peer: peer_used,
+                        source,
+                    },
+                )?
+            }
+            other => return Err(WireSliceError::UnsupportedCompression(other)),
         }
-        other => return Err(WireSliceError::UnsupportedCompression(other)),
     };
 
     if extracted.len() as u64 != record.uncompressed_length {
