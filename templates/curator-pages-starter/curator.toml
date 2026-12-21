@@ -67,3 +67,21 @@ broadcast_nostr = false
 
 # Optional Web-of-Trust sibling curator `raivo://subscribe?...` invites you vouch for.
 recommend_invites = []
+
+[rpk]
+# Opt-in: distill local books (.epub, .pdf, .fb2, .txt, .rbk) from `books_dirs` into piece-aligned
+# seekable `.rpk` solid packs with a trained Stage A Zstandard dictionary pinned in `root_manifest.json`.
+distill_rpk = false
+
+# BitTorrent piece size in bytes (power of two >= 16384; default 262144 = 256 KiB).
+# rpk_piece_size = 262144
+
+# Train and pin an immutable Stage A `.zdict` codec artifact inside `root_manifest.json`.
+# rpk_use_zstd_dict = true
+
+# Optional custom immutable codec ID (e.g. "raivo-dict-en-prose-v1").
+# rpk_codec_id = "raivo-dict-en-prose-v1"
+
+# Enable intra-frame "Git for Books" Edition-Delta deduplication across sibling editions.
+# rpk_enable_edition_deltas = true
+

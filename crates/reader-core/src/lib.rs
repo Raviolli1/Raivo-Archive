@@ -66,11 +66,13 @@ pub use opds::{
 };
 pub use publisher::{
     attach_seeded_book_infohash, build_publish_preview, compile_sign_and_assemble_site,
-    default_publish_trust_priority, ingest_catalog_str, ingest_publish_sources,
+    compile_sign_and_assemble_site_with_rpk, default_publish_trust_priority,
+    distill_ingested_books_to_rpk, ingest_catalog_str, ingest_publish_sources,
     load_or_create_keypair, load_publisher_profiles, resolve_next_sequence,
-    sanitize_curator_slug, save_publisher_profile, AssembledSiteArtifact, IngestedBook,
-    IngestedCollection, PublishPreview, PublishPreviewSample, PublishPreviewSourceStat,
-    PublishShardRequest, PublishShardResult, PublishedShardProfile,
+    sanitize_curator_slug, save_publisher_profile, AssembledSiteArtifact, DistilledRpkBundle,
+    IngestedBook, IngestedCollection, PublishPreview, PublishPreviewSample,
+    PublishPreviewSourceStat, PublishShardRequest, PublishShardResult, PublishedShardProfile,
+    RpkPublishSummary,
 };
 pub use seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
 pub use updater::{

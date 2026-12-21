@@ -55,6 +55,11 @@
   let inlineCatalogText = $state('');
 
   let seedLocalBooks = $state(true);
+  let distillRpk = $state(false);
+  let rpkUseZstdDict = $state(true);
+  let rpkEnableDeltas = $state(true);
+  let rpkPieceSize = $state(262144);
+  let rpkCodecId = $state('');
   let buildTorrent = $state(true);
   let buildOfflineSqlite = $state(false);
   let subscribeLocally = $state(true);
@@ -173,6 +178,12 @@
       inline_catalog_text: inlineCatalogText.trim() || null,
       torrents_dirs: allTorrentsDirs,
       seed_local_books: seedLocalBooks,
+      distill_rpk: distillRpk,
+      rpk_piece_size: distillRpk ? rpkPieceSize : null,
+      rpk_use_zstd_dict: distillRpk ? rpkUseZstdDict : true,
+      rpk_codec_id: distillRpk ? rpkCodecId.trim() || null : null,
+      rpk_enable_edition_deltas: distillRpk ? rpkEnableDeltas : true,
+      rpk_max_books_per_frame: distillRpk ? 8 : null,
       build_torrent: buildTorrent,
       build_offline_sqlite: buildOfflineSqlite,
       subscribe_locally: subscribeLocally,
@@ -317,7 +328,44 @@
           {#if receipt.offline_sqlite_path}
             <span class="tag">SQLite FTS5</span>
           {/if}
+          {#if receipt.rpk_summary}
+            <span class="tag tag-accent">
+              {t('publish.badge_rpk_packed', {
+                count: receipt.rpk_summary.books_packed,
+                ratio: receipt.rpk_summary.compression_ratio.toFixed(2),
+              })}
+            </span>
+          {/if}
         </div>
+
+        {#if receipt.rpk_summary}
+          <div class="publish-receipt-block">
+            <div class="publish-receipt-label">
+              <strong>{t('publish.receipt_rpk_title')}</strong>
+              <span class="tag tag-sage">
+                {receipt.rpk_summary.compression_ratio.toFixed(2)}×
+              </span>
+            </div>
+            <p class="panel-sub" style="margin: 4px 0 6px; font-size: 0.84rem;">
+              {t('publish.receipt_rpk_stats', {
+                packs: receipt.rpk_summary.packs_built,
+                books: receipt.rpk_summary.books_packed,
+                deltas: receipt.rpk_summary.edition_deltas_coded,
+                assets: receipt.rpk_summary.tier2_unique_assets,
+                size: formatBytes(receipt.rpk_summary.total_final_rpk_bytes),
+              })}
+            </p>
+            {#if receipt.rpk_summary.pinned_codecs.length > 0}
+              <div class="publish-chip-row">
+                {#each receipt.rpk_summary.pinned_codecs as pin (pin.artifact_sha256)}
+                  <span class="tag" dir="ltr">
+                    {pin.codec_id} · {formatBytes(pin.byte_len)} · {pin.artifact_sha256.slice(0, 10)}…
+                  </span>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
 
         <div class="publish-receipt-block">
           <div class="publish-receipt-label">
@@ -705,6 +753,10 @@
           <div class="publish-section-title">{t('publish.step_options')}</div>
           <div class="publish-options-grid">
             <label class="publish-checkbox">
+              <input type="checkbox" bind:checked={distillRpk} />
+              <span>{t('publish.opt_distill_rpk')}</span>
+            </label>
+            <label class="publish-checkbox">
               <input type="checkbox" bind:checked={seedLocalBooks} />
               <span>{t('publish.opt_seed_local')}</span>
             </label>
@@ -725,6 +777,43 @@
               <span>{t('publish.opt_announce_nostr')}</span>
             </label>
           </div>
+
+          {#if distillRpk}
+            <div class="publish-preview-box" style="margin-top: 10px;">
+              <div class="publish-options-grid" style="margin-bottom: 10px;">
+                <label class="publish-checkbox">
+                  <input type="checkbox" bind:checked={rpkUseZstdDict} />
+                  <span>{t('publish.opt_rpk_zstd_dict')}</span>
+                </label>
+                <label class="publish-checkbox">
+                  <input type="checkbox" bind:checked={rpkEnableDeltas} />
+                  <span>{t('publish.opt_rpk_deltas')}</span>
+                </label>
+              </div>
+              <div class="publish-form-grid">
+                <div class="field">
+                  <label for="pub-rpk-codec-id">{t('publish.rpk_codec_id_label')}</label>
+                  <input
+                    id="pub-rpk-codec-id"
+                    type="text"
+                    dir="ltr"
+                    placeholder="raivo-dict-en-prose-v1"
+                    disabled={!rpkUseZstdDict}
+                    bind:value={rpkCodecId}
+                  />
+                </div>
+                <div class="field">
+                  <label for="pub-rpk-piece-size">{t('publish.rpk_piece_size_label')}</label>
+                  <select id="pub-rpk-piece-size" bind:value={rpkPieceSize}>
+                    <option value={131072}>128 KiB</option>
+                    <option value={262144}>256 KiB (Recommended)</option>
+                    <option value={524288}>512 KiB</option>
+                    <option value={1048576}>1 MiB</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          {/if}
         </div>
 
         {#if preview}

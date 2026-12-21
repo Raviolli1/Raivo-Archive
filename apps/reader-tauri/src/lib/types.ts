@@ -531,6 +531,12 @@ export interface PublishShardRequest {
   inline_catalog_text?: string | null;
   torrents_dirs: string[];
   seed_local_books: boolean;
+  distill_rpk?: boolean;
+  rpk_piece_size?: number | null;
+  rpk_use_zstd_dict?: boolean;
+  rpk_codec_id?: string | null;
+  rpk_enable_edition_deltas?: boolean;
+  rpk_max_books_per_frame?: number | null;
   build_torrent: boolean;
   build_offline_sqlite: boolean;
   subscribe_locally: boolean;
@@ -540,6 +546,33 @@ export interface PublishShardRequest {
   output_dir?: string | null;
   key_path?: string | null;
   sequence_override?: number | null;
+}
+
+export interface PinnedCodecArtifact {
+  codec: string;
+  codec_id: string;
+  artifact_sha256: string;
+  bt2_infohash: string;
+  byte_len: number;
+  language?: string | null;
+  domain?: string | null;
+  mirror_urls: string[];
+}
+
+export interface RpkPublishSummary {
+  packs_built: number;
+  books_packed: number;
+  edition_deltas_coded: number;
+  solid_frames_built: number;
+  piece_length: number;
+  total_source_bytes: number;
+  total_raw_rbk_bytes: number;
+  total_final_rpk_bytes: number;
+  compression_ratio: number;
+  tier2_unique_assets: number;
+  tier2_dedup_bytes_saved: number;
+  pinned_codecs: PinnedCodecArtifact[];
+  pack_files: string[];
 }
 
 export interface PublishedShardProfile {
@@ -610,6 +643,7 @@ export interface PublishShardResult {
   local_books_seeded: number;
   subscribed_locally: boolean;
   nostr_publish?: NostrPublishReport | null;
+  rpk_summary?: RpkPublishSummary | null;
   warnings: string[];
 }
 

@@ -22,8 +22,9 @@ use manifest::{
     CURATOR_PACK_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION,
 };
 use reader_core::{
-    compile_sign_and_assemble_site, default_publish_trust_priority, ingest_publish_sources,
-    load_or_create_keypair, resolve_next_sequence, sanitize_curator_slug, PublishShardRequest,
+    compile_sign_and_assemble_site_with_rpk, default_publish_trust_priority,
+    distill_ingested_books_to_rpk, ingest_publish_sources, load_or_create_keypair,
+    resolve_next_sequence, sanitize_curator_slug, PublishShardRequest,
 };
 use sha2::{Digest, Sha256};
 use tantivy_p2p_vfs::{
@@ -327,6 +328,24 @@ enum Commands {
         /// Default trust priority suggested in `raivo://subscribe?...` invites (1..=100).
         #[arg(long)]
         trust_priority: Option<u32>,
+        /// Opt-in: distill local books into canonical `.rbk` piece-aligned `.rpk` solid packs + pinned Stage A `.zdict` codec.
+        #[arg(long)]
+        distill_rpk: bool,
+        /// Piece length in bytes for distilled `.rpk` solid packs (power of two >= 16384; default 262144).
+        #[arg(long)]
+        rpk_piece_size: Option<u32>,
+        /// Disable Stage A `ZstdDict` dictionary training when `--distill-rpk` is enabled (pack with solid Zstd instead).
+        #[arg(long)]
+        rpk_no_zstd_dict: bool,
+        /// Optional custom immutable Stage A codec ID (e.g. `raivo-dict-en-prose-v1`).
+        #[arg(long)]
+        rpk_codec_id: Option<String>,
+        /// Disable intra-frame "Git for Books" Edition-Delta deduplication inside `.rpk` frames.
+        #[arg(long)]
+        rpk_no_edition_deltas: bool,
+        /// Maximum canonical books packed per seekable `.rpk` solid frame (default 8).
+        #[arg(long)]
+        rpk_max_books_per_frame: Option<usize>,
         /// Disable generating piece-aligned `catalog/shard.torrent` (enabled by default).
         #[arg(long)]
         no_torrent: bool,
@@ -556,6 +575,12 @@ fn main() -> Result<()> {
             output_dir,
             sequence,
             trust_priority,
+            distill_rpk,
+            rpk_piece_size,
+            rpk_no_zstd_dict,
+            rpk_codec_id,
+            rpk_no_edition_deltas,
+            rpk_max_books_per_frame,
             no_torrent,
             build_offline_sqlite,
             nostr_relays,
@@ -580,6 +605,12 @@ fn main() -> Result<()> {
             output_dir,
             sequence,
             trust_priority,
+            distill_rpk,
+            rpk_piece_size,
+            rpk_no_zstd_dict,
+            rpk_codec_id,
+            rpk_no_edition_deltas,
+            rpk_max_books_per_frame,
             no_torrent,
             build_offline_sqlite,
             nostr_relays,
@@ -1204,6 +1235,12 @@ struct PublishShardCliArgs {
     output_dir: Option<PathBuf>,
     sequence: Option<u64>,
     trust_priority: Option<u32>,
+    distill_rpk: bool,
+    rpk_piece_size: Option<u32>,
+    rpk_no_zstd_dict: bool,
+    rpk_codec_id: Option<String>,
+    rpk_no_edition_deltas: bool,
+    rpk_max_books_per_frame: Option<usize>,
     no_torrent: bool,
     build_offline_sqlite: bool,
     nostr_relays: Vec<String>,
@@ -1226,6 +1263,12 @@ struct CuratorTomlConfig {
     key: Option<PathBuf>,
     output_dir: Option<PathBuf>,
     trust_priority: Option<u32>,
+    distill_rpk: Option<bool>,
+    rpk_piece_size: Option<u32>,
+    rpk_use_zstd_dict: Option<bool>,
+    rpk_codec_id: Option<String>,
+    rpk_enable_edition_deltas: Option<bool>,
+    rpk_max_books_per_frame: Option<usize>,
     build_torrent: Option<bool>,
     build_offline_sqlite: Option<bool>,
     books_dirs: Vec<PathBuf>,
@@ -1277,6 +1320,20 @@ fn cmd_publish_shard(args: PublishShardCliArgs) -> Result<()> {
         .or(cfg.trust_priority)
         .unwrap_or_else(default_publish_trust_priority)
         .clamp(1, 100);
+    let distill_rpk = args.distill_rpk || cfg.distill_rpk.unwrap_or(false);
+    let rpk_piece_size = args.rpk_piece_size.or(cfg.rpk_piece_size);
+    let rpk_use_zstd_dict = if args.rpk_no_zstd_dict {
+        false
+    } else {
+        cfg.rpk_use_zstd_dict.unwrap_or(true)
+    };
+    let rpk_codec_id = args.rpk_codec_id.or(cfg.rpk_codec_id);
+    let rpk_enable_edition_deltas = if args.rpk_no_edition_deltas {
+        false
+    } else {
+        cfg.rpk_enable_edition_deltas.unwrap_or(true)
+    };
+    let rpk_max_books_per_frame = args.rpk_max_books_per_frame.or(cfg.rpk_max_books_per_frame);
     let build_torrent = if args.no_torrent {
         false
     } else {
@@ -1334,6 +1391,12 @@ fn cmd_publish_shard(args: PublishShardCliArgs) -> Result<()> {
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
         seed_local_books: false,
+        distill_rpk,
+        rpk_piece_size,
+        rpk_use_zstd_dict,
+        rpk_codec_id,
+        rpk_enable_edition_deltas,
+        rpk_max_books_per_frame,
         build_torrent,
         build_offline_sqlite,
         subscribe_locally: false,
@@ -1345,13 +1408,31 @@ fn cmd_publish_shard(args: PublishShardCliArgs) -> Result<()> {
         sequence_override: args.sequence,
     };
 
-    let ingested = ingest_publish_sources(&req, &[])
+    let mut ingested = ingest_publish_sources(&req, &[])
         .map_err(|e| anyhow!("failed ingesting publish sources: {e}"))?;
     if ingested.books.is_empty() {
         bail!(
             "no books were ingested; specify at least one --books-dir, --catalog-file, or --torrents-dir (or configure them in curator.toml)"
         );
     }
+
+    let rpk_staging_dir = site_dir.join(".rpk_staging");
+    let rpk_bundle = if req.distill_rpk {
+        let bundle = distill_ingested_books_to_rpk(
+            &mut ingested,
+            &req,
+            &slug,
+            mirror_url.as_deref(),
+            &rpk_staging_dir,
+        )
+        .map_err(|e| anyhow!("failed distilling books to .rpk solid pack: {e}"))?;
+        if let Some(ref b) = bundle {
+            ingested.warnings.extend(b.warnings.clone());
+        }
+        bundle
+    } else {
+        None
+    };
 
     let keypair = load_or_create_keypair(&key_path, &name)
         .map_err(|e| anyhow!("failed loading/generating keypair '{}': {e}", key_path.display()))?;
@@ -1365,7 +1446,7 @@ fn cmd_publish_shard(args: PublishShardCliArgs) -> Result<()> {
     );
 
     let docs: Vec<_> = ingested.books.iter().map(|b| b.doc.clone()).collect();
-    let assembled = compile_sign_and_assemble_site(
+    let assembled_res = compile_sign_and_assemble_site_with_rpk(
         &docs,
         &keypair,
         &name,
@@ -1380,8 +1461,13 @@ fn cmd_publish_shard(args: PublishShardCliArgs) -> Result<()> {
         build_torrent,
         build_offline_sqlite,
         &site_dir,
-    )
-    .map_err(|e| anyhow!("failed building signed curator shard site: {e}"))?;
+        rpk_bundle.as_ref(),
+    );
+    if rpk_staging_dir.exists() {
+        let _ = fs::remove_dir_all(&rpk_staging_dir);
+    }
+    let assembled =
+        assembled_res.map_err(|e| anyhow!("failed building signed curator shard site: {e}"))?;
 
     // Optional live broadcasts (BEP 44 DHT and/or Nostr relays)
     let timeout = Duration::from_secs(args.timeout_secs);
@@ -1444,6 +1530,7 @@ fn cmd_publish_shard(args: PublishShardCliArgs) -> Result<()> {
         "shard_torrent_path": assembled.shard_torrent_path,
         "offline_sqlite_path": assembled.offline_sqlite_path,
         "library_pin_command": assembled.library_pin_command,
+        "rpk_summary": assembled.rpk_summary,
         "published_transports": live_transports,
         "warnings": warnings,
     });
@@ -1513,6 +1600,16 @@ fn load_curator_toml(config_path: &Path) -> Result<CuratorTomlConfig> {
                 cfg.output_dir = parse_toml_string(&val_buf).map(resolve_rel);
             }
             "trust_priority" => cfg.trust_priority = val_buf.trim().parse::<u32>().ok(),
+            "distill_rpk" => cfg.distill_rpk = parse_toml_bool(&val_buf),
+            "rpk_piece_size" => cfg.rpk_piece_size = val_buf.trim().parse::<u32>().ok(),
+            "rpk_use_zstd_dict" => cfg.rpk_use_zstd_dict = parse_toml_bool(&val_buf),
+            "rpk_codec_id" => cfg.rpk_codec_id = parse_toml_string(&val_buf),
+            "rpk_enable_edition_deltas" => {
+                cfg.rpk_enable_edition_deltas = parse_toml_bool(&val_buf);
+            }
+            "rpk_max_books_per_frame" => {
+                cfg.rpk_max_books_per_frame = val_buf.trim().parse::<usize>().ok();
+            }
             "build_torrent" => cfg.build_torrent = parse_toml_bool(&val_buf),
             "build_offline_sqlite" => cfg.build_offline_sqlite = parse_toml_bool(&val_buf),
             "broadcast_nostr" => cfg.broadcast_nostr = parse_toml_bool(&val_buf),

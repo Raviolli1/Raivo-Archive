@@ -18,6 +18,10 @@ on:
         description: "OAPEN peer-reviewed open-access academic books (0 = all)"
         required: false
         default: "25000"
+      rpk_books_limit:
+        description: "Public-domain classics distilled into a real .rpk solid pack + Stage A raivo-dict-en-prose-v1.zdict (0 = disable)"
+        required: false
+        default: "30"
 
 permissions:
   contents: write
@@ -56,8 +60,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release search-index and curator-cli
-        run: cargo build --release -p search-index -p curator-cli
+      - name: Build release core-distiller, search-index, and curator-cli
+        run: cargo build --release -p core-distiller -p search-index -p curator-cli
 
       - name: Setup Python pipeline environment
         run: |
@@ -79,6 +83,25 @@ jobs:
             --ia-limit "$IA_LIMIT" \
             --oapen-limit "$OAPEN_LIMIT"
           cat /tmp/starter_build/summary.json
+
+      - name: Distill Public-Domain .rpk Solid Pack & Train Stage A raivo-dict-en-prose-v1.zdict
+        env:
+          RPK_BOOKS_LIMIT: ${{ inputs.rpk_books_limit || '30' }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          MIRROR_BASE="https://${OWNER_LOWER}.github.io/${{ github.event.repository.name }}/catalog"
+          pipeline/.venv/bin/python scripts/build_starter_rpk_shard.py \
+            --core-distiller ./target/release/core-distiller \
+            --core-manifest /tmp/starter_build/core_manifest.parquet \
+            --summary-json /tmp/starter_build/summary.json \
+            --mirror-base-url "$MIRROR_BASE" \
+            --work-dir /tmp/starter_build/rpk_work \
+            --codecs-out /tmp/starter_build/codecs \
+            --rpk-out /tmp/starter_build/rpk \
+            --max-books "$RPK_BOOKS_LIMIT" \
+            --codec-id "raivo-dict-en-prose-v1" \
+            --piece-size 262144
 
       - name: Compile 128 KiB chunked Tantivy shard
         run: |
@@ -116,12 +139,18 @@ jobs:
 
           PKARR_URI=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["pkarr_uri"])' "$KEY_FILE")
 
+          CODEC_PIN_ARGS=()
+          if [ -f /tmp/starter_build/codecs/raivo-dict-en-prose-v1.pin.json ]; then
+            CODEC_PIN_ARGS+=(--codec-pin /tmp/starter_build/codecs/raivo-dict-en-prose-v1.pin.json)
+          fi
+
           ./target/release/curator-cli init-manifest \
             --key "$KEY_FILE" \
             --curator-name "Raivo Public-Domain Starter" \
             --sequence "${{ steps.seq.outputs.next_sequence }}" \
             --base-shard-manifest /tmp/starter_build/shard/index_manifest.json \
             --relay "$MIRROR_BASE" \
+            "${CODEC_PIN_ARGS[@]}" \
             --output /tmp/starter_build/root_manifest.json
 
           ./target/release/curator-cli verify \
@@ -131,13 +160,13 @@ jobs:
           INVITE_URI=$(./target/release/curator-cli invite \
             --alias "Raivo Public-Domain Starter" \
             --pubkey "$PKARR_URI" \
-            --description "Opt-in public-domain & open-access starter catalog (Project Gutenberg EPUBs, Internet Archive BitTorrent swarms, OAPEN academic OA books, arXiv STEM PDFs, and Standard Ebooks). 1-click removable." \
+            --description "Opt-in public-domain & open-access starter catalog featuring a real 1-piece .rpk solid pack (pinned Stage A raivo-dict-en-prose-v1.zdict), Project Gutenberg EPUBs, Internet Archive BitTorrent swarms, OAPEN academic OA books, arXiv STEM PDFs, and Standard Ebooks. 1-click removable." \
             --trust-priority 75 \
             --mirror-url "$MIRROR_BASE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["invite_uri"])')
 
           ./target/release/curator-cli export-pack \
             --pack-name "Raivo Public-Domain Starter Pack" \
-            --description "Verified public-domain & open-access catalog: Project Gutenberg, Internet Archive BitTorrent swarms, OAPEN academic books, arXiv STEM, and Standard Ebooks." \
+            --description "Verified public-domain & open-access catalog with day-one .rpk solid pack streaming, Project Gutenberg, Internet Archive BitTorrent swarms, OAPEN academic books, arXiv STEM, and Standard Ebooks." \
             --maintainer "Raivo Archive" \
             --invite "$INVITE_URI" \
             --output /tmp/starter_build/starter-pack.json
@@ -149,6 +178,8 @@ jobs:
             --invite-uri "$INVITE_URI" \
             --summary-json /tmp/starter_build/summary.json \
             --mirror-base-url "$MIRROR_BASE" \
+            --rpk-dir /tmp/starter_build/rpk \
+            --codecs-dir /tmp/starter_build/codecs \
             --out-site-dir /tmp/starter_build/site
 
       - name: Publish static site to gh-pages branch

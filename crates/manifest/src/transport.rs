@@ -684,6 +684,158 @@ pub fn fetch_url_bytes_with_auth(
     Ok(buf)
 }
 
+/// Downloads an inclusive byte range `[range_start..=range_end_inclusive]` over `http://` or
+/// `https://` using HTTP `Range: bytes=...` (RFC 9110) with optional `SOCKS5h` proxy and strict
+/// `.onion` DNS-leak protection. Enables 1-piece `.rpk` / container streaming from static mirrors
+/// (GitHub Pages, R2, S3, Tor Onion) with zero backend server.
+pub fn fetch_url_range_bytes(
+    url: &str,
+    range_start: u64,
+    range_end_inclusive: u64,
+    socks5_proxy: Option<&str>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ManifestError> {
+    if range_end_inclusive < range_start {
+        return Err(ManifestError::Transport {
+            transport: url.trim().to_owned(),
+            message: format!(
+                "invalid HTTP byte range {range_start}-{range_end_inclusive}"
+            ),
+        });
+    }
+    let expected_len = (range_end_inclusive - range_start + 1) as usize;
+    if expected_len > max_bytes {
+        return Err(ManifestError::Transport {
+            transport: url.trim().to_owned(),
+            message: format!(
+                "requested HTTP byte range ({expected_len} bytes) exceeds cap ({max_bytes} bytes)"
+            ),
+        });
+    }
+
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: "expected http:// or https:// URL scheme".into(),
+        });
+    };
+
+    let host_part = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host_part.is_empty() {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: "empty host in URL".into(),
+        });
+    }
+    if host_part.ends_with(".onion") && socks5_proxy.is_none() {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: "refusing to resolve .onion host without a SOCKS5h proxy (DNS leak protection)"
+                .into(),
+        });
+    }
+
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .user_agent("raivo-archive/0.12");
+    if let Some(proxy_addr) = socks5_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy_url = if proxy_addr.contains("://") {
+            proxy_addr.to_owned()
+        } else {
+            format!("socks5h://{proxy_addr}")
+        };
+        let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: format!("invalid SOCKS5h proxy '{proxy_addr}': {e}"),
+        })?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder.build().map_err(|e| ManifestError::Transport {
+        transport: trimmed.to_owned(),
+        message: format!("failed to build HTTP client: {e}"),
+    })?;
+
+    let range_header = format!("bytes={range_start}-{range_end_inclusive}");
+    let resp = client
+        .get(trimmed)
+        .header(reqwest::header::RANGE, &range_header)
+        .send()
+        .map_err(|e| ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: format!("HTTP range request failed: {e}"),
+        })?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let mut buf = Vec::with_capacity(expected_len.min(max_bytes));
+        let mut limited = resp.take((max_bytes + 1) as u64);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| ManifestError::Transport {
+                transport: trimmed.to_owned(),
+                message: format!("failed reading HTTP 206 range body: {e}"),
+            })?;
+        if buf.len() > max_bytes {
+            return Err(ManifestError::Transport {
+                transport: trimmed.to_owned(),
+                message: format!("HTTP 206 payload exceeded safety cap of {max_bytes} bytes"),
+            });
+        }
+        return Ok(buf);
+    }
+
+    if status.is_success() {
+        // Fallback for static servers that ignore Range and return 200 OK (bounded by safety cap).
+        let full_cap = max_bytes.max(32 * 1024 * 1024);
+        let mut buf = Vec::new();
+        let mut limited = resp.take((full_cap + 1) as u64);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| ManifestError::Transport {
+                transport: trimmed.to_owned(),
+                message: format!("failed reading HTTP 200 body: {e}"),
+            })?;
+        if buf.len() > full_cap {
+            return Err(ManifestError::Transport {
+                transport: trimmed.to_owned(),
+                message: format!(
+                    "mirror ignored HTTP Range header and exceeded {full_cap}-byte fallback cap"
+                ),
+            });
+        }
+        let s = range_start as usize;
+        let e_excl = ((range_end_inclusive + 1) as usize).min(buf.len());
+        if s >= buf.len() || e_excl <= s {
+            return Err(ManifestError::Transport {
+                transport: trimmed.to_owned(),
+                message: format!(
+                    "HTTP 200 body ({} bytes) smaller than requested range {range_start}-{range_end_inclusive}",
+                    buf.len()
+                ),
+            });
+        }
+        return Ok(buf[s..e_excl].to_vec());
+    }
+
+    Err(ManifestError::Transport {
+        transport: trimmed.to_owned(),
+        message: format!("HTTP status {status} for Range {range_header}"),
+    })
+}
+
 /// Local/synced filesystem mirror transport (e.g. offline USB, Syncthing, or static web root).
 #[derive(Debug, Clone)]
 pub struct LocalFileMirrorTransport {

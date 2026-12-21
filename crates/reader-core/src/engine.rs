@@ -8,30 +8,36 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use archive_schema::ContainerOffsetRecord;
+use archive_schema::{CompressionFlag, ContainerOffsetRecord, ContainerType};
 use base64::Engine as _;
-use bt_slicer::{CodecHttpFetcher, FetchRequest, FetchTier, HybridArchiveClient, PinnedCodecHint};
+use bt_slicer::{
+    extract_and_verify_payload_with_codec_resolvers, CasStore, CodecHttpFetcher, FetchRequest,
+    FetchTier, HybridArchiveClient, PinnedCodecHint,
+};
 use canonical_ir::{AssetKind, AssetRef, CanonicalBook, ExtractedAsset};
 use corpus_pack::GlobalAssetPool;
 use index_compiler::{compile_tantivy_shard, ShardCompileOptions};
 use libtorrent_bridge::{LibtorrentSession, SessionConfig};
 use manifest::{
     fetch_curator_pack_from_url, fetch_url_bytes, fetch_url_bytes_with_auth,
-    filter_swarm_tracker_entries, load_swarm_tracker_entries, parse_raivo_uri, CuratorInvite,
-    CuratorKeypair, CuratorPack, CuratorSubscription, CuratorSubscriptionStore, DiscoveredCurator,
-    FederatedCatalogSearcher, FederatedSearchHit, FederatedSearchResponse, GovernancePolicy,
-    LibtorrentBep44Transport, MultiTransportResolver, NostrEnvelopeTransport, RaivoLink,
-    SignedRootManifest, SwarmTrackerEntry, SwarmTrackerFilter, TorOnionHttpTransport,
-    WorkMirrorSource, BEP44_DEFAULT_SALT,
+    fetch_url_range_bytes, filter_swarm_tracker_entries, load_swarm_tracker_entries,
+    parse_raivo_uri, CuratorInvite, CuratorKeypair, CuratorPack, CuratorSubscription,
+    CuratorSubscriptionStore, DiscoveredCurator, FederatedCatalogSearcher, FederatedSearchHit,
+    FederatedSearchResponse, GovernancePolicy, LibtorrentBep44Transport, MultiTransportResolver,
+    NostrEnvelopeTransport, RaivoLink, SignedRootManifest, SwarmTrackerEntry, SwarmTrackerFilter,
+    TorOnionHttpTransport, WorkMirrorSource, BEP44_DEFAULT_SALT,
 };
+use neural_codec::RnlmModel;
 use pin_daemon::{pin_catalog_from_swarm_tracker_entries, PinCatalogFile, PrivacyTransport};
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use tantivy_p2p_vfs::{
     normalize_language_code, searcher::sort_facet_buckets, CatalogDocument, ChunkedVfsDirectory,
@@ -68,10 +74,11 @@ use crate::opds::{
     OpdsCatalogStore, OpdsCatalogView,
 };
 use crate::publisher::{
-    attach_seeded_book_infohash, build_publish_preview, compile_sign_and_assemble_site,
-    default_publish_trust_priority, ingest_publish_sources, load_or_create_keypair,
-    load_publisher_profiles, resolve_next_sequence, sanitize_curator_slug, save_publisher_profile,
-    PublishPreview, PublishShardRequest, PublishShardResult, PublishedShardProfile,
+    attach_seeded_book_infohash, build_publish_preview, compile_sign_and_assemble_site_with_rpk,
+    default_publish_trust_priority, distill_ingested_books_to_rpk, ingest_publish_sources,
+    load_or_create_keypair, load_publisher_profiles, resolve_next_sequence, sanitize_curator_slug,
+    save_publisher_profile, PublishPreview, PublishShardRequest, PublishShardResult,
+    PublishedShardProfile,
 };
 use crate::seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
 use crate::wifi_sync::{WifiSyncServer, WifiSyncStatus};
@@ -1942,6 +1949,11 @@ impl ReaderEngine {
             .collect();
         let mut errors: Vec<String> = Vec::new();
 
+        let container_record = parse_retrieval_record(&req.doc);
+        let is_container_member = container_record
+            .as_ref()
+            .is_some_and(|r| r.container_type != ContainerType::LooseFile);
+
         // Tier 1: Direct Hot BitTorrent v2 swarm transfer when local .torrent file is available
         if let Some(ref tp) = req.hot_v2_torrent_path {
             if tp.is_file() {
@@ -1960,71 +1972,85 @@ impl ReaderEngine {
             }
         }
 
-        // Tier 2: Live BitTorrent v2 Magnet over Mainline DHT (when `v2_infohash` is present)
-        if let Some(ref v2_hash) = req.doc.v2_infohash {
-            let matching_v2_trackers = collect_matching_trackers(
-                &req.fallback_sources,
-                req.doc.retrieval_json.as_deref(),
-                Some(v2_hash),
-                None,
-            );
-            let is_nostr_v2 = req.fallback_sources.iter().any(|m| {
-                m.source_kind == "nostr" && m.v2_infohash.as_deref() == Some(v2_hash.as_str())
-            });
-            if let Some(magnet) =
-                build_v2_magnet_uri(v2_hash, req.doc.oa_pdf_url.as_deref(), &matching_v2_trackers)
-            {
-                let has_fallback = req.doc.retrieval_json.is_some()
-                    || req.doc.v1_infohash.is_some()
-                    || req.doc.oa_pdf_url.is_some();
-                let timeout = if has_fallback {
-                    Duration::from_secs(12)
-                } else {
-                    Duration::from_secs(30)
-                };
+        // Tier 2: Live BitTorrent v2 Magnet over Mainline DHT (standalone files only; container/.rpk
+        // members proceed straight to 1-piece surgical slicing in Tier 3 so we never fetch a whole pack).
+        if !is_container_member {
+            if let Some(ref v2_hash) = req.doc.v2_infohash {
+                let matching_v2_trackers = collect_matching_trackers(
+                    &req.fallback_sources,
+                    req.doc.retrieval_json.as_deref(),
+                    Some(v2_hash),
+                    None,
+                );
+                let is_nostr_v2 = req.fallback_sources.iter().any(|m| {
+                    m.source_kind == "nostr" && m.v2_infohash.as_deref() == Some(v2_hash.as_str())
+                });
+                if let Some(magnet) =
+                    build_v2_magnet_uri(v2_hash, req.doc.oa_pdf_url.as_deref(), &matching_v2_trackers)
+                {
+                    let has_fallback = req.doc.retrieval_json.is_some()
+                        || req.doc.v1_infohash.is_some()
+                        || req.doc.oa_pdf_url.is_some();
+                    let timeout = if has_fallback {
+                        Duration::from_secs(12)
+                    } else {
+                        Duration::from_secs(30)
+                    };
 
-                job.state = DownloadState::FetchingMagnet;
-                job.progress_percent = 30.0;
-                job.updated_at = now_unix_secs();
-                self.record_job(job);
+                    job.state = DownloadState::FetchingMagnet;
+                    job.progress_percent = 30.0;
+                    job.updated_at = now_unix_secs();
+                    self.record_job(job);
 
-                match self.download_via_magnet_uri(
-                    &magnet,
-                    &hot_peers,
-                    req.doc.file_sha256.as_deref(),
-                    &req.doc.format,
-                    &format!("{}-v2", job.job_id),
-                    timeout,
-                ) {
-                    Ok(bytes) => {
-                        let tier = if is_nostr_v2 {
-                            "nostr-bt-promoted"
-                        } else {
-                            "hot-v2-magnet"
-                        };
-                        return Ok((bytes, tier.to_owned()));
-                    }
-                    Err(err) => {
-                        warn!(%err, "Hot v2 magnet transfer failed; trying fallbacks");
-                        errors.push(format!("hot-v2-magnet: {err}"));
+                    match self.download_via_magnet_uri(
+                        &magnet,
+                        &hot_peers,
+                        req.doc.file_sha256.as_deref(),
+                        &req.doc.format,
+                        &format!("{}-v2", job.job_id),
+                        timeout,
+                    ) {
+                        Ok(bytes) => {
+                            let tier = if is_nostr_v2 {
+                                "nostr-bt-promoted"
+                            } else {
+                                "hot-v2-magnet"
+                            };
+                            return Ok((bytes, tier.to_owned()));
+                        }
+                        Err(err) => {
+                            warn!(%err, "Hot v2 magnet transfer failed; trying fallbacks");
+                            errors.push(format!("hot-v2-magnet: {err}"));
+                        }
                     }
                 }
             }
         }
 
-        // Tier 3: Cold legacy v1 surgical piece slice -> Hot v2 promotion via HybridArchiveClient
-        if let Some(ref ret_json) = req.doc.retrieval_json {
-            if let Ok(record) = serde_json::from_str::<ContainerOffsetRecord>(ret_json) {
-                job.state = DownloadState::SlicingCold;
-                job.progress_percent = 45.0;
-                job.updated_at = now_unix_secs();
-                self.record_job(job);
+        // Tier 3: Surgical 1-piece container / `.rpk` solid-pack slice -> Hot v2 promotion
+        // (supports local shard `.rpk`, live BEP 3 P2P wire slicing, and HTTP `Range:` static mirror slicing).
+        if let Some(record) = container_record {
+            job.state = DownloadState::SlicingCold;
+            job.progress_percent = 45.0;
+            job.updated_at = now_unix_secs();
+            self.record_job(job);
 
+            // 3a. Fast-path local shard `.rpk` slice when curator shard is already on disk.
+            if let Ok(Some(bytes)) = self.try_slice_container_from_local_shard(&record) {
+                return Ok((bytes, "rpk-local-slice".to_owned()));
+            }
+
+            // 3b. Live P2P BEP 3 wire slicing / libtorrent selective piece download via HybridArchiveClient.
+            let should_try_p2p = !cold_peers.is_empty()
+                || !hot_peers.is_empty()
+                || req.cold_torrent_path.as_ref().is_some_and(|p| p.is_file())
+                || (!self.loopback_mode && record.v1_infohash.is_some());
+            if should_try_p2p {
                 let cas_dir = self.slicer_cas_dir();
                 let cfg = build_session_config(&self.settings.lock().unwrap(), self.loopback_mode);
                 match HybridArchiveClient::new(&cas_dir, &cfg) {
                     Ok(client) => {
-                        let mut fetch_req = FetchRequest::from_record(record);
+                        let mut fetch_req = FetchRequest::from_record(record.clone());
                         fetch_req.hot_peers = hot_peers.clone();
                         fetch_req.cold_peers = cold_peers.clone();
                         let mut codec_peers = hot_peers.clone();
@@ -2043,8 +2069,16 @@ impl ReaderEngine {
                         if let Some(ref oa_url) = req.doc.oa_pdf_url {
                             fetch_req.web_seeds.push(oa_url.clone());
                         }
-                        fetch_req.hot_timeout = Duration::from_secs(8);
-                        fetch_req.cold_timeout = Duration::from_secs(15);
+                        let has_static_rpk_mirror = record.container_type == ContainerType::RaivoPack
+                            && (req.doc.oa_pdf_url.is_some()
+                                || !self.collect_curator_mirror_roots(&[]).is_empty());
+                        if has_static_rpk_mirror && cold_peers.is_empty() && hot_peers.is_empty() {
+                            fetch_req.hot_timeout = Duration::from_secs(3);
+                            fetch_req.cold_timeout = Duration::from_secs(4);
+                        } else {
+                            fetch_req.hot_timeout = Duration::from_secs(6);
+                            fetch_req.cold_timeout = Duration::from_secs(12);
+                        }
 
                         match client.fetch_or_promote(&fetch_req) {
                             Ok(fetched) => {
@@ -2057,8 +2091,8 @@ impl ReaderEngine {
                                 return Ok((bytes, tier.to_owned()));
                             }
                             Err(err) => {
-                                warn!(%err, "Cold v1 surgical slice failed; trying fallbacks");
-                                errors.push(format!("cold-v1-slice: {err}"));
+                                warn!(%err, "Cold P2P surgical slice failed; trying HTTP Range mirror slice");
+                                errors.push(format!("cold-p2p-slice: {err}"));
                             }
                         }
                     }
@@ -2067,55 +2101,67 @@ impl ReaderEngine {
                     }
                 }
             }
+
+            // 3c. Zero-backend 1-piece HTTP `Range:` slice from static curator mirror / WebSeed
+            // (GitHub Pages, Cloudflare R2, Tor Onion) with strict SHA-1 piece & SHA-256 codec/book verification.
+            match self.slice_container_from_http_range(&record, req) {
+                Ok(bytes) => return Ok((bytes, "rpk-http-range-promoted".to_owned())),
+                Err(err) => {
+                    warn!(%err, "HTTP Range 1-piece container slice failed; trying remaining fallbacks");
+                    errors.push(format!("rpk-http-range: {err}"));
+                }
+            }
         }
 
         // Tier 4: Existing Legacy BitTorrent v1 Magnet over Mainline DHT (auto-promoted to Hot v2!)
-        if let Some(ref v1_hash) = req.doc.v1_infohash {
-            let matching_v1_trackers = collect_matching_trackers(
-                &req.fallback_sources,
-                req.doc.retrieval_json.as_deref(),
-                None,
-                Some(v1_hash),
-            );
-            let is_nostr_v1 = req.fallback_sources.iter().any(|m| {
-                m.source_kind == "nostr" && m.v1_infohash.as_deref() == Some(v1_hash.as_str())
-            });
-            if let Some(magnet) =
-                build_v1_magnet_uri(v1_hash, req.doc.oa_pdf_url.as_deref(), &matching_v1_trackers)
-            {
-                let has_fallback = req.doc.oa_pdf_url.is_some();
-                let timeout = if has_fallback {
-                    Duration::from_secs(15)
-                } else {
-                    Duration::from_secs(30)
-                };
+        if !is_container_member {
+            if let Some(ref v1_hash) = req.doc.v1_infohash {
+                let matching_v1_trackers = collect_matching_trackers(
+                    &req.fallback_sources,
+                    req.doc.retrieval_json.as_deref(),
+                    None,
+                    Some(v1_hash),
+                );
+                let is_nostr_v1 = req.fallback_sources.iter().any(|m| {
+                    m.source_kind == "nostr" && m.v1_infohash.as_deref() == Some(v1_hash.as_str())
+                });
+                if let Some(magnet) =
+                    build_v1_magnet_uri(v1_hash, req.doc.oa_pdf_url.as_deref(), &matching_v1_trackers)
+                {
+                    let has_fallback = req.doc.oa_pdf_url.is_some();
+                    let timeout = if has_fallback {
+                        Duration::from_secs(15)
+                    } else {
+                        Duration::from_secs(30)
+                    };
 
-                job.state = DownloadState::FetchingMagnet;
-                job.progress_percent = 55.0;
-                job.updated_at = now_unix_secs();
-                self.record_job(job);
+                    job.state = DownloadState::FetchingMagnet;
+                    job.progress_percent = 55.0;
+                    job.updated_at = now_unix_secs();
+                    self.record_job(job);
 
-                let mut magnet_peers = cold_peers.clone();
-                magnet_peers.extend_from_slice(&hot_peers);
-                match self.download_via_magnet_uri(
-                    &magnet,
-                    &magnet_peers,
-                    req.doc.file_sha256.as_deref(),
-                    &req.doc.format,
-                    &format!("{}-v1", job.job_id),
-                    timeout,
-                ) {
-                    Ok(bytes) => {
-                        let tier = if is_nostr_v1 {
-                            "nostr-bt-promoted"
-                        } else {
-                            "legacy-v1-magnet"
-                        };
-                        return Ok((bytes, tier.to_owned()));
-                    }
-                    Err(err) => {
-                        warn!(%err, "Legacy v1 magnet transfer failed; trying fallbacks");
-                        errors.push(format!("legacy-v1-magnet: {err}"));
+                    let mut magnet_peers = cold_peers.clone();
+                    magnet_peers.extend_from_slice(&hot_peers);
+                    match self.download_via_magnet_uri(
+                        &magnet,
+                        &magnet_peers,
+                        req.doc.file_sha256.as_deref(),
+                        &req.doc.format,
+                        &format!("{}-v1", job.job_id),
+                        timeout,
+                    ) {
+                        Ok(bytes) => {
+                            let tier = if is_nostr_v1 {
+                                "nostr-bt-promoted"
+                            } else {
+                                "legacy-v1-magnet"
+                            };
+                            return Ok((bytes, tier.to_owned()));
+                        }
+                        Err(err) => {
+                            warn!(%err, "Legacy v1 magnet transfer failed; trying fallbacks");
+                            errors.push(format!("legacy-v1-magnet: {err}"));
+                        }
                     }
                 }
             }
@@ -2125,7 +2171,13 @@ impl ReaderEngine {
         // Automatically promoted to a standalone BitTorrent v2 Hot swarm on completion!
         if let Some(ref oa_url) = req.doc.oa_pdf_url {
             let trimmed = oa_url.trim();
-            if !trimmed.is_empty() {
+            let is_rpk_container_url = trimmed
+                .split('?')
+                .next()
+                .unwrap_or(trimmed)
+                .to_ascii_lowercase()
+                .ends_with(".rpk");
+            if !trimmed.is_empty() && !is_rpk_container_url {
                 job.state = DownloadState::FetchingOpenAccess;
                 job.progress_percent = 65.0;
                 job.updated_at = now_unix_secs();
@@ -2782,10 +2834,25 @@ impl ReaderEngine {
         install_codec_artifact_into_cas(source_path, expected_sha256, &self.slicer_cas_dir())
     }
 
-    /// Lists all locally cached & verified Stage A (`ZstdDict`) and Stage B (`NeuralAns`) codecs.
+    /// Lists all locally cached & verified Stage A (`ZstdDict`) and Stage B (`NeuralAns`) codecs,
+    /// enriching content-addressed SHA-256 filenames with human-readable `codec_id`s from
+    /// subscribed curators' signed manifests when available.
     pub fn list_installed_codecs(&self) -> Vec<InstalledCodecInfo> {
         let codecs_dir = self.codecs_dir();
-        list_installed_codecs_in_dirs(&self.slicer_cas_dir(), &[codecs_dir.as_path()])
+        let mut installed =
+            list_installed_codecs_in_dirs(&self.slicer_cas_dir(), &[codecs_dir.as_path()]);
+        let hints = self.collect_pinned_codec_hints(&[]);
+        for info in &mut installed {
+            if info.codec_id.eq_ignore_ascii_case(&info.artifact_sha256) {
+                if let Some(pin) = hints
+                    .iter()
+                    .find(|h| h.artifact_sha256.eq_ignore_ascii_case(&info.artifact_sha256))
+                {
+                    info.codec_id = pin.codec_id.clone();
+                }
+            }
+        }
+        installed
     }
 
     /// Ensures the Stage A (`.zdict`) or Stage B (`.rnlm`) codec artifact matching `artifact_sha256`
@@ -2954,6 +3021,386 @@ impl ReaderEngine {
         }
     }
 
+    /// Slices a single book directly from a locally stored curator `.rpk`/container file when
+    /// one of the user's subscribed curators has a matching local shard on disk.
+    fn try_slice_container_from_local_shard(
+        &self,
+        record: &ContainerOffsetRecord,
+    ) -> Result<Option<Vec<u8>>, ReaderCoreError> {
+        let pack_names = collect_container_rel_names(record);
+        if pack_names.is_empty() {
+            return Ok(None);
+        }
+        let subs = self.subscriptions.lock().unwrap().subscriptions.clone();
+        let mut candidate_paths: Vec<PathBuf> = Vec::new();
+        for sub in subs.into_iter().filter(|s| s.enabled) {
+            if let Some(ref shard_dir) = sub.local_shard_dir {
+                for pack_name in &pack_names {
+                    for p in [
+                        shard_dir.join("packs").join(pack_name),
+                        shard_dir.join(pack_name),
+                    ] {
+                        if p.is_file() && !candidate_paths.contains(&p) {
+                            candidate_paths.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if candidate_paths.is_empty() {
+            return Ok(None);
+        }
+
+        let piece_len = u64::from(record.piece_length);
+        if piece_len == 0 || record.end_piece < record.start_piece {
+            return Ok(None);
+        }
+        let start_byte = u64::from(record.start_piece).saturating_mul(piece_len);
+        let end_excl = u64::from(record.end_piece)
+            .saturating_add(1)
+            .saturating_mul(piece_len);
+
+        for path in candidate_paths {
+            let Ok(mut f) = fs::File::open(&path) else {
+                continue;
+            };
+            let Ok(meta) = f.metadata() else { continue };
+            let file_len = meta.len();
+            if start_byte >= file_len {
+                continue;
+            }
+            let clamped_end = end_excl.min(file_len);
+            let want_len = (clamped_end - start_byte) as usize;
+            if want_len == 0 || want_len > 64 * 1024 * 1024 {
+                continue;
+            }
+            if f.seek(SeekFrom::Start(start_byte)).is_err() {
+                continue;
+            }
+            let mut piece_bytes = vec![0u8; want_len];
+            if f.read_exact(&mut piece_bytes).is_err() {
+                continue;
+            }
+            // Optional inline Piece 0 fallback reader closure
+            let p0_path = path.clone();
+            let piece0_loader = move || -> Option<Vec<u8>> {
+                let mut pf = fs::File::open(&p0_path).ok()?;
+                let p0_len = (piece_len.min(file_len)) as usize;
+                let mut buf = vec![0u8; p0_len];
+                pf.read_exact(&mut buf).ok()?;
+                Some(buf)
+            };
+            if let Ok(bytes) =
+                self.extract_verified_container_from_pieces(record, &piece_bytes, &piece0_loader)
+            {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Performs a surgical 1–2 piece HTTP `Range:` slice against static curator mirrors
+    /// (GitHub Pages, Cloudflare R2, S3, Tor Onion), strictly verifying SHA-1 piece digests,
+    /// auto-fetching pinned Stage A/B codecs (`root_manifest.json`), and verifying final SHA-256.
+    fn slice_container_from_http_range(
+        &self,
+        record: &ContainerOffsetRecord,
+        req: &DownloadRequest,
+    ) -> Result<Vec<u8>, ReaderCoreError> {
+        let piece_len = u64::from(record.piece_length);
+        if piece_len == 0 || record.end_piece < record.start_piece {
+            return Err(ReaderCoreError::InvalidRequest(
+                "invalid container piece span for HTTP Range slice".into(),
+            ));
+        }
+        let start_byte = u64::from(record.start_piece).saturating_mul(piece_len);
+        let raw_end_excl = u64::from(record.end_piece)
+            .saturating_add(1)
+            .saturating_mul(piece_len);
+        let clamped_end_excl = if record.torrent_total_length > 0 {
+            raw_end_excl.min(record.torrent_total_length)
+        } else {
+            raw_end_excl
+        };
+        if clamped_end_excl <= start_byte {
+            return Err(ReaderCoreError::InvalidRequest(
+                "empty HTTP Range span for container slice".into(),
+            ));
+        }
+        let range_end_incl = clamped_end_excl - 1;
+        let max_slice_bytes = ((clamped_end_excl - start_byte) as usize)
+            .saturating_add(4096)
+            .min(64 * 1024 * 1024);
+
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+
+        let mut candidate_urls: Vec<String> = Vec::new();
+        if let Some(ref oa_url) = req.doc.oa_pdf_url {
+            let clean = oa_url.trim();
+            if (clean.starts_with("http://") || clean.starts_with("https://"))
+                && !candidate_urls.iter().any(|u| u == clean)
+            {
+                candidate_urls.push(clean.to_owned());
+            }
+        }
+        let pack_names = collect_container_rel_names(record);
+        if !pack_names.is_empty() {
+            let mirror_roots = self.collect_curator_mirror_roots(&[]);
+            for root in &mirror_roots {
+                let base = root.trim_end_matches('/');
+                for pack_name in &pack_names {
+                    for rel in [format!("packs/{pack_name}"), pack_name.clone()] {
+                        let cand = format!("{base}/{rel}");
+                        if !candidate_urls.iter().any(|u| u == &cand) {
+                            candidate_urls.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+        if candidate_urls.is_empty() {
+            return Err(ReaderCoreError::DownloadFailed(
+                "no static HTTP/Tor mirror URL available for container Range slice".into(),
+            ));
+        }
+
+        let mut last_err = String::new();
+        for url in candidate_urls {
+            match fetch_url_range_bytes(
+                &url,
+                start_byte,
+                range_end_incl,
+                socks5_proxy.as_deref(),
+                Duration::from_secs(20),
+                max_slice_bytes,
+            ) {
+                Ok(piece_bytes) => {
+                    let p0_url = url.clone();
+                    let p0_proxy = socks5_proxy.clone();
+                    let p0_end = if record.torrent_total_length > 0 {
+                        piece_len.min(record.torrent_total_length).saturating_sub(1)
+                    } else {
+                        piece_len.saturating_sub(1)
+                    };
+                    let piece0_loader = move || -> Option<Vec<u8>> {
+                        fetch_url_range_bytes(
+                            &p0_url,
+                            0,
+                            p0_end,
+                            p0_proxy.as_deref(),
+                            Duration::from_secs(15),
+                            (piece_len as usize).saturating_add(4096),
+                        )
+                        .ok()
+                    };
+                    match self.extract_verified_container_from_pieces(
+                        record,
+                        &piece_bytes,
+                        &piece0_loader,
+                    ) {
+                        Ok(book_bytes) => {
+                            info!(
+                                url = %url,
+                                start_piece = record.start_piece,
+                                end_piece = record.end_piece,
+                                range_bytes = piece_bytes.len(),
+                                extracted_bytes = book_bytes.len(),
+                                "sliced canonical book via 1-piece HTTP Range from static .rpk mirror"
+                            );
+                            return Ok(book_bytes);
+                        }
+                        Err(err) => {
+                            warn!(url = %url, %err, "rejected invalid HTTP Range slice");
+                            last_err = format!("{url}: {err}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    last_err = format!("{url}: {err}");
+                }
+            }
+        }
+
+        Err(ReaderCoreError::DownloadFailed(format!(
+            "HTTP Range container slice failed ({last_err})"
+        )))
+    }
+
+    fn extract_verified_container_from_pieces<F>(
+        &self,
+        record: &ContainerOffsetRecord,
+        combined_pieces: &[u8],
+        piece0_loader: &F,
+    ) -> Result<Vec<u8>, ReaderCoreError>
+    where
+        F: Fn() -> Option<Vec<u8>>,
+    {
+        let piece_len = record.piece_length as usize;
+        if piece_len == 0 {
+            return Err(ReaderCoreError::InvalidRequest("zero piece_length".into()));
+        }
+
+        // Strict per-piece SHA-1 verification against the signed catalog record.
+        if !record.piece_sha1_list.is_empty() {
+            for (idx, expected_sha1) in record.piece_sha1_list.iter().enumerate() {
+                let start = idx * piece_len;
+                let end = ((idx + 1) * piece_len).min(combined_pieces.len());
+                if start >= combined_pieces.len() {
+                    return Err(ReaderCoreError::DownloadFailed(format!(
+                        "short piece buffer: missing piece index {} (got {} bytes)",
+                        record.start_piece as usize + idx,
+                        combined_pieces.len()
+                    )));
+                }
+                let actual: [u8; 20] = Sha1::digest(&combined_pieces[start..end]).into();
+                if actual != *expected_sha1 {
+                    return Err(ReaderCoreError::DownloadFailed(format!(
+                        "piece {} SHA-1 mismatch (expected {}, got {})",
+                        record.start_piece as usize + idx,
+                        hex::encode(expected_sha1),
+                        hex::encode(actual)
+                    )));
+                }
+            }
+        }
+
+        let cas = CasStore::open(self.slicer_cas_dir())
+            .map_err(|e| ReaderCoreError::DownloadFailed(format!("open slicer CAS: {e}")))?;
+
+        let attempted_codecs: Mutex<HashSet<[u8; 32]>> = Mutex::new(HashSet::new());
+
+        let cas_dict_resolver = |dict_sha256: &[u8; 32]| -> Option<Vec<u8>> {
+            let sha_hex = hex::encode(dict_sha256);
+            if let Some(cached) = cas.get_rpk_dict_by_sha256(&sha_hex).ok().flatten() {
+                return Some(cached);
+            }
+            // Fast path: check subscribed curators' local shard `codecs/` folder.
+            if let Some(local_bytes) = self.find_local_shard_codec_bytes(&sha_hex, "zdict") {
+                let _ = cas.put_rpk_dict(&local_bytes, record.v1_infohash.as_deref());
+                return Some(local_bytes);
+            }
+            if !attempted_codecs.lock().unwrap().insert(*dict_sha256) {
+                return None;
+            }
+            if self.ensure_pinned_codec(&sha_hex, &[]).is_ok() {
+                return cas.get_rpk_dict_by_sha256(&sha_hex).ok().flatten();
+            }
+            None
+        };
+
+        let cas_neural_resolver = |model_sha256: &[u8; 32]| -> Option<Arc<RnlmModel>> {
+            let sha_hex = hex::encode(model_sha256);
+            if let Ok(path) = cas.neural_model_sha256_path(&sha_hex) {
+                if path.is_file() {
+                    if let Ok(bytes) = fs::read(&path) {
+                        if hex::encode(Sha256::digest(&bytes)) == sha_hex {
+                            if let Ok(model) = RnlmModel::from_bytes(&bytes) {
+                                return Some(Arc::new(model));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(local_bytes) = self.find_local_shard_codec_bytes(&sha_hex, "rnlm") {
+                let _ = cas.put_verified_neural_model(
+                    &sha_hex,
+                    local_bytes.len() as u64,
+                    &local_bytes,
+                );
+                if let Ok(model) = RnlmModel::from_bytes(&local_bytes) {
+                    return Some(Arc::new(model));
+                }
+            }
+            if !attempted_codecs.lock().unwrap().insert(*model_sha256) {
+                return None;
+            }
+            if self.ensure_pinned_codec(&sha_hex, &[]).is_ok() {
+                if let Ok(path) = cas.neural_model_sha256_path(&sha_hex) {
+                    if let Ok(bytes) = fs::read(&path) {
+                        if let Ok(model) = RnlmModel::from_bytes(&bytes) {
+                            return Some(Arc::new(model));
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let cached_swarm_dict = record
+            .v1_infohash
+            .as_deref()
+            .and_then(|ih| cas.get_rpk_dict_for_swarm(ih).ok().flatten());
+        let pieces_count = (record.end_piece - record.start_piece + 1) as usize;
+        let dummy_peer: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        match extract_and_verify_payload_with_codec_resolvers(
+            record,
+            combined_pieces,
+            combined_pieces.len() as u64,
+            pieces_count,
+            dummy_peer,
+            cached_swarm_dict.as_deref(),
+            &cas_dict_resolver,
+            &cas_neural_resolver,
+        ) {
+            Ok(outcome) => Ok(outcome.bytes),
+            Err(first_err) => {
+                // Lazy inline Piece 0 dictionary fallback for self-contained inline-dict `.rpk` files.
+                let can_try_p0 = record.container_type == ContainerType::RaivoPack
+                    && record.compression_flag == CompressionFlag::ZstdDict
+                    && cached_swarm_dict.is_none()
+                    && record.start_piece > 0;
+                if !can_try_p0 {
+                    return Err(ReaderCoreError::DownloadFailed(format!(
+                        "container extraction failed: {first_err}"
+                    )));
+                }
+                let Some(p0) = piece0_loader() else {
+                    return Err(ReaderCoreError::DownloadFailed(format!(
+                        "container extraction failed ({first_err}) and Piece 0 dictionary fetch failed"
+                    )));
+                };
+                let fallback_dict =
+                    if let Ok(Some((_, dict))) = container_index::parse_rpk_dictionary_from_piece0(&p0) {
+                        let _ = cas.put_rpk_dict(&dict, record.v1_infohash.as_deref());
+                        Some(dict)
+                    } else {
+                        None
+                    };
+                let outcome = extract_and_verify_payload_with_codec_resolvers(
+                    record,
+                    combined_pieces,
+                    (combined_pieces.len() + p0.len()) as u64,
+                    pieces_count,
+                    dummy_peer,
+                    fallback_dict.as_deref(),
+                    &cas_dict_resolver,
+                    &cas_neural_resolver,
+                )
+                .map_err(|e| ReaderCoreError::DownloadFailed(format!("container extraction failed: {e}")))?;
+                Ok(outcome.bytes)
+            }
+        }
+    }
+
+    fn find_local_shard_codec_bytes(&self, sha_hex: &str, ext: &str) -> Option<Vec<u8>> {
+        let subs = self.subscriptions.lock().unwrap().subscriptions.clone();
+        for sub in subs.into_iter().filter(|s| s.enabled) {
+            let Some(ref shard_dir) = sub.local_shard_dir else {
+                continue;
+            };
+            let candidate = shard_dir.join("codecs").join(format!("{sha_hex}.{ext}"));
+            if candidate.is_file() {
+                if let Ok(bytes) = fs::read(&candidate) {
+                    if hex::encode(Sha256::digest(&bytes)).eq_ignore_ascii_case(sha_hex) {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn make_codec_http_fetcher(&self) -> EngineCodecHttpFetcher {
         match self.resolve_http_proxy_policy() {
             Ok(proxy) => EngineCodecHttpFetcher {
@@ -3116,12 +3563,22 @@ impl ReaderEngine {
         let fallback_mime = asset_meta.as_ref().map(|a| a.mime_type.as_str());
         let fallback_kind = asset_meta.as_ref().map(|a| a.kind);
 
-        // 1. Local Tier 2 GlobalAssetPool fast path (+ adjacent pools next to the book/.rpk).
+        // 1. Local Tier 2 GlobalAssetPool fast path (+ adjacent pools + subscribed local shards).
         let primary_pool_dir = self.tier2_assets_dir();
         let mut candidate_pools: Vec<PathBuf> = vec![primary_pool_dir.clone()];
         for adj in adjacent_pools {
             if !candidate_pools.contains(&adj) {
                 candidate_pools.push(adj);
+            }
+        }
+        for sub in self.subscriptions.lock().unwrap().subscriptions.iter() {
+            if sub.enabled {
+                if let Some(ref shard_dir) = sub.local_shard_dir {
+                    let t2 = shard_dir.join("tier2_assets");
+                    if !candidate_pools.contains(&t2) {
+                        candidate_pools.push(t2);
+                    }
+                }
             }
         }
         for (idx, pool_dir) in candidate_pools.iter().enumerate() {
@@ -4155,6 +4612,31 @@ impl ReaderEngine {
             ));
         }
 
+        let socks5_proxy = self.resolve_http_proxy_policy()?;
+        let normalized_mirror = req
+            .mirror_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_owned());
+
+        let rpk_staging_dir = site_dir.join(".rpk_staging");
+        let rpk_bundle = if req.distill_rpk {
+            let bundle = distill_ingested_books_to_rpk(
+                &mut ingested,
+                &req,
+                &slug,
+                normalized_mirror.as_deref(),
+                &rpk_staging_dir,
+            )?;
+            if let Some(ref b) = bundle {
+                ingested.warnings.extend(b.warnings.clone());
+            }
+            bundle
+        } else {
+            None
+        };
+
         let mut local_books_seeded = 0usize;
         if req.seed_local_books {
             for item in &mut ingested.books {
@@ -4188,14 +4670,6 @@ impl ReaderEngine {
             }
         }
 
-        let socks5_proxy = self.resolve_http_proxy_policy()?;
-        let normalized_mirror = req
-            .mirror_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.trim_end_matches('/').to_owned());
-
         let sequence = resolve_next_sequence(
             req.sequence_override,
             existing_profile.as_ref().map(|p| p.last_sequence).unwrap_or(0),
@@ -4228,7 +4702,7 @@ impl ReaderEngine {
             .clamp(1, 100);
 
         let docs: Vec<CatalogDocument> = ingested.books.iter().map(|b| b.doc.clone()).collect();
-        let assembled = compile_sign_and_assemble_site(
+        let assembled_res = compile_sign_and_assemble_site_with_rpk(
             &docs,
             &keypair,
             &clean_name,
@@ -4243,7 +4717,12 @@ impl ReaderEngine {
             req.build_torrent,
             req.build_offline_sqlite,
             &site_dir,
-        )?;
+            rpk_bundle.as_ref(),
+        );
+        if rpk_staging_dir.exists() {
+            let _ = fs::remove_dir_all(&rpk_staging_dir);
+        }
+        let assembled = assembled_res?;
 
         let profile = PublishedShardProfile {
             slug: slug.clone(),
@@ -4359,6 +4838,7 @@ impl ReaderEngine {
             local_books_seeded,
             subscribed_locally,
             nostr_publish,
+            rpk_summary: assembled.rpk_summary,
             warnings: ingested.warnings,
         })
     }
@@ -4968,6 +5448,163 @@ fn extract_facsimile_from_container_bytes(
         let _ = save_cached_tier3_file(dir, &format!("page_{page_number}.{ext}"), bytes);
     }
     Ok(resp)
+}
+
+/// Extracts sanitized candidate relative pack filenames from a [`ContainerOffsetRecord`]
+/// (preferring `torrent_file_path`, its basename, and `torrent_name`) while rejecting path traversal.
+fn collect_container_rel_names(record: &ContainerOffsetRecord) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_clean = |raw: &str| {
+        let trimmed = raw.trim().trim_start_matches('/').replace('\\', "/");
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.starts_with('/')
+            || trimmed.contains(':')
+        {
+            return;
+        }
+        if !out.iter().any(|existing| existing == &trimmed) {
+            out.push(trimmed);
+        }
+    };
+
+    push_clean(&record.torrent_file_path);
+    if let Some(base) = Path::new(&record.torrent_file_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+    {
+        push_clean(base);
+    }
+    push_clean(&record.torrent_name);
+    out
+}
+
+/// Deserializes a `CatalogDocument.retrieval_json` payload into a full [`ContainerOffsetRecord`],
+/// supporting BOTH:
+/// 1. Full serialized `ContainerOffsetRecord` JSON (emitted directly by Publisher Studio & `core-distiller`), AND
+/// 2. Compact Parquet-compiled JSON emitted by `index-compiler`'s `load_documents_from_parquet`
+///    (integer `container_type` / `compression_flag`, `piece_sha1_hex`, inheriting digests from `doc`).
+fn parse_retrieval_record(doc: &CatalogDocument) -> Option<ContainerOffsetRecord> {
+    let raw = doc.retrieval_json.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(full) = serde_json::from_str::<ContainerOffsetRecord>(raw) {
+        return Some(full);
+    }
+
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    let ctype_code = obj.get("container_type").and_then(|v| v.as_u64())? as u8;
+    let container_type = ContainerType::try_from_u8(ctype_code).ok()?;
+    let cflag_code = obj
+        .get("compression_flag")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u8;
+    let compression_flag = CompressionFlag::try_from_u8(cflag_code).ok()?;
+
+    let piece_length = obj.get("piece_length").and_then(|v| v.as_u64())? as u32;
+    let start_piece = obj.get("start_piece").and_then(|v| v.as_u64())? as u32;
+    let end_piece = obj.get("end_piece").and_then(|v| v.as_u64())? as u32;
+    let global_byte_offset = obj.get("global_byte_offset").and_then(|v| v.as_u64())?;
+    let byte_length = obj.get("byte_length").and_then(|v| v.as_u64())?;
+    if piece_length == 0 || byte_length == 0 {
+        return None;
+    }
+    let intra_piece_offset = obj
+        .get("intra_piece_offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| global_byte_offset % u64::from(piece_length)) as u32;
+    let uncompressed_length = obj
+        .get("uncompressed_length")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(doc.filesize);
+    let torrent_total_length = obj
+        .get("torrent_total_length")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let raw_compression_method = obj
+        .get("raw_compression_method")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u16;
+    let crc32 = obj.get("crc32").and_then(|v| v.as_u64()).map(|n| n as u32);
+    let container_byte_offset = obj
+        .get("container_byte_offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(global_byte_offset);
+    let local_header_offset = obj.get("local_header_offset").and_then(|v| v.as_u64());
+
+    let mut piece_sha1_list: Vec<[u8; 20]> = Vec::new();
+    if let Some(hex_str) = obj.get("piece_sha1_hex").and_then(|v| v.as_str()) {
+        if let Ok(raw_bytes) = hex::decode(hex_str.trim()) {
+            let (chunks, _) = raw_bytes.as_chunks::<20>();
+            piece_sha1_list.extend_from_slice(chunks);
+        }
+    }
+
+    let file_sha256 = obj
+        .get("file_sha256")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .or_else(|| doc.file_sha256.clone());
+
+    Some(ContainerOffsetRecord {
+        v1_infohash: obj
+            .get("v1_infohash")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .or_else(|| doc.v1_infohash.clone()),
+        v2_infohash: obj
+            .get("v2_infohash")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .or_else(|| doc.v2_infohash.clone()),
+        torrent_name: obj
+            .get("torrent_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned(),
+        torrent_file_index: obj
+            .get("torrent_file_index")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0),
+        torrent_file_path: obj
+            .get("torrent_file_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned(),
+        inner_path: obj
+            .get("inner_path")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
+        container_type,
+        file_sha256,
+        file_md5: obj
+            .get("file_md5")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .or_else(|| doc.file_md5.clone()),
+        bt2_merkle_root: obj
+            .get("bt2_merkle_root")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .or_else(|| doc.bt2_merkle_root.clone()),
+        piece_length,
+        torrent_total_length,
+        start_piece,
+        end_piece,
+        piece_sha1_list,
+        global_byte_offset,
+        intra_piece_offset,
+        container_byte_offset,
+        byte_length,
+        uncompressed_length,
+        compression_flag,
+        raw_compression_method,
+        crc32,
+        local_header_offset,
+    })
 }
 
 #[cfg(test)]

@@ -22,17 +22,24 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use canonical_ir::{decode_rbook, encode_rbook, ingest_book_file, CanonicalBook, ExtractedAsset};
 use container_index::bencode::parse as parse_bencode;
-use container_index::TorrentMeta;
+use container_index::{index_torrent, IndexOptions, TorrentMeta};
+use corpus_pack::{
+    build_rpk_file, train_domain_dictionary, train_immutable_domain_dictionary, ExternalCodecDict,
+    GlobalAssetPool, RpkBuildOptions, DEFAULT_RPK_PIECE_LENGTH,
+};
 use index_compiler::{
     build_offline_sqlite_bundle, compile_tantivy_shard, load_documents_from_parquet,
     ShardCompileOptions,
 };
+use libtorrent_bridge::create_torrent;
 use manifest::{
     fetch_url_bytes, format_bt2_uri, normalize_bt2_hash, parse_raivo_uri,
-    parse_swarm_tracker_bytes, CuratorInvite, CuratorKeypair, CuratorPack, GovernancePolicy,
-    RaivoLink, RecommendedCurator, RootManifestPayload, SignedRootManifest, SwarmTrackerEntry,
-    BEP44_DEFAULT_SALT, CURATOR_PACK_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION,
+    parse_swarm_tracker_bytes, CodecArtifactPin, CodecKind, CuratorInvite, CuratorKeypair,
+    CuratorPack, GovernancePolicy, RaivoLink, RecommendedCurator, RootManifestPayload,
+    SignedRootManifest, SwarmTrackerEntry, BEP44_DEFAULT_SALT, CURATOR_PACK_SCHEMA_VERSION,
+    MANIFEST_SCHEMA_VERSION,
 };
 use md5::Md5;
 use rusqlite::{Connection, OpenFlags};
@@ -90,6 +97,27 @@ pub struct PublishShardRequest {
     /// In desktop mode, import & seed local folder books as live Hot BitTorrent v2 torrents.
     #[serde(default)]
     pub seed_local_books: bool,
+    /// Opt-in: semantically deconstruct local books (`.epub`, `.pdf`, `.fb2`, `.txt`, `.rbk`)
+    /// into canonical `.rbk` ASTs packed inside piece-aligned seekable `.rpk` solid packs,
+    /// deduplicate Tier 2 figures/covers into `catalog/tier2_assets/`, and pin Stage A `.zdict`
+    /// codec artifacts inside `catalog/root_manifest.json`.
+    #[serde(default)]
+    pub distill_rpk: bool,
+    /// Piece length in bytes for distilled `.rpk` packs (power of two >= 16384; default `262144`).
+    #[serde(default)]
+    pub rpk_piece_size: Option<u32>,
+    /// When `distill_rpk` is true, train & pin a Stage A `ZstdDict` dictionary in `root_manifest.json`.
+    #[serde(default = "default_true")]
+    pub rpk_use_zstd_dict: bool,
+    /// Optional immutable Stage A codec ID (e.g. `"raivo-dict-en-prose-v1"`); auto-derived if omitted.
+    #[serde(default)]
+    pub rpk_codec_id: Option<String>,
+    /// Enable intra-frame "Git for Books" structural `EditionDelta` coding inside `.rpk` frames.
+    #[serde(default = "default_true")]
+    pub rpk_enable_edition_deltas: bool,
+    /// Maximum canonical books packed into each seekable solid `.rpk` frame (default `8`).
+    #[serde(default)]
+    pub rpk_max_books_per_frame: Option<usize>,
     /// Package a 128 KiB piece-aligned hybrid BitTorrent v2 `shard.torrent`.
     #[serde(default = "default_true")]
     pub build_torrent: bool,
@@ -121,6 +149,25 @@ pub struct PublishShardRequest {
 
 fn default_true() -> bool {
     true
+}
+
+/// Telemetry & artifact inventory emitted when `PublishShardRequest::distill_rpk` is enabled.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RpkPublishSummary {
+    pub packs_built: usize,
+    pub books_packed: usize,
+    pub edition_deltas_coded: u32,
+    pub solid_frames_built: u32,
+    pub piece_length: u32,
+    pub total_source_bytes: u64,
+    pub total_raw_rbk_bytes: u64,
+    pub total_final_rpk_bytes: u64,
+    pub compression_ratio: f64,
+    pub tier2_unique_assets: u64,
+    pub tier2_dedup_bytes_saved: u64,
+    pub pinned_codecs: Vec<CodecArtifactPin>,
+    /// Relative paths under `catalog/` (e.g. `packs/my-shard-en-prose-0001.rpk`).
+    pub pack_files: Vec<String>,
 }
 
 /// Saved local publishing identity & metadata so repeat publishes increment `sequence` smoothly.
@@ -217,6 +264,8 @@ pub struct PublishShardResult {
     pub subscribed_locally: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nostr_publish: Option<NostrPublishReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpk_summary: Option<RpkPublishSummary>,
     pub warnings: Vec<String>,
 }
 
@@ -564,6 +613,510 @@ pub fn build_publish_preview(collection: &IngestedCollection) -> PublishPreview 
     }
 }
 
+/// Staged canonical `.rpk` solid packs, Tier 2 `GlobalAssetPool`, and pinned Stage A codec
+/// artifacts produced by [`distill_ingested_books_to_rpk`] before static site assembly.
+#[derive(Debug, Clone)]
+pub struct DistilledRpkBundle {
+    pub staging_dir: PathBuf,
+    pub summary: RpkPublishSummary,
+    pub warnings: Vec<String>,
+}
+
+/// Semantically deconstructs eligible local books in `collection` into canonical `.rbk` ASTs,
+/// deduplicates Tier 2 figures/covers into `tier2_assets/`, optionally trains & pins a Stage A
+/// `ZstdDict` dictionary, packs piece-aligned seekable `.rpk` solid packs + hybrid `.torrent`s
+/// (with BEP 19 HTTP WebSeeds when `mirror_url` is set), and rewrites each distilled book's
+/// [`CatalogDocument`] to point to its exact 1-piece `.rpk` slice (`ContainerType::RaivoPack`).
+pub fn distill_ingested_books_to_rpk(
+    collection: &mut IngestedCollection,
+    req: &PublishShardRequest,
+    slug: &str,
+    mirror_url: Option<&str>,
+    staging_dir: &Path,
+) -> Result<Option<DistilledRpkBundle>, ReaderCoreError> {
+    let piece_length = req.rpk_piece_size.unwrap_or(DEFAULT_RPK_PIECE_LENGTH);
+    if piece_length < 16_384 || !piece_length.is_power_of_two() {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "rpk_piece_size must be a power of two >= 16384 bytes (e.g. 262144), got {piece_length}"
+        )));
+    }
+    let max_books_per_frame = req.rpk_max_books_per_frame.unwrap_or(8).clamp(1, 64);
+    let normalized_mirror = mirror_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_owned());
+
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(staging_dir);
+    }
+    let packs_dir = staging_dir.join("packs");
+    let codecs_dir = staging_dir.join("codecs");
+    let tier2_dir = staging_dir.join("tier2_assets");
+    fs::create_dir_all(&packs_dir)?;
+    fs::create_dir_all(&codecs_dir)?;
+
+    let mut asset_pool = GlobalAssetPool::open(&tier2_dir).map_err(|e| {
+        ReaderCoreError::InvalidRequest(format!("open Tier 2 GlobalAssetPool failed: {e}"))
+    })?;
+
+    struct PreparedCanonical {
+        book_idx: usize,
+        book: CanonicalBook,
+        rbk_bytes: Vec<u8>,
+        rbk_sha256: String,
+        source_bytes: u64,
+    }
+
+    let mut prepared: Vec<PreparedCanonical> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut scanned_vlm_ocr_count = 0usize;
+
+    for (idx, item) in collection.books.iter().enumerate() {
+        let Some(ref local_path) = item.local_file_path else {
+            continue;
+        };
+        if !local_path.is_file() || !is_canonical_rpk_input(local_path) {
+            continue;
+        }
+        let source_bytes = fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
+        match ingest_book_file(local_path, None, Some(&item.doc.title)) {
+            Ok(mut ingested_book) => {
+                // Enrich canonical book metadata from publisher's Calibre/CSV/folder metadata when absent.
+                if ingested_book.book.metadata.title.trim().is_empty()
+                    && !item.doc.title.trim().is_empty()
+                {
+                    ingested_book.book.metadata.title = item.doc.title.clone();
+                }
+                if ingested_book.book.metadata.authors.is_empty() {
+                    if let Some(ref auth) = item.doc.author {
+                        if !auth.trim().is_empty() {
+                            ingested_book.book.metadata.authors = vec![auth.clone()];
+                        }
+                    }
+                }
+                if ingested_book.book.metadata.language.is_none() {
+                    ingested_book.book.metadata.language = item.doc.language.clone();
+                }
+                if ingested_book.book.metadata.year.is_none() {
+                    ingested_book.book.metadata.year = item.doc.year;
+                }
+                if ingested_book.book.metadata.isbn13.is_none() {
+                    ingested_book.book.metadata.isbn13 = item.doc.isbn13.clone();
+                }
+                if ingested_book.book.metadata.doi.is_none() {
+                    ingested_book.book.metadata.doi = item.doc.doi.clone();
+                }
+                if item.doc.is_stem {
+                    ingested_book.book.metadata.is_stem = true;
+                    if ingested_book.book.metadata.domain.is_none() {
+                        ingested_book.book.metadata.domain = Some("stem".to_owned());
+                    }
+                }
+                let _ = ingested_book.book.finalize_edition_id();
+
+                if ingested_book.book.provenance.needs_vlm_ocr {
+                    scanned_vlm_ocr_count += 1;
+                }
+
+                // Store extracted Tier 2 images/figures/covers in GlobalAssetPool.
+                for asset in &ingested_book.assets {
+                    let _ = asset_pool.put_asset(asset);
+                }
+                // Also merge adjacent Tier 2 assets if input was a pre-compiled `.rbk`.
+                merge_adjacent_publisher_tier2_assets(
+                    local_path,
+                    &ingested_book.book,
+                    &mut asset_pool,
+                );
+
+                match encode_rbook(&ingested_book.book) {
+                    Ok(rbk_bytes) => {
+                        let rbk_sha256 = hex::encode(Sha256::digest(&rbk_bytes));
+                        prepared.push(PreparedCanonical {
+                            book_idx: idx,
+                            book: ingested_book.book,
+                            rbk_bytes,
+                            rbk_sha256,
+                            source_bytes: source_bytes.max(1),
+                        });
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "Could not encode canonical .rbk for '{}': {err}",
+                            local_path.display()
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "Skipped .rpk distillation for '{}' (kept original format): {err}",
+                    local_path.display()
+                ));
+            }
+        }
+    }
+
+    if scanned_vlm_ocr_count > 0 {
+        warnings.push(format!(
+            "{scanned_vlm_ocr_count} PDF(s) appeared raster-scanned (`needs_vlm_ocr: true`); run `raivo-ocr-worker` first for maximum Tier 1 text compression."
+        ));
+    }
+
+    if prepared.is_empty() {
+        warnings.push(
+            "Distill to .rpk was enabled, but no local canonical-supported books (.epub, .pdf, .fb2, .txt, .rbk) were found to pack."
+                .to_owned(),
+        );
+        let _ = fs::remove_dir_all(staging_dir);
+        return Ok(None);
+    }
+
+    asset_pool.flush().map_err(|e| {
+        ReaderCoreError::InvalidRequest(format!("flush Tier 2 asset_index.json failed: {e}"))
+    })?;
+
+    // Group canonical books by `(language, domain)` for high-locality solid packing.
+    let mut buckets: BTreeMap<(String, String), Vec<PreparedCanonical>> = BTreeMap::new();
+    for item in prepared {
+        let lang = item
+            .book
+            .metadata
+            .language
+            .as_deref()
+            .and_then(normalize_language_code)
+            .unwrap_or_else(|| "und".to_owned());
+        let dom = item
+            .book
+            .metadata
+            .domain
+            .as_deref()
+            .map(sanitize_curator_slug)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if item.book.metadata.is_stem {
+                    "stem".to_owned()
+                } else {
+                    "prose".to_owned()
+                }
+            });
+        buckets.entry((lang, dom)).or_default().push(item);
+    }
+
+    let mut summary = RpkPublishSummary {
+        piece_length,
+        ..Default::default()
+    };
+
+    let multiple_buckets = buckets.len() > 1;
+
+    for ((lang, domain), items) in buckets {
+        let shard_name = format!("{slug}-{lang}-{domain}-0001");
+        let pack_filename = format!("{shard_name}.rpk");
+        let pack_path = packs_dir.join(&pack_filename);
+
+        let mut sha_to_book_idx: HashMap<String, usize> = HashMap::new();
+        let mut books_vec: Vec<CanonicalBook> = Vec::with_capacity(items.len());
+        let mut raw_payloads: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+        let mut bucket_source_bytes = 0u64;
+        let mut bucket_raw_rbk_bytes = 0u64;
+
+        for item in items {
+            sha_to_book_idx.insert(item.rbk_sha256, item.book_idx);
+            bucket_source_bytes += item.source_bytes;
+            bucket_raw_rbk_bytes += item.rbk_bytes.len() as u64;
+            raw_payloads.push(item.rbk_bytes);
+            books_vec.push(item.book);
+        }
+
+        // Train & pin Stage A immutable ZstdDict artifact when enabled and corpus is large enough.
+        let mut external_dict: Option<ExternalCodecDict> = None;
+        if req.rpk_use_zstd_dict {
+            let payload_refs: Vec<&[u8]> = raw_payloads.iter().map(Vec::as_slice).collect();
+            let target_dict_bytes = ((bucket_raw_rbk_bytes / 10) as usize).clamp(16_384, 114_688);
+            let trained_opt = train_immutable_domain_dictionary(&payload_refs, target_dict_bytes)
+                .or_else(|| train_domain_dictionary(&payload_refs, 32_768));
+
+            if let Some(trained) = trained_opt {
+                let codec_id = match req
+                    .rpk_codec_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(custom) if !multiple_buckets => sanitize_codec_id(custom),
+                    Some(custom) => format!("{}-{lang}-{domain}", sanitize_codec_id(custom)),
+                    None => format!("raivo-dict-{lang}-{domain}-v1"),
+                };
+                let sha_filename = format!("{}.zdict", trained.sha256_hex);
+                let id_filename = format!("{codec_id}.zdict");
+                let sha_path = codecs_dir.join(&sha_filename);
+                let id_path = codecs_dir.join(&id_filename);
+                fs::write(&sha_path, &trained.bytes)?;
+                if id_path != sha_path {
+                    fs::write(&id_path, &trained.bytes)?;
+                }
+
+                let mut codec_mirrors = Vec::new();
+                if let Some(ref m) = normalized_mirror {
+                    codec_mirrors.push(format!("{m}/codecs/{id_filename}"));
+                    codec_mirrors.push(format!("{m}/codecs/{sha_filename}"));
+                }
+
+                // Generate BEP 52 BitTorrent v2 torrent for the pinned codec artifact.
+                let bt2_infohash = match create_torrent(
+                    &id_path,
+                    16_384,
+                    true,
+                    codec_mirrors.clone(),
+                    format!("raivo-codec:{codec_id} sha256:{}", trained.sha256_hex),
+                ) {
+                    Ok(created) => {
+                        let tpath = codecs_dir.join(format!("{codec_id}.zdict.v2.torrent"));
+                        fs::write(&tpath, &created.torrent_bytes)?;
+                        let raw_ih = normalize_bt2_hash(&created.v2_infohash)?;
+                        format_bt2_uri(&raw_ih)
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "Could not create BEP 52 torrent for codec '{codec_id}': {err}"
+                        ));
+                        format_bt2_uri(&trained.sha256)
+                    }
+                };
+
+                let pin = CodecArtifactPin {
+                    codec: CodecKind::ZstdDict,
+                    codec_id: codec_id.clone(),
+                    artifact_sha256: trained.sha256_hex.clone(),
+                    bt2_infohash,
+                    byte_len: trained.bytes.len() as u64,
+                    language: lang.clone(),
+                    domain: domain.clone(),
+                    mirror_urls: codec_mirrors,
+                    description: Some(format!(
+                        "Stage A Zstd dictionary trained over {shard_name} ({} books)",
+                        books_vec.len()
+                    )),
+                };
+                let pin_path = codecs_dir.join(format!("{codec_id}.pin.json"));
+                fs::write(&pin_path, serde_json::to_vec_pretty(&pin)?)?;
+
+                if !summary
+                    .pinned_codecs
+                    .iter()
+                    .any(|p| p.artifact_sha256 == pin.artifact_sha256)
+                {
+                    summary.pinned_codecs.push(pin);
+                }
+
+                external_dict = Some(ExternalCodecDict {
+                    codec_id,
+                    dict_bytes: trained.bytes,
+                });
+            } else {
+                warnings.push(format!(
+                    "Shard '{shard_name}' had too few bytes ({bucket_raw_rbk_bytes} B) to train a Stage A ZstdDict; packed with self-contained solid Zstd instead."
+                ));
+            }
+        }
+
+        let rpk_report = build_rpk_file(
+            &pack_path,
+            books_vec,
+            &RpkBuildOptions {
+                piece_length,
+                max_books_per_frame,
+                zstd_level: 6,
+                use_zstd_dict: external_dict.is_some(),
+                external_dict,
+                external_neural: None,
+                enable_edition_deltas: req.rpk_enable_edition_deltas,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| {
+            ReaderCoreError::InvalidRequest(format!("build .rpk pack '{shard_name}' failed: {e}"))
+        })?;
+
+        let web_seeds = normalized_mirror
+            .as_ref()
+            .map(|m| vec![format!("{m}/packs/{pack_filename}")])
+            .unwrap_or_default();
+
+        let created_torrent = create_torrent(
+            &pack_path,
+            piece_length as i32,
+            false, // hybrid v1+v2 so both BEP 3 1-piece wire slicing and BEP 52 v2 work
+            web_seeds.clone(),
+            format!("Raivo Pack ({shard_name})"),
+        )
+        .map_err(|e| {
+            ReaderCoreError::InvalidRequest(format!(
+                "create .rpk torrent for '{shard_name}' failed: {e}"
+            ))
+        })?;
+
+        let torrent_filename = format!("{pack_filename}.torrent");
+        let torrent_path = packs_dir.join(&torrent_filename);
+        fs::write(&torrent_path, &created_torrent.torrent_bytes)?;
+
+        // Index exact piece-aligned frame offsets for every book inside the `.rpk`.
+        let meta = TorrentMeta::from_bytes(&created_torrent.torrent_bytes).map_err(|e| {
+            ReaderCoreError::InvalidRequest(format!("parse .rpk torrent meta failed: {e}"))
+        })?;
+        let (indexed_records, _index_summary) =
+            index_torrent(&meta, Some(&packs_dir), &IndexOptions::default()).map_err(|e| {
+                ReaderCoreError::InvalidRequest(format!("index .rpk pack '{shard_name}' failed: {e}"))
+            })?;
+
+        let pack_http_url = web_seeds.first().cloned();
+        let pack_v2_btmh = if !created_torrent.v2_infohash.is_empty() {
+            normalize_bt2_hash(&created_torrent.v2_infohash)
+                .ok()
+                .map(|b| format_bt2_uri(&b))
+        } else {
+            None
+        };
+
+        for rec in indexed_records {
+            if let Some(ref rec_sha) = rec.file_sha256 {
+                if let Some(&book_idx) = sha_to_book_idx.get(rec_sha) {
+                    let entry = &mut collection.books[book_idx];
+                    entry.doc.format = "rbk".to_owned();
+                    entry.doc.file_sha256 = Some(rec_sha.clone());
+                    entry.doc.file_md5 = rec.file_md5.clone();
+                    entry.doc.bt2_merkle_root = rec.bt2_merkle_root.clone();
+                    entry.doc.filesize = rec.uncompressed_length;
+                    entry.doc.v1_infohash = rec.v1_infohash.clone();
+                    entry.doc.v2_infohash =
+                        pack_v2_btmh.clone().or_else(|| rec.v2_infohash.clone());
+                    entry.doc.collection_name = Some(shard_name.clone());
+                    if let Some(ref url) = pack_http_url {
+                        entry.doc.oa_pdf_url = Some(url.clone());
+                    }
+                    entry.doc.retrieval_json = Some(serde_json::to_string(&rec)?);
+                }
+            }
+        }
+
+        summary.packs_built += 1;
+        summary.books_packed += rpk_report.index.stats.book_count as usize;
+        summary.edition_deltas_coded += rpk_report.index.stats.delta_book_count;
+        summary.solid_frames_built += rpk_report.index.stats.frame_count;
+        summary.total_source_bytes += bucket_source_bytes;
+        summary.total_raw_rbk_bytes += bucket_raw_rbk_bytes;
+        summary.total_final_rpk_bytes += rpk_report.index.stats.final_rpk_bytes;
+        summary.pack_files.push(format!("packs/{pack_filename}"));
+    }
+
+    let pool_stats = asset_pool.stats();
+    summary.tier2_unique_assets = pool_stats.unique_assets;
+    summary.tier2_dedup_bytes_saved = pool_stats.dedup_bytes_saved;
+    summary.compression_ratio = if summary.total_final_rpk_bytes > 0 {
+        (summary.total_source_bytes as f64 / summary.total_final_rpk_bytes as f64 * 100.0).round()
+            / 100.0
+    } else {
+        0.0
+    };
+
+    Ok(Some(DistilledRpkBundle {
+        staging_dir: staging_dir.to_path_buf(),
+        summary,
+        warnings,
+    }))
+}
+
+fn is_canonical_rpk_input(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(".epub")
+        || lower.ends_with(".pdf")
+        || lower.ends_with(".fb2")
+        || lower.ends_with(".fb2.zip")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".md")
+        || lower.ends_with(".markdown")
+        || lower.ends_with(".rbk")
+        || lower.ends_with(".rbook")
+}
+
+fn sanitize_codec_id(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let clean = out.trim_matches('-');
+    if clean.is_empty() {
+        "raivo-dict-v1".to_owned()
+    } else {
+        clean.chars().take(64).collect()
+    }
+}
+
+fn merge_adjacent_publisher_tier2_assets(
+    book_path: &Path,
+    book: &CanonicalBook,
+    dest_pool: &mut GlobalAssetPool,
+) {
+    if book.assets.is_empty() {
+        return;
+    }
+    let mut candidate_dirs = Vec::new();
+    if let Some(parent) = book_path.parent() {
+        candidate_dirs.push(parent.join("tier2_assets"));
+        if let Some(grandparent) = parent.parent() {
+            candidate_dirs.push(grandparent.join("tier2_assets"));
+        }
+    }
+    for pool_dir in candidate_dirs {
+        if !pool_dir.join("asset_index.json").is_file() {
+            continue;
+        }
+        let Ok(src_pool) = GlobalAssetPool::open(&pool_dir) else {
+            continue;
+        };
+        for meta in &book.assets {
+            if let Ok(Some(blob)) = src_pool.get_asset(&meta.sha256) {
+                let _ = dest_pool.put_asset(&ExtractedAsset {
+                    meta: meta.clone(),
+                    bytes: blob.bytes,
+                });
+            }
+        }
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ReaderCoreError> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)?;
+    for entry in WalkDir::new(src).follow_links(false) {
+        let entry = entry.map_err(|e| ReaderCoreError::Io(std::io::Error::other(e.to_string())))?;
+        let rel = entry
+            .path()
+            .strip_prefix(src)
+            .map_err(|e| ReaderCoreError::Io(std::io::Error::other(e.to_string())))?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&target)?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Compiles `docs` into a 128 KiB `multilingual_v1` Tantivy shard, signs `root_manifest.json`
 /// with `keypair`, strictly verifies it, exports `curator-pack.json`, and writes a complete
 /// zero-CDN static site under `site_dir`.
@@ -583,6 +1136,46 @@ pub fn compile_sign_and_assemble_site(
     build_torrent: bool,
     build_offline_sqlite: bool,
     site_dir: &Path,
+) -> Result<AssembledSiteArtifact, ReaderCoreError> {
+    compile_sign_and_assemble_site_with_rpk(
+        docs,
+        keypair,
+        curator_name,
+        description,
+        maintainer,
+        slug,
+        sequence,
+        trust_priority,
+        mirror_url,
+        nostr_relays,
+        recommend_invites,
+        build_torrent,
+        build_offline_sqlite,
+        site_dir,
+        None,
+    )
+}
+
+/// Variant of [`compile_sign_and_assemble_site`] that also packages a distilled
+/// [`DistilledRpkBundle`] (`catalog/packs/*`, `catalog/codecs/*`, `catalog/tier2_assets/*`)
+/// and cryptographically pins its Stage A/B codec artifacts inside `root_manifest.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_sign_and_assemble_site_with_rpk(
+    docs: &[CatalogDocument],
+    keypair: &CuratorKeypair,
+    curator_name: &str,
+    description: Option<&str>,
+    maintainer: Option<&str>,
+    slug: &str,
+    sequence: u64,
+    trust_priority: u32,
+    mirror_url: Option<&str>,
+    nostr_relays: &[String],
+    recommend_invites: &[String],
+    build_torrent: bool,
+    build_offline_sqlite: bool,
+    site_dir: &Path,
+    rpk_bundle: Option<&DistilledRpkBundle>,
 ) -> Result<AssembledSiteArtifact, ReaderCoreError> {
     if docs.is_empty() {
         return Err(ReaderCoreError::InvalidRequest(
@@ -630,6 +1223,21 @@ pub fn compile_sign_and_assemble_site(
             fs::rename(src_torrent, &canonical_torrent)?;
         }
     }
+
+    // Copy optional distilled `.rpk` solid packs, Stage A/B codecs, and Tier 2 asset pool
+    let mut codec_artifacts: Vec<CodecArtifactPin> = Vec::new();
+    let rpk_summary = if let Some(bundle) = rpk_bundle {
+        copy_dir_recursive(&bundle.staging_dir.join("packs"), &staging_catalog.join("packs"))?;
+        copy_dir_recursive(&bundle.staging_dir.join("codecs"), &staging_catalog.join("codecs"))?;
+        copy_dir_recursive(
+            &bundle.staging_dir.join("tier2_assets"),
+            &staging_catalog.join("tier2_assets"),
+        )?;
+        codec_artifacts = bundle.summary.pinned_codecs.clone();
+        Some(bundle.summary.clone())
+    } else {
+        None
+    };
 
     // Compute exact SHA-256 of index_manifest.json
     let index_manifest_bytes = fs::read(&compiled.manifest_path)?;
@@ -721,7 +1329,7 @@ pub fn compile_sign_and_assemble_site(
         bootstrap_relays,
         recommended_curators,
         key_rotation: None,
-        codec_artifacts: Vec::new(),
+        codec_artifacts,
     };
 
     let policy = GovernancePolicy::single_key(&keypair.public_key_bytes());
@@ -834,6 +1442,7 @@ pub fn compile_sign_and_assemble_site(
         total_index_bytes,
         has_torrent,
         has_offline_sqlite,
+        rpk_summary.as_ref(),
         now,
     );
     let index_html_path = site_dir.join("index.html");
@@ -857,6 +1466,7 @@ pub fn compile_sign_and_assemble_site(
         offline_sqlite_path: has_offline_sqlite
             .then(|| catalog_dir.join("offline_catalog.sqlite.zst")),
         library_pin_command,
+        rpk_summary,
         published_at: now,
     })
 }
@@ -880,6 +1490,7 @@ pub struct AssembledSiteArtifact {
     pub shard_torrent_path: Option<PathBuf>,
     pub offline_sqlite_path: Option<PathBuf>,
     pub library_pin_command: String,
+    pub rpk_summary: Option<RpkPublishSummary>,
     pub published_at: u64,
 }
 
@@ -1221,7 +1832,10 @@ fn ingest_single_local_book_file(
     let mut title = fn_title;
     let mut author = fn_author;
     let mut language: Option<String> = None;
-    let year = fn_year;
+    let mut year = fn_year;
+    let mut isbn13: Option<String> = None;
+    let mut doi: Option<String> = None;
+    let mut is_stem = fmt == "pdf";
 
     if fmt == "epub" {
         if let Ok(parsed) = parse_epub_file(path) {
@@ -1243,6 +1857,28 @@ fn ingest_single_local_book_file(
             }
             language = parsed.language.as_deref().and_then(normalize_language_code);
         }
+    } else if fmt == "rbk" || fmt == "rbook" {
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(book) = decode_rbook(&bytes) {
+                if !book.metadata.title.trim().is_empty() {
+                    title = book.metadata.title;
+                }
+                if !book.metadata.authors.is_empty() {
+                    author = Some(book.metadata.authors.join(", "));
+                }
+                language = book
+                    .metadata
+                    .language
+                    .as_deref()
+                    .and_then(normalize_language_code);
+                if book.metadata.year.is_some() {
+                    year = book.metadata.year;
+                }
+                isbn13 = book.metadata.isbn13;
+                doi = book.metadata.doi;
+                is_stem = book.metadata.is_stem;
+            }
+        }
     }
 
     let retrieval_json = Some(
@@ -1258,13 +1894,17 @@ fn ingest_single_local_book_file(
             work_cluster_id: format!("sha256:{sha256_hex}"),
             title,
             author,
-            isbn13: None,
-            doi: None,
-            format: fmt.to_owned(),
+            isbn13,
+            doi,
+            format: if fmt == "rbook" {
+                "rbk".to_owned()
+            } else {
+                fmt.to_owned()
+            },
             language,
             year,
             filesize,
-            is_stem: fmt == "pdf",
+            is_stem,
             demand_score: 100.0,
             file_sha256: Some(sha256_hex),
             file_md5: Some(md5_hex),
@@ -2165,7 +2805,19 @@ fn detect_supported_book_format(path: &Path) -> Option<String> {
 fn is_supported_book_format_name(ext: &str) -> bool {
     matches!(
         ext,
-        "epub" | "pdf" | "fb2" | "fb2.zip" | "cbz" | "cbr" | "djvu" | "mobi" | "azw3" | "txt" | "md"
+        "epub"
+            | "pdf"
+            | "fb2"
+            | "fb2.zip"
+            | "cbz"
+            | "cbr"
+            | "djvu"
+            | "mobi"
+            | "azw3"
+            | "txt"
+            | "md"
+            | "rbk"
+            | "rbook"
     )
 }
 
@@ -2457,6 +3109,7 @@ fn render_curator_site_html(
     total_index_bytes: u64,
     has_torrent: bool,
     has_offline_sqlite: bool,
+    rpk_summary: Option<&RpkPublishSummary>,
     published_at: u64,
 ) -> String {
     let base = mirror_base.trim_end_matches('/');
@@ -2512,6 +3165,58 @@ fn render_curator_site_html(
     } else {
         String::new()
     };
+
+    let mut rpk_card_html = String::new();
+    let mut rpk_endpoints_li = String::new();
+    if let Some(rpk) = rpk_summary {
+        let mut pack_links = String::new();
+        for rel in &rpk.pack_files {
+            let url = format!("{base}/{rel}");
+            let tor_url = format!("{url}.torrent");
+            pack_links.push_str(&format!(
+                "<li><a href=\"{}\"><code>catalog/{}</code></a> (<a href=\"{}\">.torrent</a>) — Piece-aligned <code>.rpk</code> solid pack ({} pieces)</li>",
+                escape_html(&url),
+                escape_html(rel),
+                escape_html(&tor_url),
+                escape_html(&format_bytes_human(u64::from(rpk.piece_length))),
+            ));
+        }
+        let mut codec_links = String::new();
+        for pin in &rpk.pinned_codecs {
+            let ext = if pin.codec == CodecKind::NeuralAns {
+                "rnlm"
+            } else {
+                "zdict"
+            };
+            let rel = format!("codecs/{}.{ext}", pin.codec_id);
+            let url = format!("{base}/{rel}");
+            codec_links.push_str(&format!(
+                "<li><a href=\"{}\"><code>catalog/{}</code></a> — Pinned Stage A codec ({}, SHA-256 <code>{}…</code>)</li>",
+                escape_html(&url),
+                escape_html(&rel),
+                escape_html(&format_bytes_human(pin.byte_len)),
+                escape_html(&pin.artifact_sha256[..pin.artifact_sha256.len().min(12)]),
+            ));
+        }
+        rpk_endpoints_li = format!("{pack_links}{codec_links}");
+        rpk_card_html = format!(
+            r#"<section class="card">
+      <h2>Canonical .rpk Solid Packs &amp; Pinned Codecs</h2>
+      <p class="meta">Books are semantically deconstructed into canonical <code>.rbk</code> ASTs and packed into piece-aligned seekable solid frames for 1-piece streaming &amp; instant on-the-fly HTML5 / EPUB 3.3 reading.</p>
+      <div class="stats">
+        <div class="stat"><strong>{}</strong><span>Canonical .rbk Books</span></div>
+        <div class="stat"><strong>{:.2}×</strong><span>Compression vs Source</span></div>
+        <div class="stat"><strong>{}</strong><span>Final .rpk Size</span></div>
+        <div class="stat"><strong>{}</strong><span>Edition Deltas / Tier 2 Assets ({})</span></div>
+      </div>
+    </section>"#,
+            rpk.books_packed,
+            rpk.compression_ratio,
+            escape_html(&format_bytes_human(rpk.total_final_rpk_bytes)),
+            rpk.edition_deltas_coded,
+            rpk.tier2_unique_assets,
+        );
+    }
 
     format!(
         r##"<!DOCTYPE html>
@@ -2637,6 +3342,8 @@ fn render_curator_site_html(
       </p>
     </section>
 
+    {rpk_card_html}
+
     <section class="card">
       <h2>Cryptographic Identity (Pin This Key)</h2>
       <p><strong>Curator Public Key (PKARR):</strong></p>
@@ -2661,6 +3368,7 @@ fn render_curator_site_html(
         <li><a href="{pack_href}"><code>catalog/curator-pack.json</code></a> — Shareable OPML-style Curator Pack</li>
         {torrent_li}
         {sqlite_li}
+        {rpk_endpoints_li}
       </ul>
       <p class="meta">
         Powered by <a href="https://github.com/Raviolli1/Raivo-Archive">Raivo Archive</a> · Static hostable on GitHub Pages, Cloudflare Pages, Netlify Drop, IPFS, or Tor Onion.
@@ -2684,11 +3392,13 @@ fn render_curator_site_html(
         index_href = escape_html(&index_url),
         published_at = published_at,
         maintainer_line = maintainer_line,
+        rpk_card_html = rpk_card_html,
         pkarr = escape_html(pkarr_uri),
         manifest_sha = escape_html(base_manifest_sha256),
         pin_cmd = escape_html(library_pin_command),
         torrent_li = torrent_li,
         sqlite_li = sqlite_li,
+        rpk_endpoints_li = rpk_endpoints_li,
     )
 }
 

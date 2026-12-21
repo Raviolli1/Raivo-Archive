@@ -31,6 +31,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.12.0" date="2026-12-21">
+      <description>
+        <p>Opt-in .rpk Solid Pack distillation &amp; Stage A ZstdDict codec pinning in Publisher Studio, curator-cli, and the Public-Domain Starter Catalog workflow, plus zero-backend 1-piece HTTP Range (206 Partial Content) .rpk streaming for day-one instant canonical .rbk reading.</p>
+      </description>
+    </release>
     <release version="0.11.0" date="2026-12-21">
       <description>
         <p>Unified Canonical .rbk IR, Piece-Aligned .rpk Solid Packs, Stage A/B Pinned Codecs with automatic on-demand P2P/HTTP fetching, 1-click Tier 2 lazy figure &amp; Tier 3 low-OCR scan facsimile fetching in ReaderModal, and turnkey GPU VLM-OCR batch worker (raivo-ocr-worker).</p>

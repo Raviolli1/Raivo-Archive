@@ -29,10 +29,12 @@ def render_index_html(
     base_manifest_sha256: str,
     invite_uri: str,
     mirror_base_url: str,
-    stats: dict[str, int],
+    stats: dict[str, int | float | str | None],
     chunk_count: int,
     total_index_bytes: int,
     has_torrent: bool,
+    rpk_pack_files: list[str],
+    pinned_codecs: list[dict[str, object]],
     updated_iso: str,
 ) -> str:
     pack_url = f"{mirror_base_url.rstrip('/')}/starter-pack.json"
@@ -40,13 +42,20 @@ def render_index_html(
     index_url = f"{mirror_base_url.rstrip('/')}/index_manifest.json"
     torrent_url = f"{mirror_base_url.rstrip('/')}/shard.torrent"
 
-    gutenberg = int(stats.get("gutenberg_books", 0))
-    ia_bt = int(stats.get("internet_archive_bt_books", 0))
-    oapen = int(stats.get("oapen_oa_books", 0))
-    arxiv = int(stats.get("arxiv_papers", 0))
-    se = int(stats.get("standard_ebooks", 0))
-    total_docs = int(stats.get("total_documents", gutenberg + ia_bt + oapen + arxiv + se))
+    gutenberg = int(stats.get("gutenberg_books") or 0)
+    ia_bt = int(stats.get("internet_archive_bt_books") or 0)
+    oapen = int(stats.get("oapen_oa_books") or 0)
+    arxiv = int(stats.get("arxiv_papers") or 0)
+    se = int(stats.get("standard_ebooks") or 0)
+    rpk_books = int(stats.get("rpk_books") or 0)
+    rpk_ratio = float(stats.get("rpk_compression_ratio") or 0.0)
+    rpk_bytes = int(stats.get("rpk_final_bytes") or 0)
+    total_docs = int(stats.get("total_documents") or (gutenberg + ia_bt + oapen + arxiv + se + rpk_books))
     extra_stat_cards: list[str] = []
+    if rpk_books > 0:
+        extra_stat_cards.append(
+            f'<div class="stat"><strong>{rpk_books:,}</strong><span>Canonical .rbk Books ({rpk_ratio:.1f}× .rpk)</span></div>'
+        )
     if ia_bt > 0:
         extra_stat_cards.append(
             f'<div class="stat"><strong>{ia_bt:,}</strong><span>Internet Archive (BT Swarms)</span></div>'
@@ -65,6 +74,39 @@ def render_index_html(
         if has_torrent
         else ""
     )
+    rpk_links: list[str] = []
+    for rel in rpk_pack_files:
+        p_url = f"{mirror_base_url.rstrip('/')}/{rel}"
+        rpk_links.append(
+            f'<li><a href="{html.escape(p_url)}"><code>catalog/{html.escape(rel)}</code></a> — Piece-aligned canonical <code>.rpk</code> solid pack (1-piece HTTP Range &amp; BT v2 streaming)</li>'
+        )
+    for pin in pinned_codecs:
+        cid = str(pin.get("codec_id") or "")
+        sha = str(pin.get("artifact_sha256") or "")
+        byte_len = int(pin.get("byte_len") or 0)
+        ext = "rnlm" if str(pin.get("codec") or "") == "neural_ans" else "zdict"
+        c_rel = f"codecs/{cid}.{ext}"
+        c_url = f"{mirror_base_url.rstrip('/')}/{c_rel}"
+        rpk_links.append(
+            f'<li><a href="{html.escape(c_url)}"><code>catalog/{html.escape(c_rel)}</code></a> — Pinned Stage A codec ({format_bytes(byte_len)}, SHA-256 <code>{html.escape(sha[:12])}…</code>)</li>'
+        )
+    rpk_links_html = "\n        ".join(rpk_links)
+    rpk_card_html = ""
+    if rpk_books > 0:
+        codec_badge = (
+            f" · Pinned codec <code>{html.escape(str(pinned_codecs[0].get('codec_id', '')))}</code>"
+            if pinned_codecs
+            else ""
+        )
+        rpk_card_html = f"""
+    <section class="card">
+      <h2>Day-One Canonical .rpk Solid Pack ({format_bytes(rpk_bytes)})</h2>
+      <p class="meta">
+        Includes <strong>{rpk_books:,}</strong> public-domain classics semantically deconstructed into canonical <code>.rbk</code> ASTs,
+        packed into piece-aligned 256 KiB solid frames ({rpk_ratio:.2f}× compression vs source EPUBs){codec_badge}.
+        Click any <code>RBK</code> book in Raivo Archive to stream a single 256 KiB piece + auto-fetch the pinned dictionary and read instantaneously.
+      </p>
+    </section>"""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -163,7 +205,7 @@ def render_index_html(
     <p class="sub">
       Opt-in, 1-click removable public-domain &amp; open-access starter catalog for
       <a href="https://github.com/Raviolli1/Raivo-Archive">Raivo Archive</a>.
-      Aggregates Project Gutenberg, Internet Archive Public-Domain BitTorrent swarms,
+      Aggregates canonical <code>.rpk</code> solid packs, Project Gutenberg, Internet Archive Public-Domain BitTorrent swarms,
       OAPEN open-access academic books, arXiv STEM PDFs, and Standard Ebooks into
       content-addressed (128 KiB) SHA-256 search chunks rooted in an Ed25519-signed manifest.
     </p>
@@ -186,6 +228,7 @@ def render_index_html(
         Sequence <strong>#{sequence}</strong> · Updated {html.escape(updated_iso)}
       </p>
     </section>
+    {rpk_card_html}
 
     <section class="card">
       <h2>Cryptographic Identity (Pin This Key)</h2>
@@ -210,6 +253,7 @@ def render_index_html(
         <li><a href="{html.escape(index_url)}"><code>catalog/index_manifest.json</code></a> — Tantivy virtual file table &amp; chunk SHA-256 hashes</li>
         <li><a href="{html.escape(pack_url)}"><code>catalog/starter-pack.json</code></a> — Shareable OPML-style Curator Pack</li>
         {torrent_link_html}
+        {rpk_links_html}
       </ul>
     </section>
   </main>
@@ -226,6 +270,8 @@ def main() -> int:
     parser.add_argument("--invite-uri", type=str, required=True, help="Clickable raivo://subscribe?... URI")
     parser.add_argument("--summary-json", type=Path, required=True, help="build-starter-catalog summary JSON")
     parser.add_argument("--mirror-base-url", type=str, required=True, help="Public HTTPS base URL ending in /catalog")
+    parser.add_argument("--rpk-dir", type=Path, default=None, help="Optional core-distiller distill-rpk output dir (packs/, torrents/, tier2_assets/)")
+    parser.add_argument("--codecs-dir", type=Path, default=None, help="Optional core-distiller train-dict output dir (*.zdict, *.pin.json, *.torrent)")
     parser.add_argument("--out-site-dir", type=Path, required=True, help="Output directory for gh-pages root")
     args = parser.parse_args()
 
@@ -250,8 +296,38 @@ def main() -> int:
         shutil.copy2(torrent_src, out_catalog / "shard.torrent")
         has_torrent = True
 
+    rpk_pack_files: list[str] = []
+    if args.rpk_dir and args.rpk_dir.is_dir():
+        packs_src = args.rpk_dir / "packs"
+        if packs_src.is_dir():
+            packs_dst = out_catalog / "packs"
+            packs_dst.mkdir(parents=True, exist_ok=True)
+            for p in sorted(packs_src.iterdir()):
+                if p.is_file():
+                    shutil.copy2(p, packs_dst / p.name)
+                    if p.suffix.lower() == ".rpk":
+                        rpk_pack_files.append(f"packs/{p.name}")
+        torrents_src = args.rpk_dir / "torrents"
+        if torrents_src.is_dir():
+            packs_dst = out_catalog / "packs"
+            packs_dst.mkdir(parents=True, exist_ok=True)
+            for t in sorted(torrents_src.iterdir()):
+                if t.is_file() and t.suffix.lower() == ".torrent":
+                    shutil.copy2(t, packs_dst / t.name)
+        tier2_src = args.rpk_dir / "tier2_assets"
+        if tier2_src.is_dir():
+            shutil.copytree(tier2_src, out_catalog / "tier2_assets")
+
+    if args.codecs_dir and args.codecs_dir.is_dir():
+        codecs_dst = out_catalog / "codecs"
+        codecs_dst.mkdir(parents=True, exist_ok=True)
+        for c in sorted(args.codecs_dir.iterdir()):
+            if c.is_file():
+                shutil.copy2(c, codecs_dst / c.name)
+
     root_data = json.loads(args.root_manifest.read_text(encoding="utf-8"))
     payload = root_data["payload"]
+    pinned_codecs = list(payload.get("codec_artifacts") or [])
     idx_data = json.loads((args.catalog_dir / "index_manifest.json").read_text(encoding="utf-8"))
     stats = json.loads(args.summary_json.read_text(encoding="utf-8"))
 
@@ -266,6 +342,8 @@ def main() -> int:
         chunk_count=int(idx_data.get("unique_chunks", 0)),
         total_index_bytes=int(idx_data.get("total_index_bytes", 0)),
         has_torrent=has_torrent,
+        rpk_pack_files=rpk_pack_files,
+        pinned_codecs=pinned_codecs,
         updated_iso=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     )
     (out_site / "index.html").write_text(page_html, encoding="utf-8")

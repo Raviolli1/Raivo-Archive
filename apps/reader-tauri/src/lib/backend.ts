@@ -1766,6 +1766,38 @@ export async function publishCuratorShard(request: PublishShardRequest): Promise
     local_books_seeded: request.seed_local_books ? preview.local_files_count : 0,
     subscribed_locally: request.subscribe_locally,
     nostr_publish: null,
+    rpk_summary: request.distill_rpk
+      ? {
+          packs_built: 1,
+          books_packed: Math.max(1, preview.local_files_count || preview.total_documents),
+          edition_deltas_coded: 0,
+          solid_frames_built: 1,
+          piece_length: request.rpk_piece_size ?? 262144,
+          total_source_bytes: Math.max(1, preview.total_documents) * 840_000,
+          total_raw_rbk_bytes: Math.max(1, preview.total_documents) * 410_000,
+          total_final_rpk_bytes: Math.max(1, preview.total_documents) * 145_000,
+          compression_ratio: 5.79,
+          tier2_unique_assets: Math.max(1, preview.total_documents),
+          tier2_dedup_bytes_saved: 48_000,
+          pinned_codecs: request.rpk_use_zstd_dict !== false
+            ? [
+                {
+                  codec: 'zstd_dict',
+                  codec_id: request.rpk_codec_id?.trim() || 'raivo-dict-en-prose-v1',
+                  artifact_sha256: 'c'.repeat(64),
+                  bt2_infohash: `btmh:1220${'d'.repeat(64)}`,
+                  byte_len: 114688,
+                  language: 'en',
+                  domain: 'prose',
+                  mirror_urls: mirror
+                    ? [`${mirror}/codecs/${request.rpk_codec_id?.trim() || 'raivo-dict-en-prose-v1'}.zdict`]
+                    : [],
+                },
+              ]
+            : [],
+          pack_files: [`packs/${slug}-en-prose-0001.rpk`],
+        }
+      : null,
     warnings: [],
   };
 }
