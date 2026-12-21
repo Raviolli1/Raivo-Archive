@@ -1,0 +1,458 @@
+name: Release (Windows, macOS, Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to create or update (e.g. v0.9.0)"
+        required: true
+        default: "v0.9.0"
+        type: string
+      publish_release:
+        description: "Publish all platform installers and unified SHA256SUMS.txt to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+      update_release_notes:
+        description: "Update release notes if the GitHub Release already exists"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-msi:
+    name: Build Windows x64 MSI (MSVC + vcpkg + WiX)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/reader-tauri/package-lock.json
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x64-release
+
+      - name: Configure vcpkg environment
+        run: |
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VCPKG_DEFAULT_TRIPLET=x64-windows-static-md-rel" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using VCPKG_ROOT=$vcpkgRoot (triplet=x64-windows-static-md-rel)"
+
+      - name: Restore cached vcpkg libtorrent-rasterbar (release-only static-md)
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.VCPKG_ROOT }}\installed\x64-windows-static-md-rel
+          key: vcpkg-libtorrent-core-static-md-rel-v1-${{ runner.os }}
+
+      - name: Install libtorrent[core] via vcpkg (release-only static-md)
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: |
+          & "$env:VCPKG_ROOT\vcpkg.exe" install "libtorrent[core]:x64-windows-static-md-rel" `
+            --overlay-triplets=".github/vcpkg-triplets" `
+            --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify vcpkg libtorrent installation
+        run: |
+          $libDir = "$env:VCPKG_ROOT\installed\x64-windows-static-md-rel\lib"
+          $incDir = "$env:VCPKG_ROOT\installed\x64-windows-static-md-rel\include"
+          if (-not (Test-Path "$incDir\libtorrent\session.hpp")) {
+            throw "Missing libtorrent/session.hpp under $incDir"
+          }
+
+      - name: Save vcpkg libtorrent-rasterbar cache immediately
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.VCPKG_ROOT }}\installed\x64-windows-static-md-rel
+          key: vcpkg-libtorrent-core-static-md-rel-v1-${{ runner.os }}
+
+      - name: Install, check, test, and build Svelte frontend
+        working-directory: apps/reader-tauri
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+          npm run test
+          npm run build
+
+      - name: Verify native Windows Rust tests (libtorrent-bridge, reader-core, reader-tauri)
+        run: |
+          cargo test -p libtorrent-bridge -p reader-core -p reader-tauri -- --nocapture
+
+      - name: Build Windows x64 MSI installer via Tauri v2 + WiX
+        working-directory: apps/reader-tauri
+        run: |
+          npx --yes @tauri-apps/cli@2 build --bundles msi --verbose
+
+      - name: Stage Windows MSI artifact
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $msis = @()
+          foreach ($dir in @("target\release\bundle\msi", "apps\reader-tauri\src-tauri\target\release\bundle\msi")) {
+            if (Test-Path $dir) {
+              $msis += Get-ChildItem -Path $dir -Filter "*.msi" -Recurse
+            }
+          }
+          if ($msis.Count -eq 0) {
+            throw "No .msi bundle was produced by Tauri build!"
+          }
+          foreach ($msi in $msis) {
+            $normName = $msi.Name -replace ' ', '.'
+            $dest = Join-Path "release-assets" $normName
+            Copy-Item -Path $msi.FullName -Destination $dest -Force
+            Write-Host "Staged: $normName ($([Math]::Round($msi.Length / 1MB, 2)) MB)"
+          }
+          Get-ChildItem -Path release-assets
+
+      - name: Upload Windows MSI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raivo-archive-windows-x64
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux x64 (.AppImage, .deb, .flatpak)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build, Tauri, and Flatpak dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libtorrent-rasterbar-dev libssl-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
+            libayatana-appindicator3-dev libsoup-3.0-dev \
+            patchelf file libfuse2t64
+          # Install flatpak, flatpak-builder, and appstream WITH recommends so
+          # appstreamcli compose and portal helpers work cleanly on Ubuntu 24.04.
+          sudo apt-get install -y flatpak flatpak-builder appstream
+          # Lift Ubuntu 24.04's AppArmor restriction on unprivileged user namespaces for bwrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Restore cached Flatpak GNOME 49 runtime & SDK
+        id: flatpak-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/flatpak
+          key: flatpak-gnome-49-x86_64-v1
+
+      - name: Install Flatpak GNOME 49 runtime & SDK from Flathub
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.gnome.Platform//49 \
+            org.gnome.Sdk//49
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/reader-tauri/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-x64-release
+
+      - name: Install, check, test, and build Svelte frontend
+        working-directory: apps/reader-tauri
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+          npm run test
+          npm run build
+
+      - name: Verify native Linux Rust tests (libtorrent-bridge, reader-core, reader-tauri)
+        run: |
+          cargo test -p libtorrent-bridge -p reader-core -p reader-tauri -- --nocapture
+
+      - name: Build Linux .deb and .AppImage bundles via Tauri v2
+        working-directory: apps/reader-tauri
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: |
+          npx --yes @tauri-apps/cli@2 build --bundles deb,appimage --verbose
+
+      - name: Verify .deb dependencies and .AppImage bundled libtorrent-rasterbar
+        run: |
+          mkdir -p release-assets
+          VERSION="$(node -p "require('./apps/reader-tauri/src-tauri/tauri.conf.json').version")"
+
+          DEB_FILE="$(find target/release/bundle/deb apps/reader-tauri/src-tauri/target/release/bundle/deb -name '*.deb' 2>/dev/null | head -n 1 || true)"
+          if [[ -z "$DEB_FILE" ]]; then
+            echo "ERROR: No .deb package produced!" >&2
+            exit 1
+          fi
+          echo "==> Inspecting .deb metadata: $DEB_FILE"
+          dpkg-deb -I "$DEB_FILE"
+          dpkg-deb -f "$DEB_FILE" Depends | grep -q "libtorrent-rasterbar"
+          DEB_DEST="release-assets/Raivo.Archive_${VERSION}_amd64.deb"
+          cp -f "$DEB_FILE" "$DEB_DEST"
+
+          APPIMAGE_FILE="$(find target/release/bundle/appimage apps/reader-tauri/src-tauri/target/release/bundle/appimage -name '*.AppImage' 2>/dev/null | head -n 1 || true)"
+          if [[ -z "$APPIMAGE_FILE" ]]; then
+            echo "ERROR: No .AppImage produced!" >&2
+            exit 1
+          fi
+          chmod +x "$APPIMAGE_FILE"
+          echo "==> Verifying .AppImage bundles libtorrent-rasterbar: $APPIMAGE_FILE"
+          EXTRACT_DIR="$(mktemp -d)"
+          (cd "$EXTRACT_DIR" && APPIMAGE_EXTRACT_AND_RUN=1 "$GITHUB_WORKSPACE/$APPIMAGE_FILE" --appimage-extract >/dev/null)
+          find "$EXTRACT_DIR/squashfs-root" -name 'libtorrent-rasterbar.so*' -print
+          if ! find "$EXTRACT_DIR/squashfs-root" -name 'libtorrent-rasterbar.so*' | grep -q .; then
+            echo "ERROR: AppImage did not bundle libtorrent-rasterbar.so!" >&2
+            exit 1
+          fi
+          rm -rf "$EXTRACT_DIR"
+          APPIMAGE_DEST="release-assets/Raivo.Archive_${VERSION}_amd64.AppImage"
+          cp -f "$APPIMAGE_FILE" "$APPIMAGE_DEST"
+          chmod +x "$APPIMAGE_DEST"
+
+      - name: Build and verify single-file Flatpak bundle (.flatpak)
+        run: |
+          VERSION="$(node -p "require('./apps/reader-tauri/src-tauri/tauri.conf.json').version")"
+          BIN_PATH=""
+          for cand in target/release/reader-tauri apps/reader-tauri/src-tauri/target/release/reader-tauri; do
+            if [[ -x "$cand" ]]; then
+              BIN_PATH="$cand"
+              break
+            fi
+          done
+          if [[ -z "$BIN_PATH" ]]; then
+            echo "ERROR: Could not find compiled release reader-tauri binary!" >&2
+            exit 1
+          fi
+          bash scripts/build-linux-flatpak.sh "$BIN_PATH" "release-assets/Raivo.Archive_${VERSION}_x86_64.flatpak" x86_64
+          ls -lh release-assets
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: raivo-archive-linux-x64
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS DMG — ${{ matrix.name }}
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Apple Silicon (arm64)
+            runs_on: macos-15
+            rust_target: aarch64-apple-darwin
+            arch_label: aarch64
+          - name: Intel (x86_64)
+            runs_on: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            arch_label: x64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install libtorrent-rasterbar, Boost, OpenSSL 3, and pkg-config via Homebrew
+        run: |
+          brew install libtorrent-rasterbar boost openssl@3 pkg-config
+          LT_PREFIX="$(brew --prefix libtorrent-rasterbar)"
+          OSSL_PREFIX="$(brew --prefix openssl@3)"
+          BOOST_PREFIX="$(brew --prefix boost)"
+          {
+            echo "PKG_CONFIG_PATH=${LT_PREFIX}/lib/pkgconfig:${OSSL_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+            echo "BOOST_INCLUDE_DIR=${BOOST_PREFIX}/include"
+            echo "OPENSSL_INCLUDE_DIR=${OSSL_PREFIX}/include"
+            echo "MACOSX_DEPLOYMENT_TARGET=12.0"
+          } >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="${LT_PREFIX}/lib/pkgconfig:${OSSL_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
+            pkg-config --modversion --cflags --libs libtorrent-rasterbar
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/reader-tauri/package-lock.json
+
+      - name: Setup Rust stable (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-${{ matrix.arch_label }}-release
+
+      - name: Install, check, test, and build Svelte frontend
+        working-directory: apps/reader-tauri
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+          npm run test
+          npm run build
+
+      - name: Verify native macOS Rust tests (libtorrent-bridge, reader-core, reader-tauri)
+        run: |
+          cargo test --target ${{ matrix.rust_target }} -p libtorrent-bridge -p reader-core -p reader-tauri -- --nocapture
+
+      - name: Build macOS .app bundle via Tauri v2
+        working-directory: apps/reader-tauri
+        run: |
+          npx --yes @tauri-apps/cli@2 build --target ${{ matrix.rust_target }} --bundles app --verbose
+
+      - name: Bundle self-contained dylibs, ad-hoc sign, and package .dmg
+        run: |
+          mkdir -p release-assets
+          VERSION="$(node -p "require('./apps/reader-tauri/src-tauri/tauri.conf.json').version")"
+          APP_BUNDLE="$(find "target/${{ matrix.rust_target }}/release/bundle/macos" "apps/reader-tauri/src-tauri/target/${{ matrix.rust_target }}/release/bundle/macos" -maxdepth 2 -name '*.app' 2>/dev/null | head -n 1 || true)"
+          if [[ -z "$APP_BUNDLE" ]]; then
+            echo "ERROR: No .app bundle produced for ${{ matrix.rust_target }}!" >&2
+            exit 1
+          fi
+          bash scripts/package-macos-dmg.sh \
+            "$APP_BUNDLE" \
+            "release-assets/Raivo.Archive_${VERSION}_${{ matrix.arch_label }}.dmg" \
+            "Raivo Archive"
+          ls -lh release-assets
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raivo-archive-macos-${{ matrix.arch_label }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate Unified SHA256SUMS & Publish GitHub Release
+    needs: [build-windows-msi, build-linux, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: raivo-archive-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt covering all platforms
+        run: |
+          rm -f release-assets/SHA256SUMS.txt
+          (
+            cd release-assets
+            LC_ALL=C sha256sum $(find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort) > SHA256SUMS.txt
+          )
+          echo "==> Unified release assets:"
+          ls -lh release-assets
+          echo "==> SHA256SUMS.txt:"
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.release_tag }}"
+          fi
+          VERSION="${TAG#v}"
+
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          ## Raivo Archive (${TAG}) — Windows, macOS & Linux Desktop Installers
+
+          ### Quick Install
+          Verify any download against \`SHA256SUMS.txt\` (run \`sha256sum -c --ignore-missing SHA256SUMS.txt\` on Linux or \`shasum -a 256 -c --ignore-missing SHA256SUMS.txt\` on macOS).
+
+          #### Windows (x64)
+          1. Download **\`Raivo.Archive_${VERSION}_x64_en-US.msi\`** and double-click to install.
+          2. If Windows SmartScreen warns about an unsigned open-source installer, click **More info → Run anyway**.
+          3. Automatically registers the \`raivo://\` 1-click invite protocol, bootstraps WebView2, and supports in-place upgrades.
+
+          #### macOS (Apple Silicon & Intel)
+          1. Download the disk image for your Mac:
+             - **Apple Silicon (M1/M2/M3/M4/M5)**: **\`Raivo.Archive_${VERSION}_aarch64.dmg\`**
+             - **Intel Mac (x86_64)**: **\`Raivo.Archive_${VERSION}_x64.dmg\`**
+          2. Open the \`.dmg\` and drag **Raivo Archive** into **Applications** (all native libraries including \`libtorrent-rasterbar\` and OpenSSL are bundled inside — no Homebrew required).
+          3. Because this community build is ad-hoc signed rather than Apple-notarized, on first launch macOS Gatekeeper may block it: open **System Settings → Privacy & Security → Open Anyway**, or run \`xattr -cr "/Applications/Raivo Archive.app"\` once in Terminal.
+
+          #### Linux (x86_64)
+          - **Flatpak (recommended — works on any distro)**:
+            \`\`\`bash
+            flatpak install --user Raivo.Archive_${VERSION}_x86_64.flatpak
+            flatpak run org.raivoarchive.reader
+            \`\`\`
+          - **AppImage (portable, no install required)**:
+            \`\`\`bash
+            chmod +x Raivo.Archive_${VERSION}_amd64.AppImage
+            ./Raivo.Archive_${VERSION}_amd64.AppImage
+            \`\`\`
+          - **Debian / Ubuntu 24.04+ / Mint 22+ (\`.deb\`)**:
+            \`\`\`bash
+            sudo apt install ./Raivo.Archive_${VERSION}_amd64.deb
+            \`\`\`
+
+          ### Highlights
+          - **Cross-Platform Desktop Releases**: Official GitHub Releases now ship native **Windows x64 (\`.msi\`)**, **macOS Apple Silicon & Intel (\`.dmg\`)**, and **Linux x86_64 (\`.AppImage\`, \`.deb\`, and sandboxed \`.flatpak\`)** installers verified by a single unified \`SHA256SUMS.txt\`.
+          - **Work Detail Drawer, Pagination, Sorting, Rich Filters & International File Formats (\`v0.9.0\`)**: Click any Discover title or **Details** to open an RTL-safe **Work Detail Drawer** with a deterministic archival cover card, full bibliographic metadata, BitTorrent swarm / cold-slice details, 1-click copyable identifiers (ISBN-13, DOI, SHA-256, MD5, BT v2/v1, and synthesized \`magnet:?\` URI), vouching curators, and side-by-side editions/mirrors with 1-click download. Search supports 6 sort orders, expandable **More Filters** (normalized ISBN-13, DOI, Min/Max MB, P2P Swarms Only), removable active filter chips, and multi-page pagination (20/40/80 per page) with full Tantivy, Offline SQLite, OPDS, and Nostr parity. The built-in offline reader natively opens **EPUB**, **PDF**, **FictionBook (\`.fb2\` & \`.fb2.zip\` with Windows-1251 Cyrillic decoding and inline images)**, **Comic/Manga archives (\`.cbz\` with natural page sorting, zoom, prefetch, and saved page)**, and **plain text (\`.txt\`/\`.md\`)**—plus 1-click native **System Reader** handoff and KOReader OPDS Wi-Fi Sync MIME support for **\`.djvu\`**, **\`.mobi\`**, **\`.azw3\`**, and **\`.cbr\`**.
+          - **Multilingual Analyzer Pipeline, Dynamic Language Facets & 9-Language UI Localization (\`v0.8.0\`)**: Script-aware \`multilingual_v1\` Tantivy & SQLite FTS5 analyzer supporting CJK overlapping bigrams, Latin NFD/NFC diacritic & ligature folding, Arabic/Cyrillic/Greek normalization, edit-distance-1 typo recovery, live fast-field **Dynamic Language & Format Facet** pills, and 9 built-in UI languages including **Arabic RTL**.
+          - **Swarm Tracker Importer + \`BEP 9\` & Remote ZIP-Tail Harvester (\`v0.7.0\`)**: Import external swarm tracker exports (ATor JSON/NDJSON/CSV, Tor \`.onion\` feeds, magnets) directly in **Sources** or \`library-pin --swarm-tracker\`, and harvest remote \`BEP 9\` metadata + trailing ZIP Central Directories (\`<0.1%\` of multi-GB archives).
+          - **Nostr Community Directory (\`NIP-78\`) & NIP-35 Torrent Feeds (\`kind: 2003\`)**: BIP-340 Schnorr-verified curator discovery and live NIP-35 book torrent feeds over public or Tor \`.onion\` Nostr relays.
+          - **OPDS 1.2 / 2.0 Client & 105k+ Public-Domain / Open-Access Starter Catalog**: Unified multi-source work cards merging Project Gutenberg, Internet Archive live BitTorrent swarms, OAPEN, arXiv STEM, Standard Ebooks, and self-hosted OPDS libraries—promoting every fetched book into a live Hot BitTorrent v2 swarm.
+          - **In-App GitHub Release Updater, Custom Storage Folder & KOReader Wi-Fi Sync**: Architecture-aware in-app update checking with SHA-256 verification against \`SHA256SUMS.txt\`, configurable downloaded-books directory with cross-drive migration, native Tauri v2 + \`libtorrent-rasterbar\` 2.x engine, and gentle 10 GiB / 256 KiB/s rolling Hot v2 seeding.
+
+          Licensed under **MITNC-1.0** (\`LicenseRef-MITNC-1.0\`).
+          EOF
+          # Strip leading indentation from heredoc cleanly
+          sed -i 's/^          //' "$RUNNER_TEMP/release-notes.md"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            if [[ "${{ inputs.update_release_notes }}" == "true" || "${{ github.ref }}" == refs/tags/* ]]; then
+              gh release edit "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+            fi
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Raivo Archive $TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.raivoarchive.reader</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-MITNC-1.0</project_license>
+  <name>Raivo Archive</name>
+  <summary>Zero-chokepoint decentralized digital library reader</summary>
+  <developer id="org.raivoarchive">
+    <name>Raivo Archive Contributors</name>
+  </developer>
+  <description>
+    <p>
+      Raivo Archive is a local-first, zero-chokepoint decentralized digital library
+      and native reader built in Rust, C++ (libtorrent-rasterbar 2.0), Tantivy, and Tauri v2.
+    </p>
+    <p>
+      Search signed curator catalogs, external OPDS 1.2/2.0 libraries, Nostr community
+      directories and NIP-35 torrent feeds, and swarm tracker exports in a single interface.
+      Download over BitTorrent v2/v1, surgical container piece-slicing, or open-access mirrors,
+      read EPUB, PDF, FictionBook (FB2/FB2.ZIP), CBZ comics/manga, and plain text offline,
+      and sync books directly to KOReader, Kindle, Kobo, or mobile devices over local Wi-Fi.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.raivoarchive.reader.desktop</launchable>
+  <url type="homepage">https://github.com/Raviolli1/Raivo-Archive</url>
+  <url type="bugtracker">https://github.com/Raviolli1/Raivo-Archive/issues</url>
+  <categories>
+    <category>Education</category>
+    <category>Literature</category>
+    <category>Network</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.9.0" date="2026-12-21">
+      <description>
+        <p>Work Detail Drawer, pagination, sorting, rich filters, native FB2/CBZ/TXT readers, and Linux/macOS/Windows releases.</p>
+      </description>
+    </release>
+  </releases>
+</component>

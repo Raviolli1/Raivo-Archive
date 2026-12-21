@@ -16,6 +16,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LIBTORRENT_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=LIBTORRENT_LIB_DIR");
     println!("cargo:rerun-if-env-changed=LIBTORRENT_SHARED");
+    println!("cargo:rerun-if-env-changed=BOOST_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=OPENSSL_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=VCPKG_ROOT");
     println!("cargo:rerun-if-env-changed=VCPKG_DEFAULT_TRIPLET");
 }
@@ -26,7 +28,7 @@ fn build_unix() {
         .atleast_version("2.0")
         .probe("libtorrent-rasterbar")
         .expect(
-            "libtorrent-rasterbar >= 2.0 not found via pkg-config; install libtorrent-rasterbar-dev",
+            "libtorrent-rasterbar >= 2.0 not found via pkg-config; install libtorrent-rasterbar-dev (Linux) or `brew install libtorrent-rasterbar` (macOS)",
         );
 
     let mut build = cxx_build::bridge("src/ffi.rs");
@@ -39,6 +41,29 @@ fn build_unix() {
 
     for inc in &lt.include_paths {
         build.include(inc);
+    }
+    for env_key in ["LIBTORRENT_INCLUDE_DIR", "BOOST_INCLUDE_DIR", "OPENSSL_INCLUDE_DIR"] {
+        if let Ok(dir) = env::var(env_key) {
+            if !dir.trim().is_empty() {
+                build.include(dir);
+            }
+        }
+    }
+    // On macOS, Homebrew keeps Boost / OpenSSL headers under /opt/homebrew or /usr/local,
+    // which Apple Clang does not include by default unless passed explicitly.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        for candidate in [
+            "/opt/homebrew/opt/boost/include",
+            "/opt/homebrew/include",
+            "/usr/local/opt/boost/include",
+            "/usr/local/include",
+        ] {
+            let p = Path::new(candidate);
+            if p.join("boost").join("asio").join("ip").join("address.hpp").is_file() {
+                build.include(p);
+                break;
+            }
+        }
     }
     for (key, val) in &lt.defines {
         match val {

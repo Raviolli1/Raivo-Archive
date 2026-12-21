@@ -708,6 +708,40 @@ async fn install_latest_update(
         });
     }
 
+    #[cfg(target_os = "macos")]
+    if update.direct_install_supported {
+        let engine = Arc::clone(&state.engine);
+        let check_clone = update.clone();
+        let downloaded = tauri::async_runtime::spawn_blocking(move || {
+            engine
+                .download_update(&check_clone)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        std::process::Command::new("open")
+            .arg(&downloaded.installer_path)
+            .spawn()
+            .map_err(|e| format!("failed to open macOS DMG installer: {e}"))?;
+
+        let verified_note = if downloaded.checksum_verified {
+            "SHA-256 verified against SHA256SUMS.txt"
+        } else {
+            "downloaded from GitHub Releases"
+        };
+        let _ = app;
+        return Ok(UpdateInstallOutcome {
+            mode: "macos_dmg_opened".to_owned(),
+            message: format!(
+                "Opened Raivo Archive v{} disk image ({verified_note}). Drag Raivo Archive into Applications to finish updating.",
+                downloaded.version
+            ),
+            installer_path: Some(downloaded.installer_path),
+            sha256_hex: Some(downloaded.sha256_hex),
+        });
+    }
+
     let _ = (app, state);
     open_allowed_release_url(&update.release_url)?;
     Ok(UpdateInstallOutcome {

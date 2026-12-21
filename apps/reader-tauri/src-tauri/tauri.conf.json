@@ -29,15 +29,34 @@
     "targets": "all",
     "copyright": "Copyright (c) 2026 Raivo-Archive Contributors (MITNC-1.0)",
     "licenseFile": "LICENSE.rtf",
+    "category": "Reference",
     "shortDescription": "Zero-chokepoint decentralized digital library reader",
-    "longDescription": "Local-first desktop and mobile reader with federated zero-backend search, BitTorrent v2 and legacy piece-range transport, built-in EPUB/PDF reader, and KOReader local Wi-Fi Sync.",
+    "longDescription": "Local-first desktop and mobile reader with federated zero-backend search, BitTorrent v2 and legacy piece-range transport, built-in EPUB/PDF/FB2/CBZ/TXT reader, and KOReader local Wi-Fi Sync.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/512x512.png",
+      "icons/icon.icns",
       "icons/icon.png",
       "icons/icon.ico"
     ],
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0t64 | libgtk-3-0",
+          "libssl3t64 | libssl3",
+          "libtorrent-rasterbar2.0t64 | libtorrent-rasterbar2.0"
+        ]
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper"

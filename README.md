@@ -20,14 +20,33 @@ It is engineered from the ground up with **zero central servers, zero DNS depend
 
 You do **not** need a terminal, Docker, or any technical knowledge to use Raivo Archive or help strengthen the library.
 
-### 1. Install & Update the App (Windows)
-1. Open [GitHub Releases](https://github.com/Raviolli1/Raivo-Archive/releases) and download the latest **`Raivo.Archive_<version>_x64_en-US.msi`** installer.
-   - *(Optional)* Verify the download against `SHA256SUMS.txt` on the same release page.
-2. Double-click the `.msi` file to install **Raivo Archive**.
-   - If Windows SmartScreen displays a warning for an unsigned open-source installer, click **More info → Run anyway**.
-   - Required WebView2 components are installed automatically if missing, and future `.msi` releases upgrade cleanly in place.
-3. Launch **Raivo Archive** from your Start Menu.
-4. **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.8.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—Raivo Archive downloads the `.msi`, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the in-place Windows upgrade automatically (on Linux/macOS it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
+### 1. Install & Update the App (Windows, macOS & Linux)
+Open [GitHub Releases](https://github.com/Raviolli1/Raivo-Archive/releases) and download the installer for your operating system *(optional: verify any download against the unified `SHA256SUMS.txt` on the same release page)*:
+
+- **Windows (x64 — `.msi`)**:
+  1. Download **`Raivo.Archive_<version>_x64_en-US.msi`** and double-click to install.
+  2. If Windows SmartScreen displays a warning for an unsigned open-source installer, click **More info → Run anyway**.
+  3. Required WebView2 components are installed automatically if missing, `raivo://` invite links are registered automatically, and future `.msi` releases upgrade cleanly in place.
+- **macOS (Apple Silicon & Intel — `.dmg`)**:
+  1. Download **`Raivo.Archive_<version>_aarch64.dmg`** (Apple Silicon M1/M2/M3/M4/M5) or **`Raivo.Archive_<version>_x64.dmg`** (Intel Mac).
+  2. Open the `.dmg` and drag **Raivo Archive** into **Applications** (all native libraries including `libtorrent-rasterbar` and OpenSSL are bundled inside—no Homebrew required).
+  3. On first launch, because community builds are ad-hoc signed rather than Apple-notarized, allow it in **System Settings → Privacy & Security → Open Anyway** (or run `xattr -cr "/Applications/Raivo Archive.app"` once in Terminal).
+- **Linux (x86_64 — Flatpak, AppImage & `.deb`)**:
+  - **Flatpak (recommended — works on any distro)**:
+    ```bash
+    flatpak install --user Raivo.Archive_<version>_x86_64.flatpak
+    flatpak run org.raivoarchive.reader
+    ```
+  - **AppImage (portable, no install required)**:
+    ```bash
+    chmod +x Raivo.Archive_<version>_amd64.AppImage
+    ./Raivo.Archive_<version>_amd64.AppImage
+    ```
+  - **Debian / Ubuntu 24.04+ / Linux Mint 22+ (`.deb`)**:
+    ```bash
+    sudo apt install ./Raivo.Archive_<version>_amd64.deb
+    ```
+- **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.9.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—on Windows and macOS Raivo Archive downloads your architecture-matched installer, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the `.msi` or mounts the `.dmg` automatically (on Linux it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
 
 ### 2. Try It Right Away (Expanded Multi-Source Public-Domain & Open-Access Catalog)
 When you open Raivo Archive for the first time, click **Connect Public-Domain Starter Catalog** in the **Discover** tab:
@@ -210,10 +229,10 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 - **OPDS 1.2 & OPDS 2.0 Client**: Connect open digital libraries (ManyBooks, Project Gutenberg Live OPDS, Open Library OPDS 2.0, Standard Ebooks Patrons) or any self-hosted Calibre-Web, Kavita, Komga, or Tor `.onion` OPDS catalog with OpenSearch / RFC 6570 auto-discovery, optional local Basic Auth credentials, 1-hop acquisition link resolution (EPUB, PDF, FB2, CBZ, DJVU, MOBI, AZW3, TXT), and automatic fallback downloads into Hot BitTorrent v2 seeding.
 - **1-Click Downloads & Gentle Background Seeding**: Automatically resolves books from local cache, fast per-file BitTorrent v2 swarms, institutional open-access `BEP 19` WebSeeds, or surgical legacy v1 container piece slices. Defaults to a polite **10 GiB rolling LRU cache** (user-pinned favorites are never evicted) and a **256 KiB/s background upload cap**.
 - **Configurable Books Storage Location**: Choose any custom local or external folder for downloaded books via a native OS folder picker (`Settings → Downloaded Books Storage Location`), with writability verification, one-click folder opening, Reset to Default, and optional safe cross-drive migration that detaches and re-attaches Hot v2 seeds cleanly.
-- **In-App GitHub Release Updater & Version Tooltip**: Topbar version badge with hover tooltip and update popover checks official GitHub Releases (respecting `SOCKS5h` and fail-closed `I2P SAM` privacy modes), verifies downloaded Windows `.msi` installers against `SHA256SUMS.txt`, and launches clean in-place upgrades.
+- **In-App GitHub Release Updater & Version Tooltip**: Topbar version badge with hover tooltip and update popover checks official GitHub Releases (respecting `SOCKS5h` and fail-closed `I2P SAM` privacy modes), selects the matching OS/CPU architecture asset, verifies downloaded Windows `.msi` and macOS `.dmg` installers against unified `SHA256SUMS.txt`, and launches or mounts updates cleanly.
 - **Built-In Multi-Format Offline Reader (`EPUB`, `FB2`/`FB2.ZIP`, `CBZ`, `TXT`, `PDF`) & System Viewer**: Pure-Rust parsers with zero external C/C++ codecs—supporting EPUB 2/3, **FictionBook 2.0 (`.fb2` / `.fb2.zip`, including legacy Windows-1251 Cyrillic & inline images)**, chapter-chunked **TXT**, natural-sorted **CBZ** comic/manga archives with page prefetching and zoom, bundled offline `pdfjs-dist` PDF canvas rendering, strict XSS-safe HTML sanitization, persisted reading bookmarks, and 1-click **Open in System Reader** for `.djvu`, `.mobi`, `.azw3`, and `.cbr`.
 - **Send to eReader / KOReader Wi-Fi Sync**: One-click embedded local LAN server exposing a standard **OPDS 1.2 Acquisition Feed** (`/opds` for KOReader, Moon+ Reader, PocketBook, and Calibre, serving standard MIME types for `EPUB`, `PDF`, `FB2`, `DJVU`, `CBZ`, `CBR`, `MOBI`, `AZW3`, and `TXT`), a zero-JS E-Ink browser shelf (`/`) for Kindle and Kobo, an offline-generated SVG QR code, and an optional 6-digit pairing PIN.
-- **Desktop & Mobile Ready**: Native Tauri v2 application targeting Windows (`.msi`), Linux, macOS, Android (SDK ≥ 24), and iOS (≥ 15.0).
+- **Desktop & Mobile Ready**: Native Tauri v2 application with official GitHub Release installers for **Windows (`.msi`)**, **macOS (Apple Silicon & Intel `.dmg`)**, and **Linux (`.AppImage`, `.deb`, and `.flatpak`)**, plus Android (SDK ≥ 24) and iOS (≥ 15.0) mobile targets.
 
 ### Zero-Backend Static Sharded Search (`crates/tantivy-p2p-vfs`, `crates/index-compiler`)
 - Compiles multi-million-item catalogs into single-segment immutable Tantivy shards using the script-aware **`multilingual_v1`** Unicode/CJK/diacritic analyzer (backward-compatible with legacy `en_stem` shards) partitioned into content-addressed `128 KiB` SHA-256 chunks packaged in piece-aligned BitTorrent v2 / hybrid torrents.
@@ -295,13 +314,17 @@ Raivo-Archive/
 ├── .github/workflows/
 │   ├── ci.yml                             # Automated Linux lint, frontend, Rust & DuckDB CI
 │   ├── publish-starter-catalog.yml        # Weekly automated Public-Domain Starter Catalog signer & gh-pages publisher
-│   └── release-windows-msi.yml            # Automated Windows x64 MSVC + vcpkg + WiX `.msi` release build
+│   └── release.yml                        # Unified Windows (.msi), macOS (Apple Silicon & Intel .dmg), and Linux (.AppImage/.deb/.flatpak) release pipeline
+├── packaging/
+│   └── flatpak/                           # Flatpak manifest (org.gnome.Platform//49), .desktop handler, and AppStream metadata
 ├── scripts/
+│   ├── build-linux-flatpak.sh             # Single-file .flatpak bundler with in-runtime ldd verification
+│   ├── package-macos-dmg.sh               # Self-contained macOS .app dylib bundler, ad-hoc signer, and UDZO .dmg packager
 │   └── publish_starter_pages.py           # Static GitHub Pages bundle & landing page assembler
 ├── apps/
 │   └── reader-tauri/                      # Native Desktop & Mobile reader (Tauri v2 + Svelte 5 + pdfjs-dist)
-│       ├── src/                           # Faceted search UI, built-in EPUB/PDF reader, KOReader QR Wi-Fi Sync
-│       └── src-tauri/                     # Desktop/mobile Rust shell, WiX MSI config, typed IPC commands
+│       ├── src/                           # Faceted search UI, built-in EPUB/PDF/FB2/CBZ/TXT reader, KOReader QR Wi-Fi Sync
+│       └── src-tauri/                     # Desktop/mobile Rust shell, MSI/DMG/deb/AppImage config, typed IPC commands
 ├── crates/
 │   ├── archive-schema/                    # Canonical ContainerOffsetRecord, MultiHasher, streaming O(log N) BEP 52 Merkle roots
 │   ├── container-index/                   # Zero-copy bencode, BitTorrent v1/v2/hybrid parser, TAR & ZIP/ZIP64 scanners, Parquet I/O
@@ -311,7 +334,7 @@ Raivo-Archive/
 │   ├── index-compiler/                    # Parquet -> chunked Tantivy base/delta compiler + trained zstd dictionary SQLite FTS5 builder
 │   ├── manifest/                          # Ed25519 & M-of-N manifests, PKARR z-base-32, BEP 44 DHT, Nostr WS, Tor SOCKS5h, federated search
 │   ├── pin-daemon/                        # Library@Home auto-pinning engine, BEP 33 estimator, weighted balancer, I2P SAM/SOCKS5/WG kill-switch
-│   └── reader-core/                       # Pure-native application backend, remote curator sync, 5-tier download, 10 GiB seeder, EPUB/OPDS
+│   └── reader-core/                       # Pure-native application backend, remote curator sync, 5-tier download, 10 GiB seeder, EPUB/FB2/CBZ/OPDS
 ├── tools/
 │   ├── container-indexer/                 # Legacy archive offset scanner & remote BEP 9 / ZIP-tail harvester (`index`, `harvest`, `inspect-torrent`, `verify-slice`)
 │   ├── core-distiller/                    # Rolling BitTorrent v2 core packager & Cold-to-Hot CLI (`distill-v2`, `fetch`, `seed`)
@@ -332,6 +355,8 @@ Raivo-Archive/
 
 ## Building from Source
 
+Automated multi-platform installers (**Windows `.msi`**, **macOS Apple Silicon & Intel `.dmg`**, and **Linux `.AppImage`, `.deb`, `.flatpak`**) plus a single unified `SHA256SUMS.txt` are built automatically on GitHub Actions via [`.github/workflows/release.yml`](.github/workflows/release.yml) on any `v*` tag push or manual workflow dispatch.
+
 ### Windows (`.msi` Installer via MSVC + `vcpkg`)
 Prerequisites: Visual Studio 2022 Build Tools (C++ desktop workload), Rust (`x86_64-pc-windows-msvc`), Node.js 22+, and `vcpkg`.
 
@@ -345,23 +370,42 @@ $env:VCPKG_DEFAULT_TRIPLET = "x64-windows-static-md-rel"
 cd apps\reader-tauri
 npm ci
 npx @tauri-apps/cli@2 build --bundles msi
-# Output: target\release\bundle\msi\Raivo Archive_0.8.0_x64_en-US.msi
+# Output: target\release\bundle\msi\Raivo Archive_0.9.0_x64_en-US.msi
 ```
 
-Automated Windows `.msi` releases are also built directly on GitHub Actions via [`.github/workflows/release-windows-msi.yml`](.github/workflows/release-windows-msi.yml) on any `v*` tag push or manual workflow dispatch.
+### macOS (Apple Silicon & Intel `.dmg` via Homebrew)
+```bash
+brew install libtorrent-rasterbar boost openssl@3 pkg-config
+export PKG_CONFIG_PATH="$(brew --prefix libtorrent-rasterbar)/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig"
 
-### Linux (Ubuntu 24.04 / Debian)
+npm --prefix apps/reader-tauri ci
+(cd apps/reader-tauri && npx @tauri-apps/cli@2 build --bundles app)
+
+# Bundle Homebrew dylibs into Contents/Frameworks, ad-hoc sign, and build a self-contained .dmg
+scripts/package-macos-dmg.sh \
+  "target/release/bundle/macos/Raivo Archive.app" \
+  "Raivo.Archive_0.9.0_$(uname -m).dmg"
+```
+
+### Linux (Ubuntu 24.04 / Debian — `.deb`, `.AppImage` & `.flatpak`)
 ```bash
 sudo apt-get update && sudo apt-get install -y \
   libtorrent-rasterbar-dev libssl-dev \
   libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
-  libayatana-appindicator3-dev libsoup-3.0-dev
+  libayatana-appindicator3-dev libsoup-3.0-dev \
+  patchelf flatpak flatpak-builder appstream
 
 npm --prefix apps/reader-tauri ci
 cargo clippy --workspace --all-targets -- -D warnings
 make test
 
-# Launch the native desktop reader
+# Build .deb and .AppImage packages
+(cd apps/reader-tauri && APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true npx @tauri-apps/cli@2 build --bundles deb,appimage)
+
+# Build a sandboxed single-file .flatpak (requires Flathub org.gnome.Platform//49 & org.gnome.Sdk//49)
+scripts/build-linux-flatpak.sh target/release/reader-tauri Raivo.Archive_0.9.0_x86_64.flatpak
+
+# Or launch directly without packaging
 cargo run --release -p reader-tauri
 ```
 

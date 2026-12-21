@@ -1,0 +1,43 @@
+app-id: org.raivoarchive.reader
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.gnome.Sdk
+command: reader-tauri
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --filesystem=xdg-download
+  - --filesystem=xdg-documents
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --env=LD_LIBRARY_PATH=/app/lib
+
+modules:
+  - name: raivo-archive
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 reader-tauri /app/bin/reader-tauri
+      - install -d /app/lib
+      - cp -a libs/*.so* /app/lib/
+      - install -Dm644 org.raivoarchive.reader.desktop /app/share/applications/org.raivoarchive.reader.desktop
+      - install -Dm644 org.raivoarchive.reader.metainfo.xml /app/share/metainfo/org.raivoarchive.reader.metainfo.xml
+      - install -Dm644 icons/32x32.png /app/share/icons/hicolor/32x32/apps/org.raivoarchive.reader.png
+      - install -Dm644 icons/128x128.png /app/share/icons/hicolor/128x128/apps/org.raivoarchive.reader.png
+      - install -Dm644 icons/128x128@2x.png /app/share/icons/hicolor/256x256/apps/org.raivoarchive.reader.png
+      - install -Dm644 icons/512x512.png /app/share/icons/hicolor/512x512/apps/org.raivoarchive.reader.png
+    sources:
+      - type: file
+        path: reader-tauri
+      - type: dir
+        path: libs
+        dest: libs
+      - type: file
+        path: org.raivoarchive.reader.desktop
+      - type: file
+        path: org.raivoarchive.reader.metainfo.xml
+      - type: dir
+        path: icons
+        dest: icons

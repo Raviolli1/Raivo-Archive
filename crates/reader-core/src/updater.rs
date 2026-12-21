@@ -199,10 +199,13 @@ pub fn check_latest_github_release(
         .map(|a| a.browser_download_url.clone());
 
     let preferred_asset = select_platform_asset(&release.assets);
-    let direct_install_supported = cfg!(target_os = "windows")
-        && preferred_asset
-            .map(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
-            .unwrap_or(false);
+    let direct_install_supported = preferred_asset
+        .map(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            (cfg!(target_os = "windows") && lower.ends_with(".msi"))
+                || (cfg!(target_os = "macos") && lower.ends_with(".dmg"))
+        })
+        .unwrap_or(false);
 
     Ok(UpdateCheckResult {
         current_version: current_version.trim().trim_start_matches(['v', 'V']).to_owned(),
@@ -221,35 +224,74 @@ pub fn check_latest_github_release(
     })
 }
 
-fn select_platform_asset(assets: &[GithubReleaseAsset]) -> Option<&GithubReleaseAsset> {
-    if cfg!(target_os = "windows") {
-        assets
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-            })
-    } else if cfg!(target_os = "macos") {
-        assets
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
-    } else {
-        assets
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".deb"))
-            })
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
-            })
+fn asset_matches_arch(lower_name: &str, target_arch: &str) -> bool {
+    match target_arch {
+        "aarch64" => {
+            lower_name.contains("aarch64")
+                || lower_name.contains("arm64")
+                || lower_name.contains("universal")
+        }
+        "x86_64" => {
+            lower_name.contains("x86_64")
+                || lower_name.contains("amd64")
+                || lower_name.contains("_x64")
+                || lower_name.contains("-x64")
+                || lower_name.contains(".x64")
+                || lower_name.contains("intel")
+                || lower_name.contains("universal")
+        }
+        _ => false,
     }
+}
+
+fn find_asset_with_ext<'a>(
+    assets: &'a [GithubReleaseAsset],
+    ext: &str,
+    target_arch: &str,
+) -> Option<&'a GithubReleaseAsset> {
+    let matching_ext: Vec<&GithubReleaseAsset> = assets
+        .iter()
+        .filter(|a| a.name.to_ascii_lowercase().ends_with(ext))
+        .collect();
+    if matching_ext.is_empty() {
+        return None;
+    }
+    if let Some(exact) = matching_ext
+        .iter()
+        .copied()
+        .find(|a| asset_matches_arch(&a.name.to_ascii_lowercase(), target_arch))
+    {
+        return Some(exact);
+    }
+    // Avoid picking the wrong architecture when multiple arch-specific installers exist.
+    let other_arch = if target_arch == "aarch64" {
+        "x86_64"
+    } else {
+        "aarch64"
+    };
+    matching_ext
+        .into_iter()
+        .find(|a| !asset_matches_arch(&a.name.to_ascii_lowercase(), other_arch))
+}
+
+fn select_platform_asset_for<'a>(
+    assets: &'a [GithubReleaseAsset],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<&'a GithubReleaseAsset> {
+    match target_os {
+        "windows" => find_asset_with_ext(assets, ".msi", target_arch)
+            .or_else(|| find_asset_with_ext(assets, ".exe", target_arch)),
+        "macos" => find_asset_with_ext(assets, ".dmg", target_arch),
+        _ => find_asset_with_ext(assets, ".appimage", target_arch)
+            .or_else(|| find_asset_with_ext(assets, ".deb", target_arch))
+            .or_else(|| find_asset_with_ext(assets, ".flatpak", target_arch))
+            .or_else(|| find_asset_with_ext(assets, ".msi", target_arch)),
+    }
+}
+
+fn select_platform_asset(assets: &[GithubReleaseAsset]) -> Option<&GithubReleaseAsset> {
+    select_platform_asset_for(assets, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Downloads the release installer asset into `updates_dir` and strictly verifies its SHA-256
@@ -494,5 +536,46 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn select_platform_asset_matches_os_and_cpu_architecture() {
+        let mk = |name: &str| GithubReleaseAsset {
+            name: name.to_owned(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+            size: 1024,
+        };
+        let assets = vec![
+            mk("Raivo.Archive_0.9.0_x64_en-US.msi"),
+            mk("Raivo.Archive_0.9.0_x64.dmg"),
+            mk("Raivo.Archive_0.9.0_aarch64.dmg"),
+            mk("Raivo.Archive_0.9.0_amd64.AppImage"),
+            mk("Raivo.Archive_0.9.0_amd64.deb"),
+            mk("Raivo.Archive_0.9.0_x86_64.flatpak"),
+            mk("SHA256SUMS.txt"),
+        ];
+
+        assert_eq!(
+            select_platform_asset_for(&assets, "windows", "x86_64").map(|a| a.name.as_str()),
+            Some("Raivo.Archive_0.9.0_x64_en-US.msi")
+        );
+        assert_eq!(
+            select_platform_asset_for(&assets, "macos", "aarch64").map(|a| a.name.as_str()),
+            Some("Raivo.Archive_0.9.0_aarch64.dmg")
+        );
+        assert_eq!(
+            select_platform_asset_for(&assets, "macos", "x86_64").map(|a| a.name.as_str()),
+            Some("Raivo.Archive_0.9.0_x64.dmg")
+        );
+        assert_eq!(
+            select_platform_asset_for(&assets, "linux", "x86_64").map(|a| a.name.as_str()),
+            Some("Raivo.Archive_0.9.0_amd64.AppImage")
+        );
+
+        let flatpak_only = vec![mk("Raivo.Archive_0.9.0_x86_64.flatpak")];
+        assert_eq!(
+            select_platform_asset_for(&flatpak_only, "linux", "x86_64").map(|a| a.name.as_str()),
+            Some("Raivo.Archive_0.9.0_x86_64.flatpak")
+        );
     }
 }
