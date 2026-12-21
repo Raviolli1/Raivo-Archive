@@ -35,6 +35,7 @@
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_status.hpp>
 #include <libtorrent/version.hpp>
+#include <libtorrent/write_resume_data.hpp>
 
 namespace libtorrent_bridge {
 
@@ -725,32 +726,26 @@ rust::Vec<uint8_t> BridgeSession::export_torrent_bytes(int64_t handle_id) const 
         throw std::runtime_error("torrent metadata is not yet available (BEP 9 pending)");
     }
 
-    lt::create_torrent ct(*ti);
+    lt::add_torrent_params atp;
+    atp.ti = std::const_pointer_cast<lt::torrent_info>(ti);
 
-    // Preserve any trackers or web seeds attached via the magnet URI in addition
-    // to those already inside torrent_info.
     std::set<std::string> seen_trackers;
-    for (const auto& tr : ti->trackers()) {
-        seen_trackers.insert(tr.url);
-    }
     for (const auto& tr : h.trackers()) {
         if (!tr.url.empty() && seen_trackers.insert(tr.url).second) {
-            ct.add_tracker(tr.url, tr.tier);
+            atp.trackers.push_back(tr.url);
+            atp.tracker_tiers.push_back(tr.tier);
         }
     }
 
     std::set<std::string> seen_seeds;
-    for (const auto& ws : ti->web_seeds()) {
-        seen_seeds.insert(ws.url);
-    }
     for (const auto& url : h.url_seeds()) {
         if (!url.empty() && seen_seeds.insert(url).second) {
-            ct.add_url_seed(url);
+            atp.url_seeds.push_back(url);
         }
     }
 
-    std::vector<char> encoded;
-    lt::bencode(std::back_inserter(encoded), ct.generate());
+    std::vector<char> encoded =
+        lt::write_torrent_file_buf(atp, lt::write_flags::allow_missing_piece_layer);
 
     rust::Vec<uint8_t> out;
     out.reserve(encoded.size());
