@@ -88,14 +88,15 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Static Landing Page:** https://${OWNER_LOWER}.github.io/${{ github.event.repository.name }}/" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Catalog Mirror URL:** ${MIRROR_BASE}" >> "$GITHUB_STEP_SUMMARY"
-          python3 -c '
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
-          r = json.load(open("/tmp/publish_receipt.json"))
-          print(f"- **Sequence:** `#{r[\"sequence\"]}`")
-          print(f"- **Indexed Works:** `{r[\"total_documents\"]}` (`{r[\"chunk_count\"]}` chunks)")
-          print(f"- **PKARR Public Key:** `{r[\"pkarr_uri\"]}`")
-          print(f"- **1-Click Invite URI:** `{r[\"invite_uri\"]}`")
-          ' >> "$GITHUB_STEP_SUMMARY"
+          with open("/tmp/publish_receipt.json", encoding="utf-8") as fh:
+              r = json.load(fh)
+          print(f"- **Sequence:** `#{r['sequence']}`")
+          print(f"- **Indexed Works:** `{r['total_documents']}` (`{r['chunk_count']}` chunks)")
+          print(f"- **PKARR Public Key:** `{r['pkarr_uri']}`")
+          print(f"- **1-Click Invite URI:** `{r['invite_uri']}`")
+          PY
 
       - name: Deploy static site to gh-pages branch
         run: |
