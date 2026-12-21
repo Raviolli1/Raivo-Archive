@@ -34,13 +34,17 @@ use sha2::{Digest, Sha256};
 use tantivy_p2p_vfs::{
     normalize_language_code, searcher::sort_facet_buckets, CatalogDocument, ChunkedVfsDirectory,
     HttpChunkFetcher, LocalChunkFetcher, MultiShardSearcher, OfflineSqliteSearcher, SearchQuery,
-    ShardIndexManifest, TelemetrySnapshot,
+    SearchSort, ShardIndexManifest, TelemetrySnapshot,
 };
 use tracing::{info, warn};
 
 use crate::config::{normalize_ui_locale, ReaderSettings};
-use crate::epub::{parse_epub_file, ParsedEpubBook};
+use crate::epub::ParsedEpubBook;
 use crate::error::ReaderCoreError;
+use crate::formats::{
+    inspect_cbz_file, normalize_format_hint, parse_fb2_bytes, parse_readable_book_file,
+    read_cbz_page_file, ComicPagePayload, ParsedComicBook,
+};
 use crate::nostr::{
     builtin_nostr_relay_presets, discover_nostr_community_curators, make_nostr_relay_subscription,
     probe_nostr_relay, publish_book_to_nostr_nip35, publish_curator_to_nostr_directory,
@@ -48,9 +52,9 @@ use crate::nostr::{
     NostrPublishReport, NostrRelayPreset, NostrRelayStore, NostrRelaySubscription,
 };
 use crate::opds::{
-    builtin_opds_presets, make_opds_subscription, merge_multi_source_hits, probe_opds_catalog,
-    resolve_opds_acquisition_url, search_opds_catalog, OpdsCatalogPreset, OpdsCatalogStore,
-    OpdsCatalogView,
+    builtin_opds_presets, make_opds_subscription, merge_multi_source_hits_sorted,
+    probe_opds_catalog, resolve_opds_acquisition_url, search_opds_catalog, OpdsCatalogPreset,
+    OpdsCatalogStore, OpdsCatalogView,
 };
 use crate::seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
 use crate::wifi_sync::{WifiSyncServer, WifiSyncStatus};
@@ -154,6 +158,14 @@ pub struct ReaderSearchRequest {
     pub is_stem: Option<bool>,
     pub year_min: Option<i64>,
     pub year_max: Option<i64>,
+    #[serde(default)]
+    pub min_filesize: Option<u64>,
+    #[serde(default)]
+    pub max_filesize: Option<u64>,
+    #[serde(default)]
+    pub sort_by: SearchSort,
+    #[serde(default)]
+    pub p2p_only: Option<bool>,
     /// Optional alias filter to restrict search to one subscribed curator, OPDS library, or Nostr relay.
     pub curator_alias: Option<String>,
     #[serde(default = "default_limit")]
@@ -1241,8 +1253,12 @@ impl ReaderEngine {
             is_stem: req.is_stem,
             year_min: req.year_min,
             year_max: req.year_max,
+            min_filesize: req.min_filesize,
+            max_filesize: req.max_filesize,
+            sort_by: req.sort_by,
+            p2p_only: req.p2p_only,
             limit: req.limit.clamp(1, 200),
-            offset: req.offset,
+            offset: req.offset.min(2_000),
         };
 
         let subs = self.subscriptions.lock().unwrap().subscriptions.clone();
@@ -1292,19 +1308,23 @@ impl ReaderEngine {
         }
 
         // Collect enabled external OPDS 1.2 / 2.0 catalogs matching the optional source filter
-        let enabled_opds: Vec<_> = self
-            .opds_catalogs
-            .lock()
-            .unwrap()
-            .catalogs
-            .iter()
-            .filter(|c| c.enabled)
-            .filter(|c| match req.curator_alias.as_deref() {
-                Some(only) if !only.is_empty() => c.alias == only || c.id == only,
-                _ => true,
-            })
-            .cloned()
-            .collect();
+        // (skipped when `p2p_only` is active, since OPDS feeds carry HTTP links rather than P2P swarms)
+        let enabled_opds: Vec<_> = if query.p2p_only == Some(true) {
+            Vec::new()
+        } else {
+            self.opds_catalogs
+                .lock()
+                .unwrap()
+                .catalogs
+                .iter()
+                .filter(|c| c.enabled)
+                .filter(|c| match req.curator_alias.as_deref() {
+                    Some(only) if !only.is_empty() => c.alias == only || c.id == only,
+                    _ => true,
+                })
+                .cloned()
+                .collect()
+        };
 
         // Collect enabled Nostr relays with NIP-35 search active matching the optional source filter
         let enabled_nostr: Vec<_> = self
@@ -1327,6 +1347,7 @@ impl ReaderEngine {
 
         let mut combined_hits: Vec<FederatedSearchHit> = Vec::new();
         let mut total_candidates = 0usize;
+        let mut curator_has_more = false;
         let mut sources_queried = 0usize;
         let mut telemetry = TelemetrySnapshot::default();
         let mut combined_lang_facets: HashMap<String, u64> = HashMap::new();
@@ -1335,10 +1356,11 @@ impl ReaderEngine {
         if fed.curator_count() > 0 {
             let mut curator_query = query.clone();
             curator_query.offset = 0;
-            curator_query.limit = (query.limit + query.offset).saturating_mul(2).min(200);
+            curator_query.limit = (query.limit + query.offset + 1).saturating_mul(2).min(500);
             let resp = fed.search(&curator_query)?;
             sources_queried += resp.curators_queried;
             total_candidates += resp.total_candidates_matched;
+            curator_has_more = resp.has_more;
             telemetry = resp.telemetry;
             for bucket in resp.language_facets {
                 *combined_lang_facets.entry(bucket.value).or_insert(0) += bucket.count;
@@ -1499,11 +1521,24 @@ impl ReaderEngine {
         }
 
         if sources_queried > 0 {
-            let merged = merge_multi_source_hits(combined_hits, query.limit, query.offset);
+            let (merged, total_unique) = merge_multi_source_hits_sorted(
+                combined_hits,
+                query.sort_by,
+                query.limit,
+                query.offset,
+            );
+            let effective_total = if curator_has_more {
+                total_candidates.max(total_unique)
+            } else {
+                total_unique
+            };
+            let has_more = total_unique > query.offset + query.limit
+                || (curator_has_more && effective_total > query.offset + query.limit);
             return Ok(FederatedSearchResponse {
                 hits: merged,
                 curators_queried: sources_queried,
-                total_candidates_matched: total_candidates,
+                total_candidates_matched: effective_total,
+                has_more,
                 telemetry,
                 language_facets: sort_facet_buckets(combined_lang_facets, 64),
                 format_facets: sort_facet_buckets(combined_fmt_facets, 32),
@@ -1519,6 +1554,7 @@ impl ReaderEngine {
                 let language_facets = resp.language_facets;
                 let format_facets = resp.format_facets;
                 let total_matched = resp.total_candidates_matched;
+                let has_more = resp.has_more;
                 let converted: Vec<FederatedSearchHit> = resp
                     .hits
                     .into_iter()
@@ -1540,6 +1576,7 @@ impl ReaderEngine {
                     hits: converted,
                     curators_queried: 1,
                     total_candidates_matched: total_matched,
+                    has_more,
                     telemetry: TelemetrySnapshot::default(),
                     language_facets,
                     format_facets,
@@ -1551,6 +1588,7 @@ impl ReaderEngine {
             hits: Vec::new(),
             curators_queried: 0,
             total_candidates_matched: 0,
+            has_more: false,
             telemetry: TelemetrySnapshot::default(),
             language_facets: Vec::new(),
             format_facets: Vec::new(),
@@ -2351,7 +2389,8 @@ impl ReaderEngine {
         Ok(bytes)
     }
 
-    /// Imports a local `.epub` or `.pdf` file directly into the rolling cache & Hot v2 seeder.
+    /// Imports a local book file (`.epub`, `.pdf`, `.fb2`, `.fb2.zip`, `.cbz`, `.cbr`,
+    /// `.djvu`, `.mobi`, `.azw3`, `.txt`) directly into the rolling cache & Hot v2 seeder.
     pub fn import_local_book(
         &self,
         source_path: &Path,
@@ -2361,14 +2400,23 @@ impl ReaderEngine {
         year: Option<i64>,
     ) -> Result<CachedBookEntry, ReaderCoreError> {
         let bytes = fs::read(source_path)?;
-        let ext = source_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("bin")
-            .to_ascii_lowercase();
+        let ext = normalize_format_hint("", source_path);
 
         let (resolved_title, resolved_author, resolved_lang) = if ext == "epub" {
             match crate::epub::parse_epub_bytes(&bytes) {
+                Ok(parsed) => (
+                    title.unwrap_or(parsed.title),
+                    author.or(parsed.author),
+                    language.or(parsed.language),
+                ),
+                Err(_) => (
+                    title.unwrap_or_else(|| fallback_title_from_path(source_path)),
+                    author,
+                    language,
+                ),
+            }
+        } else if ext == "fb2" {
+            match parse_fb2_bytes(&bytes) {
                 Ok(parsed) => (
                     title.unwrap_or(parsed.title),
                     author.or(parsed.author),
@@ -2435,10 +2483,47 @@ impl ReaderEngine {
         Ok(removed)
     }
 
-    /// Opens a locally cached `.epub` book in the built-in native EPUB reader.
-    pub fn open_epub_book(&self, file_sha256: &str) -> Result<ParsedEpubBook, ReaderCoreError> {
+    /// Opens a locally cached reflowable book (`.epub`, `.fb2`, `.fb2.zip`, `.txt`, `.md`)
+    /// in the built-in native chapter reader.
+    pub fn open_readable_book(&self, file_sha256: &str) -> Result<ParsedEpubBook, ReaderCoreError> {
         let entry = self.cache.lock().unwrap().touch(file_sha256)?;
-        parse_epub_file(&entry.file_path)
+        parse_readable_book_file(&entry.file_path, &entry.format, &entry.title)
+    }
+
+    /// Backward-compatible alias for [`Self::open_readable_book`].
+    pub fn open_epub_book(&self, file_sha256: &str) -> Result<ParsedEpubBook, ReaderCoreError> {
+        self.open_readable_book(file_sha256)
+    }
+
+    /// Inspects a locally cached `.cbz` comic/manga/scanned-book archive and returns its
+    /// naturally ordered list of image pages.
+    pub fn inspect_cbz_book(&self, file_sha256: &str) -> Result<ParsedComicBook, ReaderCoreError> {
+        let entry = self.cache.lock().unwrap().touch(file_sha256)?;
+        inspect_cbz_file(&entry.file_path, &entry.title)
+    }
+
+    /// Extracts a single `0`-indexed page from a locally cached `.cbz` archive as Base64.
+    pub fn read_cbz_page_base64(
+        &self,
+        file_sha256: &str,
+        page_index: usize,
+    ) -> Result<ComicPagePayload, ReaderCoreError> {
+        let entry = self.cache.lock().unwrap().touch(file_sha256)?;
+        read_cbz_page_file(&entry.file_path, page_index)
+    }
+
+    /// Touches and returns the verified local filesystem path of a cached book so the desktop
+    /// shell can launch external binary formats (`.djvu`, `.mobi`, `.azw3`, `.cbr`, etc.)
+    /// in the user's preferred native system viewer.
+    pub fn book_file_path(&self, file_sha256: &str) -> Result<PathBuf, ReaderCoreError> {
+        let entry = self.cache.lock().unwrap().touch(file_sha256)?;
+        if !entry.file_path.is_file() {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "local book file '{}' is missing from disk",
+                entry.file_path.display()
+            )));
+        }
+        Ok(entry.file_path)
     }
 
     /// Returns Base64-encoded bytes of a locally cached `.pdf` for the built-in PDF.js canvas reader.
@@ -2675,7 +2760,10 @@ fn sanitize_shard_slug(alias: &str) -> String {
 
 fn infer_format_from_swarm_name(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    for ext in ["epub", "pdf", "djvu", "mobi", "azw3", "cbz", "cbr", "zip", "tar"] {
+    if lower.ends_with(".fb2.zip") {
+        return "fb2".to_owned();
+    }
+    for ext in ["epub", "pdf", "fb2", "djvu", "mobi", "azw3", "cbz", "cbr", "txt", "zip", "tar"] {
         if lower.ends_with(&format!(".{ext}")) {
             return ext.to_owned();
         }
@@ -2967,10 +3055,41 @@ fn validate_book_magic_header(
             "open-access URL '{url}' did not return a valid PDF document"
         )));
     }
-    if fmt == "epub" && !bytes.starts_with(b"PK\x03\x04") {
+    if (fmt == "epub" || fmt == "cbz") && !bytes.starts_with(b"PK\x03\x04") {
         return Err(ReaderCoreError::DownloadFailed(format!(
-            "open-access URL '{url}' did not return a valid EPUB archive"
+            "open-access URL '{url}' did not return a valid {} archive",
+            fmt.to_uppercase()
         )));
+    }
+    if fmt == "djvu" && !bytes.starts_with(b"AT&TFORM") {
+        return Err(ReaderCoreError::DownloadFailed(format!(
+            "open-access URL '{url}' did not return a valid DjVu document"
+        )));
+    }
+    if fmt == "cbr" && !bytes.starts_with(b"Rar!") {
+        return Err(ReaderCoreError::DownloadFailed(format!(
+            "open-access URL '{url}' did not return a valid CBR (RAR) archive"
+        )));
+    }
+    if (fmt == "fb2" || fmt == "fb2.zip") && !bytes.starts_with(b"PK\x03\x04") {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+        if !head.contains("<fictionbook") && !head.contains("<?xml") {
+            return Err(ReaderCoreError::DownloadFailed(format!(
+                "open-access URL '{url}' did not return a valid FictionBook (.fb2) document"
+            )));
+        }
+    }
+    if (fmt == "mobi" || fmt == "azw3") && bytes.len() >= 68 {
+        let ident = &bytes[60..68];
+        if ident != b"BOOKMOBI" && ident != b"TEXtREAd" {
+            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(128)]).to_ascii_lowercase();
+            if head.contains("<html") || head.contains("<!doctype html") {
+                return Err(ReaderCoreError::DownloadFailed(format!(
+                    "open-access URL '{url}' returned an HTML page instead of a {} ebook",
+                    fmt.to_uppercase()
+                )));
+            }
+        }
     }
     Ok(())
 }

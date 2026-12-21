@@ -3,6 +3,7 @@
 //! multilingual query parsing with automatic typo-tolerant fallback, and zero-allocation
 //! dynamic language/format facet aggregation.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -14,14 +15,14 @@ use tantivy::query::{
 };
 use tantivy::schema::{IndexRecordOption, Value};
 use tantivy::{
-    DocId, Index, IndexReader, ReloadPolicy, Score, SegmentOrdinal, SegmentReader,
+    DocAddress, DocId, Index, IndexReader, ReloadPolicy, Score, SegmentOrdinal, SegmentReader,
     TantivyDocument, Term,
 };
 use thiserror::Error;
 
 use crate::schema::{
-    CatalogDocument, CatalogSchema, FacetBucket, SearchHit, SearchQuery, SearchResponse,
-    TelemetrySnapshot,
+    compare_catalog_docs, CatalogDocument, CatalogSchema, FacetBucket, SearchHit, SearchQuery,
+    SearchResponse, SearchSort, TelemetrySnapshot,
 };
 use crate::tokenizer::{
     contains_cjk, language_code_variants, normalize_language_code, register_multilingual_tokenizer,
@@ -291,7 +292,15 @@ impl MultiShardSearcher {
         fuzzy_fallback: bool,
     ) -> Result<SearchResponse, SearchError> {
         let limit = q.effective_limit();
-        let per_shard_fetch = (limit + q.offset).saturating_mul(2).max(50);
+        let offset = q.effective_offset();
+        let need = offset + limit + 1;
+        let base_fetch = need.saturating_mul(2).max(50);
+        let p2p_only = q.p2p_only == Some(true);
+        let per_shard_fetch = if p2p_only {
+            base_fetch.saturating_mul(3).max(200)
+        } else {
+            base_fetch
+        };
 
         let has_lang_filter = q
             .language
@@ -302,6 +311,7 @@ impl MultiShardSearcher {
         // Track best hit per `work_cluster_id`: newer delta supersedes older base/delta.
         let mut merged: HashMap<String, (usize, SearchHit)> = HashMap::new();
         let mut total_candidates = 0usize;
+        let mut any_shard_truncated = false;
         let mut combined_lang_facets: HashMap<String, u64> = HashMap::new();
         let mut combined_fmt_facets: HashMap<String, u64> = HashMap::new();
 
@@ -316,13 +326,18 @@ impl MultiShardSearcher {
                 collect_format: !has_fmt_filter,
             };
 
-            let (top_docs, primary_facets) = searcher.search(
-                &tantivy_query,
-                &(
-                    TopDocs::with_limit(per_shard_fetch).order_by_score(),
-                    primary_facets_collector,
-                ),
+            let (top_docs, primary_facets) = collect_shard_top_docs_and_facets(
+                &searcher,
+                &*tantivy_query,
+                q.sort_by,
+                per_shard_fetch,
+                primary_facets_collector,
             )?;
+            if top_docs.len() >= per_shard_fetch
+                && (primary_facets.matched_docs as usize) > per_shard_fetch
+            {
+                any_shard_truncated = true;
+            }
             total_candidates += primary_facets.matched_docs as usize;
 
             for (lang, cnt) in primary_facets.languages {
@@ -357,6 +372,10 @@ impl MultiShardSearcher {
             for (bm25_score, doc_addr) in top_docs {
                 let retrieved: TantivyDocument = searcher.doc(doc_addr)?;
                 let doc = self.extract_doc(&retrieved);
+
+                if p2p_only && !doc.has_p2p_swarm() {
+                    continue;
+                }
 
                 // If a newer shard tombstoned this work or file hash, skip older shard entry!
                 let is_tombstoned_by_newer = self.shards.iter().any(|later| {
@@ -408,22 +427,22 @@ impl MultiShardSearcher {
         }
 
         let mut ranked: Vec<SearchHit> = merged.into_values().map(|(_, hit)| hit).collect();
-        ranked.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id))
-        });
+        ranked.sort_by(|a, b| compare_catalog_docs(&a.doc, a.score, &b.doc, b.score, q.sort_by));
 
-        let hits = ranked
-            .into_iter()
-            .skip(q.offset)
-            .take(limit)
-            .collect();
+        let effective_total = if !any_shard_truncated || p2p_only {
+            ranked.len()
+        } else {
+            total_candidates.max(ranked.len())
+        };
+        let has_more = ranked.len() > offset + limit
+            || (any_shard_truncated && !p2p_only && total_candidates > offset + limit);
+
+        let hits = ranked.into_iter().skip(offset).take(limit).collect();
 
         Ok(SearchResponse {
             hits,
-            total_candidates_matched: total_candidates,
+            total_candidates_matched: effective_total,
+            has_more,
             telemetry: self.combined_telemetry(),
             language_facets: sort_facet_buckets(combined_lang_facets, 64),
             format_facets: sort_facet_buckets(combined_fmt_facets, 32),
@@ -478,9 +497,14 @@ impl MultiShardSearcher {
         }
 
         if let Some(ref isbn) = q.isbn13 {
-            let cleaned = isbn.trim();
+            let digits: String = isbn.chars().filter(char::is_ascii_digit).collect();
+            let cleaned = if digits.len() == 13 {
+                digits
+            } else {
+                isbn.trim().to_owned()
+            };
             if !cleaned.is_empty() {
-                let term = Term::from_field_text(self.fields.isbn13, cleaned);
+                let term = Term::from_field_text(self.fields.isbn13, &cleaned);
                 clauses.push((
                     Occur::Must,
                     Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
@@ -549,6 +573,17 @@ impl MultiShardSearcher {
             let upper = q
                 .year_max
                 .map(|y| std::ops::Bound::Included(Term::from_field_i64(self.fields.year, y)))
+                .unwrap_or(std::ops::Bound::Unbounded);
+            clauses.push((Occur::Must, Box::new(RangeQuery::new(lower, upper))));
+        }
+        if q.min_filesize.is_some() || q.max_filesize.is_some() {
+            let lower = q
+                .min_filesize
+                .map(|sz| std::ops::Bound::Included(Term::from_field_u64(self.fields.filesize, sz)))
+                .unwrap_or(std::ops::Bound::Unbounded);
+            let upper = q
+                .max_filesize
+                .map(|sz| std::ops::Bound::Included(Term::from_field_u64(self.fields.filesize, sz)))
                 .unwrap_or(std::ops::Bound::Unbounded);
             clauses.push((Occur::Must, Box::new(RangeQuery::new(lower, upper))));
         }
@@ -656,3 +691,116 @@ impl MultiShardSearcher {
         }
     }
 }
+
+fn collect_shard_top_docs_and_facets(
+    searcher: &tantivy::Searcher,
+    query: &dyn Query,
+    sort_by: SearchSort,
+    limit: usize,
+    facets_collector: FastFacetCollector,
+) -> Result<(Vec<(Score, DocAddress)>, ShardFacetTotals), SearchError> {
+    match sort_by {
+        SearchSort::Relevance => {
+            let (top_docs, facets) = searcher.search(
+                query,
+                &(TopDocs::with_limit(limit).order_by_score(), facets_collector),
+            )?;
+            Ok((top_docs, facets))
+        }
+        SearchSort::YearDesc => {
+            let collector = TopDocs::with_limit(limit).tweak_score(
+                move |segment_reader: &SegmentReader| {
+                    let col = segment_reader.fast_fields().i64("year").ok();
+                    move |doc: DocId, score: Score| -> (u8, i64, Score) {
+                        match col.as_ref().and_then(|c| c.first(doc)) {
+                            Some(y) => (1u8, y, score),
+                            None => (0u8, i64::MIN, score),
+                        }
+                    }
+                },
+            );
+            let (rows, facets) = searcher.search(query, &(collector, facets_collector))?;
+            let top_docs = rows
+                .into_iter()
+                .map(|((_, _, score), addr)| (score, addr))
+                .collect();
+            Ok((top_docs, facets))
+        }
+        SearchSort::YearAsc => {
+            let collector = TopDocs::with_limit(limit).tweak_score(
+                move |segment_reader: &SegmentReader| {
+                    let col = segment_reader.fast_fields().i64("year").ok();
+                    move |doc: DocId, score: Score| -> (u8, Reverse<i64>, Score) {
+                        match col.as_ref().and_then(|c| c.first(doc)) {
+                            Some(y) => (1u8, Reverse(y), score),
+                            None => (0u8, Reverse(i64::MAX), score),
+                        }
+                    }
+                },
+            );
+            let (rows, facets) = searcher.search(query, &(collector, facets_collector))?;
+            let top_docs = rows
+                .into_iter()
+                .map(|((_, _, score), addr)| (score, addr))
+                .collect();
+            Ok((top_docs, facets))
+        }
+        SearchSort::SizeAsc => {
+            let collector = TopDocs::with_limit(limit).tweak_score(
+                move |segment_reader: &SegmentReader| {
+                    let col = segment_reader.fast_fields().u64("filesize").ok();
+                    move |doc: DocId, score: Score| -> (u8, Reverse<u64>, Score) {
+                        match col.as_ref().and_then(|c| c.first(doc)) {
+                            Some(sz) if sz > 0 => (1u8, Reverse(sz), score),
+                            _ => (0u8, Reverse(u64::MAX), score),
+                        }
+                    }
+                },
+            );
+            let (rows, facets) = searcher.search(query, &(collector, facets_collector))?;
+            let top_docs = rows
+                .into_iter()
+                .map(|((_, _, score), addr)| (score, addr))
+                .collect();
+            Ok((top_docs, facets))
+        }
+        SearchSort::SizeDesc => {
+            let collector = TopDocs::with_limit(limit).tweak_score(
+                move |segment_reader: &SegmentReader| {
+                    let col = segment_reader.fast_fields().u64("filesize").ok();
+                    move |doc: DocId, score: Score| -> (u8, u64, Score) {
+                        match col.as_ref().and_then(|c| c.first(doc)) {
+                            Some(sz) if sz > 0 => (1u8, sz, score),
+                            _ => (0u8, 0u64, score),
+                        }
+                    }
+                },
+            );
+            let (rows, facets) = searcher.search(query, &(collector, facets_collector))?;
+            let top_docs = rows
+                .into_iter()
+                .map(|((_, _, score), addr)| (score, addr))
+                .collect();
+            Ok((top_docs, facets))
+        }
+        SearchSort::DemandDesc => {
+            let collector = TopDocs::with_limit(limit).tweak_score(
+                move |segment_reader: &SegmentReader| {
+                    let col = segment_reader.fast_fields().f64("demand_score").ok();
+                    move |doc: DocId, score: Score| -> (f64, Score) {
+                        let d = col.as_ref().and_then(|c| c.first(doc)).unwrap_or(0.0);
+                        let safe = if d.is_finite() { d } else { 0.0 };
+                        (safe, score)
+                    }
+                },
+            );
+            let (rows, facets) = searcher.search(query, &(collector, facets_collector))?;
+            let top_docs = rows
+                .into_iter()
+                .map(|((_, score), addr)| (score, addr))
+                .collect();
+            Ok((top_docs, facets))
+        }
+    }
+}
+

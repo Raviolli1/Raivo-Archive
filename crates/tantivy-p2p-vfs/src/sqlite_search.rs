@@ -9,7 +9,8 @@ use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags
 use thiserror::Error;
 
 use crate::schema::{
-    CatalogDocument, FacetBucket, SearchHit, SearchQuery, SearchResponse, TelemetrySnapshot,
+    compare_catalog_docs, CatalogDocument, FacetBucket, SearchHit, SearchQuery, SearchResponse,
+    SearchSort, TelemetrySnapshot,
 };
 use crate::searcher::sort_facet_buckets;
 use crate::tokenizer::{language_code_variants, normalize_language_code, tokenize_multilingual};
@@ -36,6 +37,7 @@ impl OfflineSqliteSearcher {
 
     pub fn search(&self, q: &SearchQuery) -> Result<SearchResponse, SqliteSearchError> {
         let limit = q.effective_limit();
+        let offset = q.effective_offset();
         let (base_from, where_sql, mut params, use_fts) = build_sqlite_filter_clause(q, true, true);
 
         // FTS5 `bm25(catalog_fts, 3.0, 2.0, 1.0, 1.0)` returns more-negative scores for better matches.
@@ -46,7 +48,15 @@ impl OfflineSqliteSearcher {
         } else {
             "d.demand_score"
         };
-        let fetch_limit = (limit + q.offset).saturating_mul(2).max(50);
+        let order_sql = match q.sort_by {
+            SearchSort::Relevance => "raw_score DESC, d.work_cluster_id ASC",
+            SearchSort::YearDesc => "(d.year IS NULL) ASC, d.year DESC, raw_score DESC, d.work_cluster_id ASC",
+            SearchSort::YearAsc => "(d.year IS NULL) ASC, d.year ASC, raw_score DESC, d.work_cluster_id ASC",
+            SearchSort::SizeAsc => "(d.filesize <= 0) ASC, d.filesize ASC, raw_score DESC, d.work_cluster_id ASC",
+            SearchSort::SizeDesc => "d.filesize DESC, raw_score DESC, d.work_cluster_id ASC",
+            SearchSort::DemandDesc => "d.demand_score DESC, raw_score DESC, d.work_cluster_id ASC",
+        };
+        let fetch_limit = (limit + offset + 1).saturating_mul(2).max(50);
 
         let sql = format!(
             "SELECT
@@ -57,7 +67,7 @@ impl OfflineSqliteSearcher {
                 d.collection_name, d.oa_pdf_url, d.retrieval_json
              {base_from}
              {where_sql}
-             ORDER BY raw_score DESC, d.work_cluster_id ASC
+             ORDER BY {order_sql}
              LIMIT ?"
         );
         params.push(SqlValue::Integer(fetch_limit as i64));
@@ -102,21 +112,18 @@ impl OfflineSqliteSearcher {
         for r in rows {
             hits.push(r?);
         }
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id))
-        });
+        hits.sort_by(|a, b| compare_catalog_docs(&a.doc, a.score, &b.doc, b.score, q.sort_by));
 
         let total_candidates_matched = self.count_matches(q).unwrap_or(hits.len());
         let language_facets = self.query_language_facets(q).unwrap_or_default();
         let format_facets = self.query_format_facets(q).unwrap_or_default();
 
-        let paged_hits = hits.into_iter().skip(q.offset).take(limit).collect();
+        let has_more = total_candidates_matched > offset + limit || hits.len() > offset + limit;
+        let paged_hits = hits.into_iter().skip(offset).take(limit).collect();
         Ok(SearchResponse {
             hits: paged_hits,
             total_candidates_matched,
+            has_more,
             telemetry: TelemetrySnapshot::default(),
             language_facets,
             format_facets,
@@ -202,16 +209,21 @@ fn build_sqlite_filter_clause(
     };
 
     if let Some(ref isbn) = q.isbn13 {
-        let cleaned = isbn.trim();
+        let digits: String = isbn.chars().filter(char::is_ascii_digit).collect();
+        let cleaned = if digits.len() == 13 {
+            digits
+        } else {
+            isbn.trim().to_owned()
+        };
         if !cleaned.is_empty() {
             where_clauses.push("d.isbn13 = ?".to_string());
-            params.push(SqlValue::Text(cleaned.to_owned()));
+            params.push(SqlValue::Text(cleaned));
         }
     }
     if let Some(ref doi) = q.doi {
         let cleaned = doi.trim().to_ascii_lowercase();
         if !cleaned.is_empty() {
-            where_clauses.push("d.doi = ?".to_string());
+            where_clauses.push("LOWER(d.doi) = ?".to_string());
             params.push(SqlValue::Text(cleaned));
         }
     }
@@ -250,6 +262,20 @@ fn build_sqlite_filter_clause(
     if let Some(ymax) = q.year_max {
         where_clauses.push("d.year <= ?".to_string());
         params.push(SqlValue::Integer(ymax));
+    }
+    if let Some(min_sz) = q.min_filesize {
+        where_clauses.push("d.filesize >= ?".to_string());
+        params.push(SqlValue::Integer(min_sz.min(i64::MAX as u64) as i64));
+    }
+    if let Some(max_sz) = q.max_filesize {
+        where_clauses.push("d.filesize <= ?".to_string());
+        params.push(SqlValue::Integer(max_sz.min(i64::MAX as u64) as i64));
+    }
+    if q.p2p_only == Some(true) {
+        where_clauses.push(
+            "(COALESCE(TRIM(d.v2_infohash), '') != '' OR COALESCE(TRIM(d.v1_infohash), '') != '' OR COALESCE(TRIM(d.retrieval_json), '') != '')"
+                .to_string(),
+        );
     }
 
     let where_sql = if where_clauses.is_empty() {

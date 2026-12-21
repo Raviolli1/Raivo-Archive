@@ -508,4 +508,165 @@ mod tests {
         assert_eq!(s_es.language_facets.len(), 10);
         assert!(s_es.language_facets.iter().any(|f| f.value == "zh" && f.count == 1));
     }
+
+    #[test]
+    fn sorting_pagination_and_rich_filters_parity() {
+        use tantivy_p2p_vfs::SearchSort;
+
+        let tmp = tempdir().unwrap();
+        let make = |id: &str,
+                    title: &str,
+                    year: Option<i64>,
+                    filesize: u64,
+                    demand: f64,
+                    isbn13: Option<&str>,
+                    doi: Option<&str>,
+                    v2_ih: Option<&str>| CatalogDocument {
+            work_cluster_id: id.into(),
+            title: title.into(),
+            author: Some("Author Name".into()),
+            isbn13: isbn13.map(str::to_owned),
+            doi: doi.map(str::to_owned),
+            language: Some("en".into()),
+            format: "epub".into(),
+            year,
+            is_stem: true,
+            filesize,
+            demand_score: demand,
+            file_sha256: Some(format!("{id:0>64}")),
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: None,
+            v2_infohash: v2_ih.map(str::to_owned),
+            collection_name: None,
+            oa_pdf_url: Some("https://example.org/book.epub".into()),
+            retrieval_json: None,
+        };
+
+        let docs = vec![
+            make("w-1850", "Archive Volume Alpha", Some(1850), 200_000, 10.0, Some("9780140449136"), None, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+            make("w-1950", "Archive Volume Beta", Some(1950), 1_500_000, 95.0, None, Some("10.1000/beta.1950"), None),
+            make("w-2024", "Archive Volume Gamma", Some(2024), 5_000_000, 50.0, None, None, Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")),
+            make("w-1999", "Archive Volume Delta", Some(1999), 800_000, 200.0, None, None, Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")),
+            make("w-undated", "Archive Volume Undated", None, 0, 5.0, None, None, None),
+        ];
+
+        let tantivy_dir = tmp.path().join("sort_tantivy");
+        let compiled = compile_tantivy_shard(
+            &docs,
+            &tantivy_dir,
+            &ShardCompileOptions {
+                shard_id: "sort-test".into(),
+                build_torrent: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let vfs = ChunkedVfsDirectory::new(
+            compiled.manifest,
+            Arc::new(LocalChunkFetcher::new(&tantivy_dir)),
+            64,
+            None,
+        );
+        let tantivy = MultiShardSearcher::open(vfs, vec![]).unwrap();
+
+        let sqlite_dir = tmp.path().join("sort_sqlite");
+        let sqlite_bundle = build_offline_sqlite_bundle(&docs, &sqlite_dir, 3).unwrap();
+        let sqlite = OfflineSqliteSearcher::open(&sqlite_bundle.sqlite_path).unwrap();
+
+        // 1. YearDesc: 2024 -> 1999 -> 1950 -> 1850 -> undated last
+        let mut q = SearchQuery::text("Archive Volume");
+        q.sort_by = SearchSort::YearDesc;
+        let expected_yd = vec!["w-2024", "w-1999", "w-1950", "w-1850", "w-undated"];
+        assert_eq!(
+            tantivy.search(&q).unwrap().hits.iter().map(|h| h.doc.work_cluster_id.as_str()).collect::<Vec<_>>(),
+            expected_yd
+        );
+        assert_eq!(
+            sqlite.search(&q).unwrap().hits.iter().map(|h| h.doc.work_cluster_id.as_str()).collect::<Vec<_>>(),
+            expected_yd
+        );
+
+        // 2. YearAsc: 1850 -> 1950 -> 1999 -> 2024 -> undated STILL last!
+        q.sort_by = SearchSort::YearAsc;
+        let expected_ya = vec!["w-1850", "w-1950", "w-1999", "w-2024", "w-undated"];
+        assert_eq!(
+            tantivy.search(&q).unwrap().hits.iter().map(|h| h.doc.work_cluster_id.as_str()).collect::<Vec<_>>(),
+            expected_ya
+        );
+        assert_eq!(
+            sqlite.search(&q).unwrap().hits.iter().map(|h| h.doc.work_cluster_id.as_str()).collect::<Vec<_>>(),
+            expected_ya
+        );
+
+        // 3. SizeAsc: 200KB -> 800KB -> 1.5MB -> 5MB -> 0 (unknown) last
+        q.sort_by = SearchSort::SizeAsc;
+        let expected_sa = vec!["w-1850", "w-1999", "w-1950", "w-2024", "w-undated"];
+        assert_eq!(
+            tantivy.search(&q).unwrap().hits.iter().map(|h| h.doc.work_cluster_id.as_str()).collect::<Vec<_>>(),
+            expected_sa
+        );
+        assert_eq!(
+            sqlite.search(&q).unwrap().hits.iter().map(|h| h.doc.work_cluster_id.as_str()).collect::<Vec<_>>(),
+            expected_sa
+        );
+
+        // 4. SizeDesc & DemandDesc
+        q.sort_by = SearchSort::SizeDesc;
+        assert_eq!(tantivy.search(&q).unwrap().hits[0].doc.work_cluster_id, "w-2024");
+        assert_eq!(sqlite.search(&q).unwrap().hits[0].doc.work_cluster_id, "w-2024");
+
+        q.sort_by = SearchSort::DemandDesc;
+        assert_eq!(tantivy.search(&q).unwrap().hits[0].doc.work_cluster_id, "w-1999");
+        assert_eq!(sqlite.search(&q).unwrap().hits[0].doc.work_cluster_id, "w-1999");
+
+        // 5. Pagination (limit=2 across 3 pages) + has_more accuracy
+        let mut qp = SearchQuery::text("Archive Volume");
+        qp.sort_by = SearchSort::YearDesc;
+        qp.limit = 2;
+        qp.offset = 0;
+        let p1 = tantivy.search(&qp).unwrap();
+        assert_eq!(p1.hits.len(), 2);
+        assert!(p1.has_more);
+        assert_eq!(p1.total_candidates_matched, 5);
+
+        qp.offset = 2;
+        let p2 = tantivy.search(&qp).unwrap();
+        assert_eq!(p2.hits.len(), 2);
+        assert!(p2.has_more);
+
+        qp.offset = 4;
+        let p3 = tantivy.search(&qp).unwrap();
+        assert_eq!(p3.hits.len(), 1);
+        assert!(!p3.has_more);
+        assert_eq!(p3.hits[0].doc.work_cluster_id, "w-undated");
+
+        // 6. Filesize range filter (500KB..=2MB -> only w-1999 and w-1950)
+        let mut qsz = SearchQuery::text("");
+        qsz.min_filesize = Some(500_000);
+        qsz.max_filesize = Some(2_000_000);
+        assert_eq!(tantivy.search(&qsz).unwrap().hits.len(), 2);
+        assert_eq!(sqlite.search(&qsz).unwrap().hits.len(), 2);
+
+        // 7. Hyphenated ISBN-13 normalization & DOI case-insensitive match
+        let mut qisbn = SearchQuery::text("");
+        qisbn.isbn13 = Some("978-0-14-044913-6".into());
+        assert_eq!(tantivy.search(&qisbn).unwrap().hits[0].doc.work_cluster_id, "w-1850");
+        assert_eq!(sqlite.search(&qisbn).unwrap().hits[0].doc.work_cluster_id, "w-1850");
+
+        let mut qdoi = SearchQuery::text("");
+        qdoi.doi = Some("10.1000/BETA.1950".into());
+        assert_eq!(tantivy.search(&qdoi).unwrap().hits[0].doc.work_cluster_id, "w-1950");
+        assert_eq!(sqlite.search(&qdoi).unwrap().hits[0].doc.work_cluster_id, "w-1950");
+
+        // 8. P2P-only filter excludes HTTP-only works (w-1950 & w-undated)
+        let mut qp2p = SearchQuery::text("");
+        qp2p.p2p_only = Some(true);
+        let t_p2p = tantivy.search(&qp2p).unwrap();
+        let s_p2p = sqlite.search(&qp2p).unwrap();
+        assert_eq!(t_p2p.hits.len(), 3);
+        assert_eq!(s_p2p.hits.len(), 3);
+        assert!(t_p2p.hits.iter().all(|h| h.doc.has_p2p_swarm()));
+        assert!(s_p2p.hits.iter().all(|h| h.doc.has_p2p_swarm()));
+    }
 }

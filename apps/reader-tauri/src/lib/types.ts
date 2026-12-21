@@ -60,10 +60,19 @@ export interface FacetBucket {
   count: number;
 }
 
+export type SearchSort =
+  | 'relevance'
+  | 'year_desc'
+  | 'year_asc'
+  | 'size_asc'
+  | 'size_desc'
+  | 'demand_desc';
+
 export interface FederatedSearchResponse {
   hits: FederatedSearchHit[];
   curators_queried: number;
   total_candidates_matched: number;
+  has_more?: boolean;
   telemetry: TelemetrySnapshot;
   language_facets?: FacetBucket[];
   format_facets?: FacetBucket[];
@@ -78,6 +87,10 @@ export interface ReaderSearchRequest {
   is_stem: boolean | null;
   year_min: number | null;
   year_max: number | null;
+  min_filesize?: number | null;
+  max_filesize?: number | null;
+  sort_by?: SearchSort;
+  p2p_only?: boolean | null;
   curator_alias: string | null;
   limit: number;
   offset: number;
@@ -312,6 +325,26 @@ export interface ParsedEpubBook {
   language: string | null;
   chapters: EpubChapter[];
   total_words: number;
+}
+
+export interface ComicPageInfo {
+  index: number;
+  name: string;
+  mime_type: string;
+  size_bytes: number;
+}
+
+export interface ParsedComicBook {
+  title: string;
+  page_count: number;
+  pages: ComicPageInfo[];
+}
+
+export interface ComicPagePayload {
+  index: number;
+  name: string;
+  mime_type: string;
+  data_base64: string;
 }
 
 export interface ReadingProgress {

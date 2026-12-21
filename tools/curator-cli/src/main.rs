@@ -945,6 +945,7 @@ fn cmd_search_federated(
         year_max,
         limit,
         offset,
+        ..Default::default()
     };
     let resp = fed.search(&q)?;
     println!("{}", serde_json::to_string_pretty(&resp)?);

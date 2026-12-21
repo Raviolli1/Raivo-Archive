@@ -898,7 +898,7 @@ fn select_best_book_file(files: &[ParsedNip35File]) -> Option<ParsedNip35File> {
                 "pdf" => 1,
                 "djvu" => 2,
                 "mobi" | "azw3" => 3,
-                "fb2" | "cbz" | "cbr" | "lit" | "rtf" => 4,
+                "fb2" | "cbz" | "cbr" | "lit" | "rtf" | "txt" => 4,
                 _ => return None,
             };
             Some((rank, f.size, f))
@@ -1385,6 +1385,20 @@ fn matches_query_facets(doc: &CatalogDocument, event: &NostrEvent, query: &Searc
                 return false;
             }
         }
+    }
+
+    if let Some(min_sz) = query.min_filesize {
+        if doc.filesize < min_sz {
+            return false;
+        }
+    }
+    if let Some(max_sz) = query.max_filesize {
+        if doc.filesize > max_sz {
+            return false;
+        }
+    }
+    if query.p2p_only == Some(true) && !doc.has_p2p_swarm() {
+        return false;
     }
 
     let tokens: Vec<String> = query

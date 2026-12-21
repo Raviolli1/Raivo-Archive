@@ -442,11 +442,17 @@ fn parse_query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-fn mime_for_format(format: &str) -> &'static str {
-    match format.to_ascii_lowercase().as_str() {
+pub(crate) fn mime_for_format(format: &str) -> &'static str {
+    match format.trim().to_ascii_lowercase().as_str() {
         "epub" => "application/epub+zip",
         "pdf" => "application/pdf",
-        "txt" => "text/plain; charset=utf-8",
+        "fb2" | "fb2.zip" => "application/x-fictionbook+xml",
+        "djvu" => "image/vnd.djvu",
+        "cbz" => "application/vnd.comicbook+zip",
+        "cbr" => "application/vnd.comicbook-rar",
+        "mobi" => "application/x-mobipocket-ebook",
+        "azw3" => "application/vnd.amazon.ebook",
+        "txt" | "md" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }

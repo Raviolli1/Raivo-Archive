@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tantivy_p2p_vfs::{
-    searcher::sort_facet_buckets, CatalogDocument, FacetBucket, MultiShardSearcher, SearchQuery,
-    TelemetrySnapshot,
+    compare_catalog_docs, searcher::sort_facet_buckets, CatalogDocument, FacetBucket,
+    MultiShardSearcher, SearchQuery, SearchSort, TelemetrySnapshot,
 };
 
 use crate::bep44::BEP44_DEFAULT_SALT;
@@ -412,6 +412,8 @@ pub struct FederatedSearchResponse {
     pub hits: Vec<FederatedSearchHit>,
     pub curators_queried: usize,
     pub total_candidates_matched: usize,
+    #[serde(default)]
+    pub has_more: bool,
     pub telemetry: TelemetrySnapshot,
     #[serde(default)]
     pub language_facets: Vec<FacetBucket>,
@@ -466,12 +468,13 @@ impl FederatedCatalogSearcher {
     /// Queries every subscribed curator locally, deduplicates by normalized `file_sha256`
     /// (falling back to `work_cluster_id` when `file_sha256` is absent), preserves all
     /// `curators_vouching` and `sources`, aggregates dynamic language/format facet counts,
-    /// and lets higher `trust_priority` win metadata errata overrides.
+    /// honors `query.sort_by`, and lets higher `trust_priority` win metadata errata overrides.
     pub fn search(&self, query: &SearchQuery) -> Result<FederatedSearchResponse, ManifestError> {
         let limit = query.effective_limit();
+        let offset = query.effective_offset();
         let mut per_curator_query = query.clone();
         per_curator_query.offset = 0;
-        per_curator_query.limit = (limit + query.offset).saturating_mul(2).max(50);
+        per_curator_query.limit = (limit + offset + 1).saturating_mul(2).clamp(50, 500);
 
         struct MergedEntry {
             best_score: f64,
@@ -485,6 +488,7 @@ impl FederatedCatalogSearcher {
 
         let mut merged: HashMap<String, MergedEntry> = HashMap::new();
         let mut total_candidates = 0usize;
+        let mut any_curator_has_more = false;
         let mut combined_telemetry = TelemetrySnapshot::default();
         let mut combined_lang_facets: HashMap<String, u64> = HashMap::new();
         let mut combined_fmt_facets: HashMap<String, u64> = HashMap::new();
@@ -492,6 +496,9 @@ impl FederatedCatalogSearcher {
         for curator in &self.curators {
             let resp = curator.searcher.search(&per_curator_query)?;
             total_candidates += resp.total_candidates_matched;
+            if resp.has_more {
+                any_curator_has_more = true;
+            }
             add_telemetry(&mut combined_telemetry, &resp.telemetry);
             for bucket in resp.language_facets {
                 *combined_lang_facets.entry(bucket.value).or_insert(0) += bucket.count;
@@ -580,21 +587,31 @@ impl FederatedCatalogSearcher {
             })
             .collect();
 
-        hits.sort_by(|a, b| {
-            b.score
+        hits.sort_by(|a, b| match query.sort_by {
+            SearchSort::Relevance => b
+                .score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.curators_vouching.len().cmp(&a.curators_vouching.len()))
                 .then_with(|| b.primary_trust_priority.cmp(&a.primary_trust_priority))
-                .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id))
+                .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id)),
+            other => compare_catalog_docs(&a.doc, a.score, &b.doc, b.score, other)
+                .then_with(|| b.curators_vouching.len().cmp(&a.curators_vouching.len())),
         });
 
-        let paged = hits.into_iter().skip(query.offset).take(limit).collect();
+        let effective_total = if !any_curator_has_more {
+            hits.len()
+        } else {
+            total_candidates.max(hits.len())
+        };
+        let has_more = hits.len() > offset + limit || (any_curator_has_more && effective_total > offset + limit);
+        let paged = hits.into_iter().skip(offset).take(limit).collect();
 
         Ok(FederatedSearchResponse {
             hits: paged,
             curators_queried: self.curators.len(),
-            total_candidates_matched: total_candidates,
+            total_candidates_matched: effective_total,
+            has_more,
             telemetry: combined_telemetry,
             language_facets: sort_facet_buckets(combined_lang_facets, 64),
             format_facets: sort_facet_buckets(combined_fmt_facets, 32),

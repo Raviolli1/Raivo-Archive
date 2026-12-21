@@ -32,6 +32,91 @@ pub struct CatalogDocument {
     pub retrieval_json: Option<String>,
 }
 
+impl CatalogDocument {
+    /// Returns `true` when this work carries at least one decentralized BitTorrent P2P
+    /// transport (Hot v2 infohash, legacy v1 infohash, or cold container slice geometry).
+    pub fn has_p2p_swarm(&self) -> bool {
+        self.v2_infohash
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .v1_infohash
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .retrieval_json
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
+/// Sort mode supported across Tantivy VFS, offline SQLite FTS5, federated curator search,
+/// and multi-source (OPDS + Nostr) merging.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSort {
+    /// BM25 relevance score boosted by community demand (default).
+    #[default]
+    Relevance,
+    /// Publication year descending (newest first; undated works sort last).
+    YearDesc,
+    /// Publication year ascending (oldest first; undated works sort last).
+    YearAsc,
+    /// File size ascending (smallest known files first; unknown `0` size sorts last).
+    SizeAsc,
+    /// File size descending (largest files first).
+    SizeDesc,
+    /// Community demand / popularity score descending.
+    DemandDesc,
+}
+
+/// Compares two candidate catalog works according to `sort_by`, using `score` as primary
+/// key for [`SearchSort::Relevance`] and secondary tie-breaker for all other sort modes.
+pub fn compare_catalog_docs(
+    a: &CatalogDocument,
+    a_score: f64,
+    b: &CatalogDocument,
+    b_score: f64,
+    sort_by: SearchSort,
+) -> std::cmp::Ordering {
+    let score_desc = || {
+        b_score
+            .partial_cmp(&a_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+
+    let primary = match sort_by {
+        SearchSort::Relevance => score_desc(),
+        SearchSort::YearDesc => match (a.year, b.year) {
+            (Some(ya), Some(yb)) => yb.cmp(&ya),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        },
+        SearchSort::YearAsc => match (a.year, b.year) {
+            (Some(ya), Some(yb)) => ya.cmp(&yb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        },
+        SearchSort::SizeAsc => match (a.filesize > 0, b.filesize > 0) {
+            (true, true) => a.filesize.cmp(&b.filesize),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => std::cmp::Ordering::Equal,
+        },
+        SearchSort::SizeDesc => b.filesize.cmp(&a.filesize),
+        SearchSort::DemandDesc => b
+            .demand_score
+            .partial_cmp(&a.demand_score)
+            .unwrap_or(std::cmp::Ordering::Equal),
+    };
+
+    primary
+        .then_with(score_desc)
+        .then_with(|| a.work_cluster_id.cmp(&b.work_cluster_id))
+}
+
 /// Structured user search query supported identically by both Tantivy VFS and SQLite FTS5.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchQuery {
@@ -41,7 +126,7 @@ pub struct SearchQuery {
     pub isbn13: Option<String>,
     /// Optional exact lowercase DOI filter.
     pub doi: Option<String>,
-    /// Optional exact format filter (e.g. `"epub"`, `"pdf"`).
+    /// Optional exact format filter (e.g. `"epub"`, `"pdf"`, `"fb2"`, `"cbz"`).
     pub format: Option<String>,
     /// Optional language filter (e.g. `"en"`).
     pub language: Option<String>,
@@ -50,6 +135,17 @@ pub struct SearchQuery {
     pub year_max: Option<i64>,
     /// Optional STEM vs. prose filter.
     pub is_stem: Option<bool>,
+    /// Optional inclusive file size bounds in bytes.
+    #[serde(default)]
+    pub min_filesize: Option<u64>,
+    #[serde(default)]
+    pub max_filesize: Option<u64>,
+    /// Optional sort order (defaults to BM25 + demand relevance).
+    #[serde(default)]
+    pub sort_by: SearchSort,
+    /// When `Some(true)`, restrict results to works with BitTorrent P2P swarm metadata.
+    #[serde(default)]
+    pub p2p_only: Option<bool>,
     /// Maximum hits to return (default 20).
     pub limit: usize,
     /// Pagination offset (default 0).
@@ -71,6 +167,10 @@ impl SearchQuery {
         } else {
             self.limit.min(500)
         }
+    }
+
+    pub fn effective_offset(&self) -> usize {
+        self.offset.min(2_000)
     }
 }
 
@@ -107,6 +207,8 @@ pub struct FacetBucket {
 pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
     pub total_candidates_matched: usize,
+    #[serde(default)]
+    pub has_more: bool,
     pub telemetry: TelemetrySnapshot,
     #[serde(default)]
     pub language_facets: Vec<FacetBucket>,

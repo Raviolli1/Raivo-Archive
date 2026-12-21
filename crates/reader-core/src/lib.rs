@@ -14,6 +14,7 @@ pub mod config;
 pub mod engine;
 pub mod epub;
 pub mod error;
+pub mod formats;
 pub mod nostr;
 pub mod opds;
 pub mod seeder;
@@ -24,7 +25,7 @@ pub use config::{
     normalize_ui_locale, ReaderSettings, DEFAULT_ROLLING_CACHE_BYTES, DEFAULT_UI_LOCALE,
     DEFAULT_UPLOAD_LIMIT_KBPS,
 };
-pub use tantivy_p2p_vfs::FacetBucket;
+pub use tantivy_p2p_vfs::{FacetBucket, SearchSort};
 pub use engine::{
     AppStatusSnapshot, CuratorSyncStatus, CuratorSyncSummary, DownloadJob, DownloadRequest,
     DownloadState, PackImportReport, ReaderEngine, ReaderSearchRequest, StorageLocationUpdate,
@@ -35,6 +36,11 @@ pub use epub::{
     ParsedEpubBook,
 };
 pub use error::ReaderCoreError;
+pub use formats::{
+    inspect_cbz_bytes, inspect_cbz_file, normalize_format_hint, parse_fb2_bytes, parse_fb2_file,
+    parse_readable_book_file, parse_txt_bytes, parse_txt_file, read_cbz_page_bytes,
+    read_cbz_page_file, ComicPageInfo, ComicPagePayload, ParsedComicBook,
+};
 pub use manifest::WorkMirrorSource;
 pub use nostr::{
     builtin_nostr_relay_presets, discover_nostr_community_curators, parse_curator_directory_event,
@@ -44,8 +50,8 @@ pub use nostr::{
     NOSTR_TORRENT_KIND,
 };
 pub use opds::{
-    builtin_opds_presets, merge_multi_source_hits, OpdsCatalogPreset, OpdsCatalogStore,
-    OpdsCatalogSubscription, OpdsCatalogView,
+    builtin_opds_presets, merge_multi_source_hits, merge_multi_source_hits_sorted,
+    OpdsCatalogPreset, OpdsCatalogStore, OpdsCatalogSubscription, OpdsCatalogView,
 };
 pub use seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
 pub use updater::{

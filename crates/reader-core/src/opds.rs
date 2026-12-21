@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use manifest::{fetch_url_bytes_with_auth, FederatedSearchHit, WorkMirrorSource};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tantivy_p2p_vfs::{CatalogDocument, SearchQuery};
+use tantivy_p2p_vfs::{compare_catalog_docs, CatalogDocument, SearchQuery, SearchSort};
 
 use crate::error::ReaderCoreError;
 
@@ -766,13 +766,59 @@ fn parse_opds1_entries(base_url: &str, catalog_id: &str, xml: &str) -> Vec<OpdsP
     out
 }
 
+fn infer_opds_format_priority(mime: &str, lower_href: &str, preferred_format: &str) -> Option<(&'static str, u8)> {
+    let fmt = if mime.contains("epub") || lower_href.contains(".epub") {
+        "epub"
+    } else if mime.contains("pdf") || lower_href.ends_with(".pdf") {
+        "pdf"
+    } else if mime.contains("fictionbook")
+        || mime.contains("fb2")
+        || lower_href.ends_with(".fb2.zip")
+        || lower_href.ends_with(".fb2")
+    {
+        "fb2"
+    } else if mime.contains("comicbook+zip") || lower_href.ends_with(".cbz") {
+        "cbz"
+    } else if mime.contains("djvu") || lower_href.ends_with(".djvu") {
+        "djvu"
+    } else if mime.contains("amazon.ebook") || lower_href.ends_with(".azw3") {
+        "azw3"
+    } else if mime.contains("mobipocket") || lower_href.ends_with(".mobi") {
+        "mobi"
+    } else if mime.contains("comicbook-rar") || lower_href.ends_with(".cbr") {
+        "cbr"
+    } else if mime.starts_with("text/plain") || lower_href.ends_with(".txt") {
+        "txt"
+    } else {
+        return None;
+    };
+
+    let pref = preferred_format.trim().to_ascii_lowercase();
+    let prio = if !pref.is_empty() && fmt == pref {
+        0u8
+    } else {
+        match fmt {
+            "epub" => 1,
+            "pdf" => 2,
+            "fb2" => 3,
+            "cbz" => 4,
+            "djvu" => 5,
+            "azw3" => 6,
+            "mobi" => 7,
+            "cbr" => 8,
+            "txt" => 9,
+            _ => 10,
+        }
+    };
+    Some((fmt, prio))
+}
+
 fn pick_opds1_acquisition_link(
     base_url: &str,
     xml: &str,
     preferred_format: &str,
 ) -> Option<(String, String)> {
     let mut best: Option<(u8, String, String)> = None;
-    let want_pdf = preferred_format.eq_ignore_ascii_case("pdf");
 
     for link_tag in find_xml_tags(xml, "link") {
         let rel = extract_xml_attr(&link_tag, "rel")
@@ -790,11 +836,7 @@ fn pick_opds1_acquisition_link(
             .to_ascii_lowercase();
         let lower_href = href.to_ascii_lowercase();
 
-        let (fmt, mut prio) = if mime.contains("epub") || lower_href.contains(".epub") {
-            ("epub", if want_pdf { 3u8 } else { 0u8 })
-        } else if mime.contains("pdf") || lower_href.ends_with(".pdf") {
-            ("pdf", if want_pdf { 0u8 } else { 2u8 })
-        } else {
+        let Some((fmt, mut prio)) = infer_opds_format_priority(&mime, &lower_href, preferred_format) else {
             continue;
         };
 
@@ -858,7 +900,6 @@ fn pick_opds2_acquisition_link(
     links: &[serde_json::Value],
     preferred_format: &str,
 ) -> Option<(String, String)> {
-    let want_pdf = preferred_format.eq_ignore_ascii_case("pdf");
     let mut best: Option<(u8, String, String)> = None;
 
     for link in links {
@@ -885,11 +926,7 @@ fn pick_opds2_acquisition_link(
         let href = resolve_url(base_url, raw_href);
         let lower_href = href.to_ascii_lowercase();
 
-        let (fmt, prio) = if mime.contains("epub") || lower_href.contains(".epub") {
-            ("epub", if want_pdf { 2u8 } else { 0u8 })
-        } else if mime.contains("pdf") || lower_href.ends_with(".pdf") {
-            ("pdf", if want_pdf { 0u8 } else { 1u8 })
-        } else {
+        let Some((fmt, prio)) = infer_opds_format_priority(&mime, &lower_href, preferred_format) else {
             continue;
         };
 
@@ -1018,6 +1055,17 @@ pub fn merge_multi_source_hits(
     limit: usize,
     offset: usize,
 ) -> Vec<FederatedSearchHit> {
+    merge_multi_source_hits_sorted(hits, SearchSort::Relevance, limit, offset).0
+}
+
+/// Same as [`merge_multi_source_hits`] but orders merged works according to `sort_by`
+/// and returns `(paged_hits, total_unique_merged)`.
+pub fn merge_multi_source_hits_sorted(
+    hits: Vec<FederatedSearchHit>,
+    sort_by: SearchSort,
+    limit: usize,
+    offset: usize,
+) -> (Vec<FederatedSearchHit>, usize) {
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
     let mut merged: Vec<FederatedSearchHit> = Vec::new();
 
@@ -1102,16 +1150,21 @@ pub fn merge_multi_source_hits(
         hit.sources.sort_by_key(WorkMirrorSource::transport_rank);
     }
 
-    merged.sort_by(|a, b| {
-        b.score
+    merged.sort_by(|a, b| match sort_by {
+        SearchSort::Relevance => b
+            .score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.sources.len().cmp(&a.sources.len()))
             .then_with(|| b.primary_trust_priority.cmp(&a.primary_trust_priority))
-            .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id))
+            .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id)),
+        other => compare_catalog_docs(&a.doc, a.score, &b.doc, b.score, other)
+            .then_with(|| b.sources.len().cmp(&a.sources.len())),
     });
 
-    merged.into_iter().skip(offset).take(limit).collect()
+    let total_unique = merged.len();
+    let paged = merged.into_iter().skip(offset).take(limit).collect();
+    (paged, total_unique)
 }
 
 /// Computes canonical match keys used to deduplicate works across Raivo Curators, OPDS libraries,
@@ -1373,6 +1426,28 @@ fn matches_query_filters(
                 return false;
             }
         }
+    }
+    if let Some(ref doi) = query.doi {
+        let want = doi.trim().to_ascii_lowercase();
+        if !want.is_empty() {
+            let got = doc.doi.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+            if got != want {
+                return false;
+            }
+        }
+    }
+    if let Some(min_sz) = query.min_filesize {
+        if doc.filesize > 0 && doc.filesize < min_sz {
+            return false;
+        }
+    }
+    if let Some(max_sz) = query.max_filesize {
+        if doc.filesize > 0 && doc.filesize > max_sz {
+            return false;
+        }
+    }
+    if query.p2p_only == Some(true) && !doc.has_p2p_swarm() {
+        return false;
     }
     if check_text && !tokens.is_empty() {
         let hay = format!(

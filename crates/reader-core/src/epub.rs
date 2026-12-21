@@ -297,7 +297,7 @@ fn extract_attr_from_tag(tag: &str, attr_name: &str) -> Option<String> {
     None
 }
 
-fn extract_tag_text(xml: &str, tag_name: &str) -> Option<String> {
+pub(crate) fn extract_tag_text(xml: &str, tag_name: &str) -> Option<String> {
     let lower = xml.to_ascii_lowercase();
     let open = format!("<{}", tag_name.to_ascii_lowercase());
     let close = format!("</{}>", tag_name.to_ascii_lowercase());
@@ -435,7 +435,7 @@ fn sanitize_tag_attributes(tag: &str) -> String {
     result
 }
 
-fn strip_html_tags(s: &str) -> String {
+pub(crate) fn strip_html_tags(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
     for c in s.chars() {
@@ -452,11 +452,11 @@ fn strip_html_tags(s: &str) -> String {
     out
 }
 
-fn count_plain_words(html: &str) -> usize {
+pub(crate) fn count_plain_words(html: &str) -> usize {
     strip_html_tags(html).split_whitespace().count()
 }
 
-fn decode_xml_entities(s: &str) -> String {
+pub(crate) fn decode_xml_entities(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -516,7 +516,7 @@ pub fn build_minimal_epub_bytes(
     build_store_zip(&files)
 }
 
-fn build_store_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn build_store_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut cd = Vec::new();
 

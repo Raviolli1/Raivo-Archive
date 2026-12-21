@@ -28,6 +28,7 @@
     listOpdsPresets,
     listRecommendedCurators,
     listenDeepLinks,
+    openBookExternal,
     openBooksFolder,
     openReleasePage,
     pickBooksStorageFolder,
@@ -68,6 +69,7 @@
   import CuratorImportModal from './lib/components/CuratorImportModal.svelte';
   import ReaderModal from './lib/components/ReaderModal.svelte';
   import WifiSyncModal from './lib/components/WifiSyncModal.svelte';
+  import WorkDetailDrawer from './lib/components/WorkDetailDrawer.svelte';
   import type {
     AppStatusSnapshot,
     CachedBookEntry,
@@ -78,6 +80,7 @@
     CuratorSubscription,
     DiscoveredCurator,
     FacetBucket,
+    FederatedSearchHit,
     FederatedSearchResponse,
     NostrDirectoryCurator,
     NostrDirectoryRefreshReport,
@@ -88,6 +91,7 @@
     OpdsCatalogView,
     PrivacyTransport,
     ReaderSettings,
+    SearchSort,
     StarterCatalogInfo,
     SwarmTrackerPreview,
     UpdateCheckResult,
@@ -123,6 +127,7 @@
   let publishingBookSha = $state<string | null>(null);
   let downloadingSha = $state<Record<string, boolean>>({});
   let openReaderBook = $state<CachedBookEntry | null>(null);
+  let selectedDetailHit = $state<FederatedSearchHit | null>(null);
   let showWifiModal = $state<boolean>(false);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -169,7 +174,7 @@
   let swarmBusy = $state<boolean>(false);
   let swarmPreview = $state<SwarmTrackerPreview | null>(null);
 
-  // Faceted search filters
+  // Faceted search filters, sorting & pagination
   let queryText = $state<string>('');
   let filterFormat = $state<string>('');
   let filterLanguage = $state<string>('');
@@ -177,6 +182,15 @@
   let filterYearMax = $state<string>('');
   let filterStemOnly = $state<boolean>(false);
   let filterCurator = $state<string>('');
+  let filterIsbn13 = $state<string>('');
+  let filterDoi = $state<string>('');
+  let filterMinSizeMb = $state<string>('');
+  let filterMaxSizeMb = $state<string>('');
+  let filterP2pOnly = $state<boolean>(false);
+  let showMoreFilters = $state<boolean>(false);
+  let sortBy = $state<SearchSort>('relevance');
+  let pageSize = $state<number>(40);
+  let currentPage = $state<number>(1);
 
   // Manual Curator form (Advanced)
   let newCuratorAlias = $state<string>('');
@@ -256,6 +270,11 @@
     return [
       { value: 'epub', count: 0 },
       { value: 'pdf', count: 0 },
+      { value: 'fb2', count: 0 },
+      { value: 'cbz', count: 0 },
+      { value: 'djvu', count: 0 },
+      { value: 'mobi', count: 0 },
+      { value: 'txt', count: 0 },
     ];
   });
 
@@ -264,7 +283,7 @@
   );
 
   const versionTooltip = $derived.by(() => {
-    const version = status?.app_version ?? '0.8.0';
+    const version = status?.app_version ?? '0.9.0';
     if (checkingUpdates) return t('version.tooltip.checking', { version });
     if (updateInfo?.update_available) {
       return t('version.tooltip.available', { version, tag: updateInfo.latest_tag });
@@ -307,6 +326,183 @@
       };
     })
   );
+
+  const selectedDetailCached = $derived.by<CachedBookEntry | null>(() => {
+    if (!selectedDetailHit) return null;
+    const sha = selectedDetailHit.doc.file_sha256?.toLowerCase() ?? '';
+    const wid = selectedDetailHit.doc.work_cluster_id.toLowerCase();
+    return (sha ? localBySha.get(sha) : undefined) ?? localByWorkId.get(wid) ?? null;
+  });
+
+  const selectedDetailBusy = $derived.by<boolean>(() => {
+    if (!selectedDetailHit) return false;
+    const sha = selectedDetailHit.doc.file_sha256?.toLowerCase() ?? '';
+    const wid = selectedDetailHit.doc.work_cluster_id.toLowerCase();
+    return Boolean(downloadingSha[sha || wid]);
+  });
+
+  const activeAdvancedFilterCount = $derived(
+    (filterIsbn13.trim() ? 1 : 0) +
+      (filterDoi.trim() ? 1 : 0) +
+      (filterMinSizeMb.trim() ? 1 : 0) +
+      (filterMaxSizeMb.trim() ? 1 : 0) +
+      (filterP2pOnly ? 1 : 0)
+  );
+
+  interface ActiveFilterChip {
+    id: string;
+    label: string;
+    clear: () => void;
+  }
+
+  const activeFilterChips = $derived.by<ActiveFilterChip[]>(() => {
+    const chips: ActiveFilterChip[] = [];
+    if (filterFormat) {
+      chips.push({
+        id: 'format',
+        label: `${t('discover.format')}: ${filterFormat.toUpperCase()}`,
+        clear: () => {
+          filterFormat = '';
+          resetPageAndSearch();
+        },
+      });
+    }
+    if (filterLanguage) {
+      chips.push({
+        id: 'language',
+        label: `${t('discover.language')}: ${shortCatalogLanguageName(filterLanguage, activeLocale)}`,
+        clear: () => {
+          filterLanguage = '';
+          resetPageAndSearch();
+        },
+      });
+    }
+    if (filterYearMin.trim() || filterYearMax.trim()) {
+      chips.push({
+        id: 'years',
+        label: `${t('discover.years')}: ${filterYearMin.trim() || '…'}–${filterYearMax.trim() || '…'}`,
+        clear: () => {
+          filterYearMin = '';
+          filterYearMax = '';
+          resetPageAndSearch();
+        },
+      });
+    }
+    if (filterStemOnly) {
+      chips.push({
+        id: 'stem',
+        label: t('discover.stem_only'),
+        clear: () => {
+          filterStemOnly = false;
+          resetPageAndSearch();
+        },
+      });
+    }
+    if (filterCurator) {
+      chips.push({
+        id: 'curator',
+        label: `${t('discover.source')}: ${filterCurator}`,
+        clear: () => {
+          filterCurator = '';
+          resetPageAndSearch();
+        },
+      });
+    }
+    if (filterIsbn13.trim()) {
+      chips.push({
+        id: 'isbn',
+        label: `ISBN: ${filterIsbn13.trim()}`,
+        clear: () => {
+          filterIsbn13 = '';
+          resetPageAndSearch();
+        },
+      });
+    }
+    if (filterDoi.trim()) {
+      chips.push({
+        id: 'doi',
+        label: `DOI: ${filterDoi.trim()}`,
+        clear: () => {
+          filterDoi = '';
+          resetPageAndSearch();
+        },
+      });
+    }
+    if (filterMinSizeMb.trim() || filterMaxSizeMb.trim()) {
+      chips.push({
+        id: 'size',
+        label: `${t('discover.size_label')}: ${filterMinSizeMb.trim() || '0'}–${filterMaxSizeMb.trim() || '∞'}`,
+        clear: () => {
+          filterMinSizeMb = '';
+          filterMaxSizeMb = '';
+          resetPageAndSearch();
+        },
+      });
+    }
+    if (filterP2pOnly) {
+      chips.push({
+        id: 'p2p',
+        label: t('discover.p2p_only'),
+        clear: () => {
+          filterP2pOnly = false;
+          resetPageAndSearch();
+        },
+      });
+    }
+    return chips;
+  });
+
+  const paginationMeta = $derived.by(() => {
+    const count = searchResult?.hits.length ?? 0;
+    const total = Math.max(searchResult?.total_candidates_matched ?? count, (currentPage - 1) * pageSize + count);
+    const from = count === 0 ? 0 : (currentPage - 1) * pageSize + 1;
+    const to = count === 0 ? 0 : from + count - 1;
+    const totalPages = total > 0 ? Math.max(1, Math.ceil(total / pageSize)) : 1;
+    const hasMore = Boolean(searchResult?.has_more) || to < total;
+    return { count, total, from, to, totalPages, hasMore };
+  });
+
+  function openBookDetailFromLibrary(book: CachedBookEntry) {
+    selectedDetailHit = {
+      score: 1,
+      primary_curator: sourceTierLabel(book.source_tier),
+      primary_shard_id: 'local-cache',
+      primary_trust_priority: 100,
+      curators_vouching: [],
+      doc: {
+        work_cluster_id: book.work_cluster_id ?? `local:${book.file_sha256}`,
+        title: book.title,
+        author: book.author,
+        isbn13: null,
+        doi: null,
+        language: book.language,
+        format: book.format,
+        year: book.year,
+        is_stem: false,
+        filesize: book.size_bytes,
+        demand_score: 0,
+        file_sha256: book.file_sha256,
+        file_md5: null,
+        bt2_merkle_root: book.bt2_merkle_root,
+        v1_infohash: null,
+        v2_infohash: book.v2_infohash,
+        collection_name: null,
+        oa_pdf_url: null,
+        retrieval_json: null,
+      },
+      sources: [],
+    };
+  }
+
+  async function handleOpenExternalBook(book: CachedBookEntry) {
+    notice = null;
+    try {
+      await openBookExternal(book.file_sha256);
+      notice = { kind: 'info', text: `${t('modal.reader.external_launched')} (${book.title})` };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
 
   function transportHint(doc: CatalogDocument, sources?: WorkMirrorSource[]): string {
     const extra = sources && sources.length > 1 ? ` · ${sources.length} mirrors` : '';
@@ -403,9 +599,41 @@
     }
   }
 
+  function resetPageAndSearch() {
+    currentPage = 1;
+    void runSearch();
+  }
+
+  function clearAllFilters() {
+    queryText = '';
+    filterFormat = '';
+    filterLanguage = '';
+    filterYearMin = '';
+    filterYearMax = '';
+    filterStemOnly = false;
+    filterCurator = '';
+    filterIsbn13 = '';
+    filterDoi = '';
+    filterMinSizeMb = '';
+    filterMaxSizeMb = '';
+    filterP2pOnly = false;
+    sortBy = 'relevance';
+    currentPage = 1;
+    void runSearch();
+  }
+
+  function goToPage(nextPage: number) {
+    currentPage = Math.max(1, nextPage);
+    void runSearch();
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }
+
   function scheduleSearch() {
     if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
     searchDebounceTimer = setTimeout(() => {
+      currentPage = 1;
       void runSearch();
     }, 180);
   }
@@ -415,18 +643,30 @@
     try {
       const parsedMin = filterYearMin.trim() ? Number.parseInt(filterYearMin, 10) : null;
       const parsedMax = filterYearMax.trim() ? Number.parseInt(filterYearMax, 10) : null;
+      const parsedMinMb = filterMinSizeMb.trim() ? Number.parseFloat(filterMinSizeMb) : null;
+      const parsedMaxMb = filterMaxSizeMb.trim() ? Number.parseFloat(filterMaxSizeMb) : null;
       searchResult = await searchCatalog({
         text: queryText,
         format: filterFormat || null,
         language: filterLanguage || null,
-        isbn13: null,
-        doi: null,
+        isbn13: filterIsbn13.trim() || null,
+        doi: filterDoi.trim() || null,
         is_stem: filterStemOnly ? true : null,
         year_min: Number.isFinite(parsedMin) ? parsedMin : null,
         year_max: Number.isFinite(parsedMax) ? parsedMax : null,
+        min_filesize:
+          parsedMinMb !== null && Number.isFinite(parsedMinMb) && parsedMinMb >= 0
+            ? Math.round(parsedMinMb * 1024 * 1024)
+            : null,
+        max_filesize:
+          parsedMaxMb !== null && Number.isFinite(parsedMaxMb) && parsedMaxMb >= 0
+            ? Math.round(parsedMaxMb * 1024 * 1024)
+            : null,
+        sort_by: sortBy,
+        p2p_only: filterP2pOnly ? true : null,
         curator_alias: filterCurator || null,
-        limit: 40,
-        offset: 0,
+        limit: pageSize,
+        offset: (currentPage - 1) * pageSize,
       });
     } catch (err) {
       notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
@@ -1333,14 +1573,14 @@
             {:else if updateInfo?.update_available}
               {t('version.update_available', { tag: updateInfo.latest_tag })}
             {:else}
-              v{status?.app_version ?? '0.8.0'}
+              v{status?.app_version ?? '0.9.0'}
             {/if}
           </button>
 
           {#if showUpdatePopover}
             <div class="version-popover" role="dialog" aria-label={t('version.panel_title')}>
               <div class="version-popover-head">
-                <strong>{t('app.name')} v{status?.app_version ?? '0.8.0'}</strong>
+                <strong>{t('app.name')} v{status?.app_version ?? '0.9.0'}</strong>
                 {#if updateInfo?.update_available}
                   <span class="tag tag-accent">{t('version.update_available', { tag: updateInfo.latest_tag })}</span>
                 {:else if updateInfo}
@@ -1414,7 +1654,7 @@
         onsubmit={(e) => {
           e.preventDefault();
           activeTab = 'discover';
-          void runSearch();
+          resetPageAndSearch();
         }}
       >
         <input
@@ -1495,7 +1735,7 @@
       <section class="facet-bar" aria-label={t('discover.facets_aria')}>
         <div class="facet-group">
           <label for="facet-format">{t('discover.format')}</label>
-          <select id="facet-format" bind:value={filterFormat} onchange={() => void runSearch()}>
+          <select id="facet-format" bind:value={filterFormat} onchange={resetPageAndSearch}>
             <option value="">{t('discover.format_all')}</option>
             {#each dynamicFormatFacets as bucket (bucket.value)}
               <option value={bucket.value}>
@@ -1507,7 +1747,7 @@
 
         <div class="facet-group">
           <label for="facet-lang">{t('discover.language')}</label>
-          <select id="facet-lang" bind:value={filterLanguage} onchange={() => void runSearch()}>
+          <select id="facet-lang" bind:value={filterLanguage} onchange={resetPageAndSearch}>
             <option value="">{t('discover.language_any')}</option>
             {#each dynamicLanguageFacets as bucket (bucket.value)}
               <option value={bucket.value}>
@@ -1524,7 +1764,7 @@
             type="number"
             placeholder={t('discover.year_from')}
             bind:value={filterYearMin}
-            onchange={() => void runSearch()}
+            onchange={resetPageAndSearch}
           />
           <span>–</span>
           <input
@@ -1532,8 +1772,20 @@
             type="number"
             placeholder={t('discover.year_to')}
             bind:value={filterYearMax}
-            onchange={() => void runSearch()}
+            onchange={resetPageAndSearch}
           />
+        </div>
+
+        <div class="facet-group">
+          <label for="facet-sort">{t('discover.sort')}</label>
+          <select id="facet-sort" bind:value={sortBy} onchange={resetPageAndSearch}>
+            <option value="relevance">{t('discover.sort_relevance')}</option>
+            <option value="year_desc">{t('discover.sort_year_desc')}</option>
+            <option value="year_asc">{t('discover.sort_year_asc')}</option>
+            <option value="size_asc">{t('discover.sort_size_asc')}</option>
+            <option value="size_desc">{t('discover.sort_size_desc')}</option>
+            <option value="demand_desc">{t('discover.sort_demand_desc')}</option>
+          </select>
         </div>
 
         <label class="facet-toggle">
@@ -1541,7 +1793,7 @@
             id="facet-stem-toggle"
             type="checkbox"
             bind:checked={filterStemOnly}
-            onchange={() => void runSearch()}
+            onchange={resetPageAndSearch}
           />
           {t('discover.stem_only')}
         </label>
@@ -1549,7 +1801,7 @@
         {#if totalSourceCount > 1}
           <div class="facet-group">
             <label for="facet-curator">{t('discover.source')}</label>
-            <select id="facet-curator" bind:value={filterCurator} onchange={() => void runSearch()}>
+            <select id="facet-curator" bind:value={filterCurator} onchange={resetPageAndSearch}>
               <option value="">{t('discover.source_all', { count: totalSourceCount })}</option>
               {#each curators as c (c.alias)}
                 <option value={c.alias}>✓ {c.alias}</option>
@@ -1563,6 +1815,15 @@
             </select>
           </div>
         {/if}
+
+        <button
+          id="toggle-more-filters-btn"
+          type="button"
+          class={`btn ${showMoreFilters || activeAdvancedFilterCount > 0 ? 'btn-secondary' : 'btn-ghost'}`}
+          onclick={() => (showMoreFilters = !showMoreFilters)}
+        >
+          {showMoreFilters ? t('discover.less_filters') : t('discover.more_filters')}{activeAdvancedFilterCount > 0 ? ` (${activeAdvancedFilterCount})` : ''}
+        </button>
 
         <div class="facet-meta">
           {#if searching}
@@ -1586,6 +1847,81 @@
         </div>
       </section>
 
+      {#if showMoreFilters}
+        <section class="advanced-filter-bar" aria-label={t('discover.more_filters')}>
+          <div class="facet-group">
+            <label for="facet-isbn">{t('discover.isbn_label')}</label>
+            <input
+              id="facet-isbn"
+              type="text"
+              dir="ltr"
+              placeholder={t('discover.isbn_placeholder')}
+              bind:value={filterIsbn13}
+              onchange={resetPageAndSearch}
+            />
+          </div>
+
+          <div class="facet-group">
+            <label for="facet-doi">{t('discover.doi_label')}</label>
+            <input
+              id="facet-doi"
+              type="text"
+              dir="ltr"
+              placeholder={t('discover.doi_placeholder')}
+              bind:value={filterDoi}
+              onchange={resetPageAndSearch}
+            />
+          </div>
+
+          <div class="facet-group">
+            <label for="facet-size-min">{t('discover.size_label')}</label>
+            <input
+              id="facet-size-min"
+              type="number"
+              min="0"
+              step="0.5"
+              placeholder={t('discover.size_min')}
+              bind:value={filterMinSizeMb}
+              onchange={resetPageAndSearch}
+            />
+            <span>–</span>
+            <input
+              id="facet-size-max"
+              type="number"
+              min="0"
+              step="0.5"
+              placeholder={t('discover.size_max')}
+              bind:value={filterMaxSizeMb}
+              onchange={resetPageAndSearch}
+            />
+          </div>
+
+          <label class="facet-toggle">
+            <input
+              id="facet-p2p-toggle"
+              type="checkbox"
+              bind:checked={filterP2pOnly}
+              onchange={resetPageAndSearch}
+            />
+            {t('discover.p2p_only')}
+          </label>
+        </section>
+      {/if}
+
+      {#if activeFilterChips.length > 0}
+        <div class="active-filter-chips">
+          {#each activeFilterChips as chip (chip.id)}
+            <button type="button" class="filter-chip" onclick={chip.clear}>
+              <span>{chip.label}</span>
+              <span aria-hidden="true">×</span>
+            </button>
+          {/each}
+          <button type="button" class="btn btn-ghost" onclick={clearAllFilters}>
+            {t('discover.clear_filters')}
+          </button>
+        </div>
+      {/if}
+
       {#if (searchResult?.language_facets?.length ?? 0) > 1 || (filterLanguage && dynamicLanguageFacets.length > 0)}
         <div class="lang-facet-strip" role="group" aria-label={t('discover.language_strip_aria')}>
           <button
@@ -1594,7 +1930,7 @@
             onclick={() => {
               if (filterLanguage !== '') {
                 filterLanguage = '';
-                void runSearch();
+                resetPageAndSearch();
               }
             }}
           >
@@ -1610,7 +1946,7 @@
               title={formatCatalogLanguage(bucket.value, activeLocale)}
               onclick={() => {
                 filterLanguage = filterLanguage === bucket.value ? '' : bucket.value;
-                void runSearch();
+                resetPageAndSearch();
               }}
             >
               <span>{shortCatalogLanguageName(bucket.value, activeLocale)}</span>
@@ -1645,26 +1981,24 @@
         <div class="empty-state">
           <h2>{t('discover.no_matches_title')}</h2>
           <p>{t('discover.no_matches_body')}</p>
-          <button
-            class="btn btn-secondary"
-            onclick={() => {
-              queryText = '';
-              filterFormat = '';
-              filterLanguage = '';
-              filterYearMin = '';
-              filterYearMax = '';
-              filterStemOnly = false;
-              filterCurator = '';
-              void runSearch();
-            }}>{t('discover.clear_filters')}</button
-          >
+          <button class="btn btn-secondary" onclick={clearAllFilters}>
+            {t('discover.clear_filters')}
+          </button>
         </div>
       {:else if searchResult}
         <div class="book-list">
           {#each enrichedHits as { hit, cached, busy } (hit.doc.file_sha256 ?? hit.doc.work_cluster_id)}
             <article class="book-row">
               <div class="book-info">
-                <h2 class="book-title">{hit.doc.title}</h2>
+                <h2 class="book-title">
+                  <button
+                    type="button"
+                    class="book-title-btn"
+                    onclick={() => (selectedDetailHit = hit)}
+                  >
+                    {hit.doc.title}
+                  </button>
+                </h2>
                 <p class="book-author">{hit.doc.author ?? t('discover.unknown_author')}</p>
                 <div class="meta-line">
                   <span class="tag tag-format">{hit.doc.format}</span>
@@ -1716,6 +2050,9 @@
                     <button class="btn btn-primary" onclick={() => (openReaderBook = cached)}>
                       {t('discover.read_format', { format: cached.format.toUpperCase() })}
                     </button>
+                    <button class="btn btn-secondary" onclick={() => (selectedDetailHit = hit)}>
+                      {t('discover.details_btn')}
+                    </button>
                     <button class="btn btn-secondary" onclick={() => (showWifiModal = true)}>
                       {t('discover.ereader_btn')}
                     </button>
@@ -1724,13 +2061,18 @@
                     {cached.seeding_active ? t('discover.cached_seeding') : t('discover.saved_locally')}
                   </span>
                 {:else}
-                  <button
-                    class="btn btn-primary"
-                    disabled={busy}
-                    onclick={() => void handleDownload(hit.doc, hit.sources ?? [])}
-                  >
-                    {busy ? t('discover.fetching') : t('discover.one_click_download')}
-                  </button>
+                  <div class="action-row">
+                    <button
+                      class="btn btn-primary"
+                      disabled={busy}
+                      onclick={() => void handleDownload(hit.doc, hit.sources ?? [])}
+                    >
+                      {busy ? t('discover.fetching') : t('discover.one_click_download')}
+                    </button>
+                    <button class="btn btn-secondary" onclick={() => (selectedDetailHit = hit)}>
+                      {t('discover.details_btn')}
+                    </button>
+                  </div>
                   <span style="font-size: 0.78rem; color: var(--ink-muted);">
                     {transportHint(hit.doc, hit.sources)}
                   </span>
@@ -1739,6 +2081,65 @@
             </article>
           {/each}
         </div>
+
+        {#if paginationMeta.count > 0 && (currentPage > 1 || paginationMeta.hasMore || paginationMeta.total > 20)}
+          <nav class="pagination-bar" aria-label="Pagination">
+            <span class="pagination-info">
+              {t('discover.page_showing', {
+                from: formatCount(paginationMeta.from, activeLocale),
+                to: formatCount(paginationMeta.to, activeLocale),
+                total: formatCount(paginationMeta.total, activeLocale),
+              })}
+            </span>
+
+            <div class="pagination-controls">
+              <select
+                id="discover-page-size"
+                aria-label="Results per page"
+                value={pageSize}
+                onchange={(e) => {
+                  pageSize = Number((e.currentTarget as HTMLSelectElement).value) || 40;
+                  resetPageAndSearch();
+                }}
+              >
+                <option value={20}>{t('discover.per_page', { count: 20 })}</option>
+                <option value={40}>{t('discover.per_page', { count: 40 })}</option>
+                <option value={80}>{t('discover.per_page', { count: 80 })}</option>
+              </select>
+
+              <button
+                id="discover-prev-page"
+                type="button"
+                class="btn btn-secondary"
+                disabled={searching || currentPage <= 1}
+                onclick={() => goToPage(currentPage - 1)}
+              >
+                {t('discover.prev_page')}
+              </button>
+
+              <span class="mono" style="padding: 0 4px;">
+                {#if paginationMeta.totalPages > 1}
+                  {t('discover.page_of', {
+                    page: formatCount(currentPage, activeLocale),
+                    pages: formatCount(paginationMeta.totalPages, activeLocale),
+                  })}
+                {:else}
+                  {t('discover.page_num', { page: formatCount(currentPage, activeLocale) })}
+                {/if}
+              </span>
+
+              <button
+                id="discover-next-page"
+                type="button"
+                class="btn btn-secondary"
+                disabled={searching || !paginationMeta.hasMore}
+                onclick={() => goToPage(currentPage + 1)}
+              >
+                {t('discover.next_page')}
+              </button>
+            </div>
+          </nav>
+        {/if}
       {/if}
     {:else if activeTab === 'library'}
       {#if status}
@@ -1778,7 +2179,12 @@
         <form class="form-grid" onsubmit={handleImportBook}>
           <div class="field">
             <label for="import-path">{t('library.import_path_label')}</label>
-            <input id="import-path" type="text" placeholder="/path/to/book.epub" bind:value={importPath} />
+            <input
+              id="import-path"
+              type="text"
+              placeholder="/path/to/book.epub (.fb2, .cbz, .pdf, .djvu, .mobi, .txt)"
+              bind:value={importPath}
+            />
           </div>
           <div class="field">
             <label for="import-title">{t('library.import_title_label')}</label>
@@ -1808,7 +2214,15 @@
           {#each localBooks as book (book.file_sha256)}
             <article class="book-row">
               <div class="book-info">
-                <h2 class="book-title">{book.title}</h2>
+                <h2 class="book-title">
+                  <button
+                    type="button"
+                    class="book-title-btn"
+                    onclick={() => openBookDetailFromLibrary(book)}
+                  >
+                    {book.title}
+                  </button>
+                </h2>
                 <p class="book-author">{book.author ?? t('discover.unknown_author')}</p>
                 <div class="meta-line">
                   <span class="tag tag-format">{book.format}</span>
@@ -1833,6 +2247,13 @@
                 <div class="action-row" style="flex-wrap: wrap;">
                   <button class="btn btn-primary" onclick={() => (openReaderBook = book)}>
                     {t('library.open_reader')}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary"
+                    onclick={() => void handleOpenExternalBook(book)}
+                  >
+                    {t('library.open_system')}
                   </button>
                   {#if book.v2_infohash && enabledNostrNip35Count > 0}
                     <button
@@ -2725,7 +3146,7 @@
             <h2 style="margin: 0;">{t('version.panel_title')}</h2>
           </div>
           <div class="meta-line">
-            <span class="mono">v{status?.app_version ?? '0.8.0'}</span>
+            <span class="mono">v{status?.app_version ?? '0.9.0'}</span>
             {#if updateInfo?.update_available}
               <span class="tag tag-accent">{t('version.update_available', { tag: updateInfo.latest_tag })}</span>
             {:else if updateInfo}
@@ -2786,7 +3207,7 @@
   <footer class="footer-bar">
     <div class="footer-inner">
       <span>
-        {t('app.name')} v{status?.app_version ?? '0.8.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
+        {t('app.name')} v{status?.app_version ?? '0.9.0'} · {isTauriRuntime() ? 'Native Tauri v2' : 'Browser Preview'} · libtorrent-rasterbar {status?.libtorrent_version ?? '2.0'}
       </span>
       <span>
         {t('footer.zero_servers', { port: status?.listen_port ?? '—' })}
@@ -2796,7 +3217,34 @@
 </div>
 
 {#if openReaderBook}
-  <ReaderModal book={openReaderBook} locale={activeLocale} onclose={() => (openReaderBook = null)} />
+  <ReaderModal
+    book={openReaderBook}
+    locale={activeLocale}
+    onclose={() => (openReaderBook = null)}
+    onopenwifi={() => (showWifiModal = true)}
+  />
+{/if}
+
+{#if selectedDetailHit}
+  <WorkDetailDrawer
+    hit={selectedDetailHit}
+    cached={selectedDetailCached}
+    busy={selectedDetailBusy}
+    locale={activeLocale}
+    onclose={() => (selectedDetailHit = null)}
+    ondownload={(doc, sources) => void handleDownload(doc, sources)}
+    ondownloadmirror={(doc, mirror, all) => void handleDownloadPreferredMirror(doc, mirror, all)}
+    onread={(book) => {
+      selectedDetailHit = null;
+      openReaderBook = book;
+    }}
+    onopenexternal={(book) => void handleOpenExternalBook(book)}
+    onopenwifi={() => {
+      selectedDetailHit = null;
+      showWifiModal = true;
+    }}
+    ontogglepin={(book) => void handleTogglePin(book)}
+  />
 {/if}
 
 {#if showWifiModal}

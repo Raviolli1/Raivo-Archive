@@ -4,6 +4,7 @@ import type {
   AppStatusSnapshot,
   CachedBookEntry,
   CatalogDocument,
+  ComicPagePayload,
   CuratorImportPreview,
   CuratorInvite,
   CuratorPack,
@@ -20,6 +21,7 @@ import type {
   OpdsCatalogPreset,
   OpdsCatalogView,
   PackImportReport,
+  ParsedComicBook,
   ParsedEpubBook,
   PinCatalogFile,
   ReaderSearchRequest,
@@ -283,7 +285,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
   const used = previewBooks.reduce((a, b) => a + b.size_bytes, 0);
   const uploaded = previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
   return {
-    app_version: '0.8.0',
+    app_version: '0.9.0',
     data_dir: '~/.local/share/org.raivoarchive.reader',
     effective_books_dir:
       previewSettings.books_storage_dir ?? '~/.local/share/org.raivoarchive.reader/books',
@@ -311,6 +313,8 @@ export async function searchCatalog(request: ReaderSearchRequest): Promise<Feder
     return invoke<FederatedSearchResponse>('search_catalog', { request });
   }
   const q = foldPreviewText(request.text.trim());
+  const wantIsbn = (request.isbn13 ?? '').replace(/\D/g, '');
+  const wantDoi = (request.doi ?? '').trim().toLowerCase();
   const matchesBase = (doc: CatalogDocument, includeLang: boolean, includeFmt: boolean) => {
     if (q && !foldPreviewText(`${doc.title} ${doc.author ?? ''}`).includes(q)) return false;
     if (includeFmt && request.format && doc.format.toLowerCase() !== request.format.toLowerCase())
@@ -321,12 +325,40 @@ export async function searchCatalog(request: ReaderSearchRequest): Promise<Feder
       (doc.language ?? '').toLowerCase() !== request.language.toLowerCase()
     )
       return false;
+    if (wantIsbn && (doc.isbn13 ?? '').replace(/\D/g, '') !== wantIsbn) return false;
+    if (wantDoi && (doc.doi ?? '').trim().toLowerCase() !== wantDoi) return false;
     if (request.is_stem !== null && doc.is_stem !== request.is_stem) return false;
     if (request.year_min !== null && (doc.year ?? 0) < request.year_min) return false;
     if (request.year_max !== null && (doc.year ?? 9999) > request.year_max) return false;
+    if (request.min_filesize != null && doc.filesize < request.min_filesize) return false;
+    if (request.max_filesize != null && doc.filesize > request.max_filesize) return false;
+    if (request.p2p_only === true && !doc.v2_infohash && !doc.v1_infohash && !doc.retrieval_json)
+      return false;
     return true;
   };
   const filtered = previewCatalog.filter((doc) => matchesBase(doc, true, true));
+
+  const sortBy = request.sort_by ?? 'relevance';
+  filtered.sort((a, b) => {
+    switch (sortBy) {
+      case 'year_desc':
+        return (b.year ?? -999999) - (a.year ?? -999999) || b.demand_score - a.demand_score;
+      case 'year_asc':
+        return (a.year ?? 999999) - (b.year ?? 999999) || b.demand_score - a.demand_score;
+      case 'size_asc':
+        return (
+          (a.filesize > 0 ? a.filesize : Number.MAX_SAFE_INTEGER) -
+            (b.filesize > 0 ? b.filesize : Number.MAX_SAFE_INTEGER) ||
+          b.demand_score - a.demand_score
+        );
+      case 'size_desc':
+        return b.filesize - a.filesize || b.demand_score - a.demand_score;
+      case 'demand_desc':
+      case 'relevance':
+      default:
+        return b.demand_score - a.demand_score;
+    }
+  });
 
   const langCounts = new Map<string, number>();
   for (const doc of previewCatalog.filter((d) => matchesBase(d, false, true))) {
@@ -347,8 +379,12 @@ export async function searchCatalog(request: ReaderSearchRequest): Promise<Feder
     .map(([value, count]) => ({ value, count }))
     .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
 
+  const offset = Math.max(0, request.offset || 0);
+  const limit = Math.max(1, request.limit || 25);
+  const pagedDocs = filtered.slice(offset, offset + limit);
+
   return {
-    hits: filtered.map((doc) => {
+    hits: pagedDocs.map((doc) => {
       const primary =
         doc.work_cluster_id === 'W-EUCLID' ? 'Public Domain Classics' : 'Open Science Collective';
       const baseMirror: WorkMirrorSource = {
@@ -415,6 +451,7 @@ export async function searchCatalog(request: ReaderSearchRequest): Promise<Feder
       previewOpdsCatalogs.filter((c) => c.enabled).length +
       previewNostrRelays.filter((r) => r.enabled && r.nip35_enabled).length,
     total_candidates_matched: filtered.length,
+    has_more: offset + limit < filtered.length,
     telemetry: {
       chunks_requested: 4,
       mem_cache_hits: 1,
@@ -592,6 +629,37 @@ export async function openEpubBook(fileSha256: string): Promise<ParsedEpubBook> 
       },
     ],
   };
+}
+
+export async function openReadableBook(fileSha256: string): Promise<ParsedEpubBook> {
+  if (isTauriRuntime()) {
+    return invoke<ParsedEpubBook>('open_readable_book', { fileSha256 });
+  }
+  return openEpubBook(fileSha256);
+}
+
+export async function inspectCbzBook(fileSha256: string): Promise<ParsedComicBook> {
+  if (isTauriRuntime()) {
+    return invoke<ParsedComicBook>('inspect_cbz_book', { fileSha256 });
+  }
+  throw new Error('CBZ comic archive inspection requires the native Tauri v2 backend.');
+}
+
+export async function readCbzPageBase64(
+  fileSha256: string,
+  pageIndex: number
+): Promise<ComicPagePayload> {
+  if (isTauriRuntime()) {
+    return invoke<ComicPagePayload>('read_cbz_page_base64', { fileSha256, pageIndex });
+  }
+  throw new Error('CBZ page streaming requires the native Tauri v2 backend.');
+}
+
+export async function openBookExternal(fileSha256: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('open_book_external', { fileSha256 });
+  }
+  throw new Error('Opening a book in your native system viewer requires the desktop Tauri v2 app.');
 }
 
 export async function readPdfBase64(fileSha256: string): Promise<string> {

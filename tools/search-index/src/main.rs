@@ -377,6 +377,7 @@ fn main() -> Result<()> {
                 is_stem,
                 limit,
                 offset,
+                ..Default::default()
             };
             let response = searcher.search(&q)?;
             println!("{}", serde_json::to_string_pretty(&response)?);
@@ -426,6 +427,7 @@ fn main() -> Result<()> {
                 is_stem,
                 limit,
                 offset,
+                ..Default::default()
             };
             let response = searcher.search(&q)?;
             println!("{}", serde_json::to_string_pretty(&response)?);

@@ -18,12 +18,12 @@ use manifest::{
 };
 use pin_daemon::PinCatalogFile;
 use reader_core::{
-    build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, CuratorSyncSummary, DownloadJob,
-    DownloadRequest, NostrDirectoryRefreshReport, NostrIdentityView, NostrPublishReport,
-    NostrRelayPreset, NostrRelaySubscription, OpdsCatalogPreset, OpdsCatalogView, PackImportReport,
-    ParsedEpubBook, ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress,
-    StorageLocationUpdate, SwarmTrackerImportReport, SwarmTrackerPreview, UpdateCheckResult,
-    WifiSyncStatus,
+    build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, ComicPagePayload,
+    CuratorSyncSummary, DownloadJob, DownloadRequest, NostrDirectoryRefreshReport,
+    NostrIdentityView, NostrPublishReport, NostrRelayPreset, NostrRelaySubscription,
+    OpdsCatalogPreset, OpdsCatalogView, PackImportReport, ParsedComicBook, ParsedEpubBook,
+    ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress, StorageLocationUpdate,
+    SwarmTrackerImportReport, SwarmTrackerPreview, UpdateCheckResult, WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -441,11 +441,67 @@ async fn open_epub_book(
     let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine
-            .open_epub_book(&file_sha256)
+            .open_readable_book(&file_sha256)
             .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn open_readable_book(
+    state: State<'_, AppState>,
+    file_sha256: String,
+) -> Result<ParsedEpubBook, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .open_readable_book(&file_sha256)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn inspect_cbz_book(
+    state: State<'_, AppState>,
+    file_sha256: String,
+) -> Result<ParsedComicBook, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .inspect_cbz_book(&file_sha256)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_cbz_page_base64(
+    state: State<'_, AppState>,
+    file_sha256: String,
+    page_index: usize,
+) -> Result<ComicPagePayload, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .read_cbz_page_base64(&file_sha256, page_index)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_book_external(state: State<'_, AppState>, file_sha256: String) -> Result<String, String> {
+    let path = state
+        .engine
+        .book_file_path(&file_sha256)
+        .map_err(|e| e.to_string())?;
+    open_local_file(&path)?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -733,6 +789,38 @@ fn open_local_directory(dir: &Path) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("failed to open file manager: {e}"))?;
         Ok(())
+    }
+}
+
+fn open_local_file(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("failed to open book in system reader: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("failed to open book in system reader: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("failed to open book in system reader: {e}"))?;
+        Ok(())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = path;
+        Err("External system reader launch is only available on desktop platforms; use Wi-Fi Sync on mobile.".into())
     }
 }
 
@@ -1536,6 +1624,10 @@ pub fn run() {
             delete_local_book,
             import_local_book,
             open_epub_book,
+            open_readable_book,
+            inspect_cbz_book,
+            read_cbz_page_base64,
+            open_book_external,
             read_pdf_base64,
             save_reading_progress,
             get_reading_progress,

@@ -15,8 +15,8 @@ pub use manifest::{
     DEFAULT_CHUNK_SIZE, SHARD_MANIFEST_VERSION,
 };
 pub use schema::{
-    CatalogDocument, CatalogSchema, FacetBucket, SearchHit, SearchQuery, SearchResponse,
-    TelemetrySnapshot,
+    compare_catalog_docs, CatalogDocument, CatalogSchema, FacetBucket, SearchHit, SearchQuery,
+    SearchResponse, SearchSort, TelemetrySnapshot,
 };
 pub use searcher::{MultiShardSearcher, SearchError};
 pub use sqlite_search::{OfflineSqliteSearcher, SqliteSearchError};

@@ -1,0 +1,1041 @@
+//! Pure-Rust international book format parsers (`FB2`, `FB2.ZIP`, `CBZ`, `TXT`)
+//! built on top of [`container_index::zip::scan_zip`], `flate2`, and the XSS-safe
+//! reader sanitizer in [`crate::epub`].
+//!
+//! Zero external C/C++ codec dependencies — works identically on Linux, Windows MSVC,
+//! macOS, Android, and iOS.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::Path;
+
+use archive_schema::CompressionFlag;
+use base64::Engine as _;
+use container_index::zip::{scan_zip, ZipEntryLocation};
+use flate2::read::DeflateDecoder;
+use serde::{Deserialize, Serialize};
+
+use crate::epub::{
+    count_plain_words, decode_xml_entities, extract_tag_text, parse_epub_file,
+    sanitize_reader_html, strip_html_tags, EpubChapter, ParsedEpubBook,
+};
+use crate::error::ReaderCoreError;
+
+/// Maximum inline binary image size (`2 MiB`) embedded from an FB2 `<binary>` element.
+const MAX_FB2_INLINE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum CBZ page image size (`32 MiB`) served to the built-in comic viewer.
+const MAX_CBZ_PAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Target word budget per auto-chunked plaintext chapter when no explicit chapter headings exist.
+const TXT_CHAPTER_WORD_TARGET: usize = 3_000;
+
+/// Metadata for a single image page inside a `.cbz` comic/manga/scanned-book archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComicPageInfo {
+    pub index: usize,
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+}
+
+/// Table of pages returned when opening a `.cbz` archive in the built-in viewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedComicBook {
+    pub title: String,
+    pub page_count: usize,
+    pub pages: Vec<ComicPageInfo>,
+}
+
+/// Decoded single `.cbz` image page payload ready for `<img src="data:...">` rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComicPagePayload {
+    pub index: usize,
+    pub name: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+/// Unified reflowable reader entry point dispatching `epub`, `fb2` / `fb2.zip`, and `txt` / `md`.
+pub fn parse_readable_book_file(
+    path: &Path,
+    format_hint: &str,
+    title_hint: &str,
+) -> Result<ParsedEpubBook, ReaderCoreError> {
+    let fmt = normalize_format_hint(format_hint, path);
+    match fmt.as_str() {
+        "epub" => parse_epub_file(path),
+        "fb2" => parse_fb2_file(path),
+        "txt" | "md" | "text" => parse_txt_file(path, title_hint),
+        other => Err(ReaderCoreError::EpubParse(format!(
+            "format '{other}' is not a reflowable text format; use PDF, CBZ, or System Reader"
+        ))),
+    }
+}
+
+/// Normalizes a format string or path double-extension (e.g., `.fb2.zip` -> `"fb2"`).
+pub fn normalize_format_hint(format_hint: &str, path: &Path) -> String {
+    let lower_path = path.to_string_lossy().to_ascii_lowercase();
+    if lower_path.ends_with(".fb2.zip") {
+        return "fb2".to_owned();
+    }
+    let clean = format_hint.trim().trim_start_matches('.').to_ascii_lowercase();
+    if clean == "fb2.zip" {
+        return "fb2".to_owned();
+    }
+    if !clean.is_empty() && clean != "zip" && clean != "bin" {
+        return clean;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "bin".to_owned())
+}
+
+// ============================================================================
+// FictionBook 2.0 (`.fb2` and `.fb2.zip`) Parser
+// ============================================================================
+
+/// Parses a FictionBook 2.0 (`.fb2` or zipped `.fb2.zip`) file from disk into ordered sanitized chapters.
+pub fn parse_fb2_file(path: &Path) -> Result<ParsedEpubBook, ReaderCoreError> {
+    let bytes = fs::read(path)?;
+    parse_fb2_bytes(&bytes)
+}
+
+/// Parses raw `.fb2` XML or zipped `.fb2.zip` bytes into [`ParsedEpubBook`].
+pub fn parse_fb2_bytes(bytes: &[u8]) -> Result<ParsedEpubBook, ReaderCoreError> {
+    let xml_bytes = if bytes.starts_with(b"PK\x03\x04") {
+        extract_fb2_from_zip(bytes)?
+    } else {
+        bytes.to_vec()
+    };
+
+    let xml = decode_xml_document_bytes(&xml_bytes);
+    if !xml.to_ascii_lowercase().contains("<fictionbook") && !xml.to_ascii_lowercase().contains("<body") {
+        return Err(ReaderCoreError::EpubParse(
+            "file does not contain a valid FictionBook 2.0 (<FictionBook>) document".into(),
+        ));
+    }
+
+    let title_info = extract_tag_text(&xml, "title-info").unwrap_or_default();
+    let title = extract_tag_text(&title_info, "book-title")
+        .or_else(|| extract_tag_text(&xml, "book-title"))
+        .map(|s| strip_html_tags(&decode_xml_entities(&s)).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Untitled FictionBook".to_owned());
+
+    let author = extract_fb2_author(&title_info).or_else(|| extract_fb2_author(&xml));
+    let language = extract_tag_text(&title_info, "lang")
+        .or_else(|| extract_tag_text(&xml, "lang"))
+        .map(|s| decode_xml_entities(&s).trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let binaries = extract_fb2_binaries(&xml);
+    let body_raw = extract_primary_fb2_body(&xml).ok_or_else(|| {
+        ReaderCoreError::EpubParse("FictionBook document contained no <body> element".into())
+    })?;
+
+    let mut chapters: Vec<EpubChapter> = Vec::new();
+    let mut total_words = 0usize;
+
+    // Include optional book <annotation> as an introductory blurb chapter when non-empty
+    if let Some(annotation_raw) = extract_tag_text(&title_info, "annotation") {
+        let ann_html = sanitize_reader_html(&fb2_fragment_to_html(&annotation_raw, &binaries));
+        let ann_words = count_plain_words(&ann_html);
+        if ann_words > 0 {
+            total_words += ann_words;
+            chapters.push(EpubChapter {
+                index: 0,
+                id: "fb2-annotation".to_owned(),
+                href: "annotation".to_owned(),
+                title: title.clone(),
+                body_html: format!("<h1>{}</h1>{}", escape_html_text(&title), ann_html),
+                word_count: ann_words,
+            });
+        }
+    }
+
+    let sections = split_top_level_tags(&body_raw, "section");
+    if sections.is_empty() {
+        let body_html = sanitize_reader_html(&fb2_fragment_to_html(&body_raw, &binaries));
+        let words = count_plain_words(&body_html);
+        if words > 0 || !body_html.trim().is_empty() {
+            total_words += words;
+            chapters.push(EpubChapter {
+                index: chapters.len(),
+                id: "fb2-body".to_owned(),
+                href: "body".to_owned(),
+                title: title.clone(),
+                body_html,
+                word_count: words,
+            });
+        }
+    } else {
+        for (idx, sec_raw) in sections.iter().enumerate() {
+            let sec_title = extract_tag_text(sec_raw, "title")
+                .map(|t| {
+                    strip_html_tags(&decode_xml_entities(&t))
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| format!("Section {}", idx + 1));
+
+            let body_html = sanitize_reader_html(&fb2_fragment_to_html(sec_raw, &binaries));
+            let words = count_plain_words(&body_html);
+            if words == 0 && !body_html.contains("<img") {
+                continue;
+            }
+            total_words += words;
+            chapters.push(EpubChapter {
+                index: chapters.len(),
+                id: format!("fb2-sec-{}", idx + 1),
+                href: format!("section-{}", idx + 1),
+                title: sec_title,
+                body_html,
+                word_count: words,
+            });
+        }
+    }
+
+    if chapters.is_empty() {
+        return Err(ReaderCoreError::EpubParse(
+            "FictionBook <body> contained no readable sections or text".into(),
+        ));
+    }
+
+    Ok(ParsedEpubBook {
+        title,
+        author,
+        language,
+        chapters,
+        total_words,
+    })
+}
+
+fn extract_fb2_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>, ReaderCoreError> {
+    let mut cursor = Cursor::new(zip_bytes);
+    let entries = scan_zip(&mut cursor, false)?;
+    let chosen = entries
+        .iter()
+        .find(|e| !e.path.ends_with('/') && e.path.to_ascii_lowercase().ends_with(".fb2"))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|e| !e.path.ends_with('/') && e.path.to_ascii_lowercase().ends_with(".xml"))
+        })
+        .ok_or_else(|| {
+            ReaderCoreError::EpubParse("ZIP archive did not contain an .fb2 document".into())
+        })?;
+    unpack_zip_entry(zip_bytes, chosen, 64 * 1024 * 1024)
+}
+
+fn extract_fb2_author(xml: &str) -> Option<String> {
+    let author_block = extract_tag_text(xml, "author")?;
+    let mut parts = Vec::new();
+    for tag in ["first-name", "middle-name", "last-name"] {
+        if let Some(val) = extract_tag_text(&author_block, tag) {
+            let clean = strip_html_tags(&decode_xml_entities(&val)).trim().to_owned();
+            if !clean.is_empty() {
+                parts.push(clean);
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(nick) = extract_tag_text(&author_block, "nickname") {
+            let clean = strip_html_tags(&decode_xml_entities(&nick)).trim().to_owned();
+            if !clean.is_empty() {
+                parts.push(clean);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn extract_primary_fb2_body(xml: &str) -> Option<String> {
+    let bodies = split_top_level_tags(xml, "body");
+    bodies.into_iter().next()
+}
+
+/// Extracts top-level `<tag ...>...</tag>` inner slices with proper nested-tag depth tracking.
+fn split_top_level_tags(xml: &str, tag_name: &str) -> Vec<String> {
+    let lower = xml.to_ascii_lowercase();
+    let open_pat = format!("<{tag_name}");
+    let close_pat = format!("</{tag_name}>");
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let Some(rel_open) = lower[pos..].find(&open_pat) else {
+            break;
+        };
+        let open_idx = pos + rel_open;
+        let after_name = open_idx + open_pat.len();
+        let boundary_ok = bytes
+            .get(after_name)
+            .map(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+            .unwrap_or(false);
+        if !boundary_ok {
+            pos = after_name;
+            continue;
+        }
+        let Some(rel_gt) = lower[after_name..].find('>') else {
+            break;
+        };
+        let open_gt = after_name + rel_gt;
+        // Skip self-closing `<section/>`
+        if open_gt > open_idx && bytes[open_gt - 1] == b'/' {
+            pos = open_gt + 1;
+            continue;
+        }
+
+        let content_start = open_gt + 1;
+        let mut depth = 1usize;
+        let mut cursor = content_start;
+        let mut found_end = None;
+
+        while cursor < bytes.len() {
+            let next_open = lower[cursor..].find(&open_pat).map(|r| cursor + r);
+            let next_close = lower[cursor..].find(&close_pat).map(|r| cursor + r);
+
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    let after_o = o + open_pat.len();
+                    let ok = bytes
+                        .get(after_o)
+                        .map(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+                        .unwrap_or(false);
+                    if ok {
+                        if let Some(gt_rel) = lower[after_o..].find('>') {
+                            let gt_idx = after_o + gt_rel;
+                            if bytes[gt_idx - 1] != b'/' {
+                                depth += 1;
+                            }
+                            cursor = gt_idx + 1;
+                            continue;
+                        }
+                    }
+                    cursor = after_o;
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        found_end = Some((c, c + close_pat.len()));
+                        break;
+                    }
+                    cursor = c + close_pat.len();
+                }
+                _ => break,
+            }
+        }
+
+        if let Some((content_end, next_pos)) = found_end {
+            out.push(xml[content_start..content_end].to_owned());
+            pos = next_pos;
+        } else {
+            out.push(xml[content_start..].to_owned());
+            break;
+        }
+    }
+
+    out
+}
+
+fn extract_fb2_binaries(xml: &str) -> HashMap<String, (String, String)> {
+    let mut map = HashMap::new();
+    let lower = xml.to_ascii_lowercase();
+    let mut pos = 0usize;
+
+    while let Some(rel) = lower[pos..].find("<binary") {
+        let start = pos + rel;
+        let Some(gt_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let open_tag = &xml[start..=start + gt_rel];
+        let body_start = start + gt_rel + 1;
+        let Some(close_rel) = lower[body_start..].find("</binary>") else {
+            break;
+        };
+        let raw_b64 = &xml[body_start..body_start + close_rel];
+        pos = body_start + close_rel + "</binary>".len();
+
+        let id = extract_attr_ci(open_tag, "id");
+        let mime = extract_attr_ci(open_tag, "content-type")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let safe_mime = matches!(
+            mime.as_str(),
+            "image/jpeg" | "image/jpg" | "image/png" | "image/webp" | "image/gif"
+        );
+        if let Some(id_val) = id.filter(|s| !s.is_empty()) {
+            if safe_mime && raw_b64.len() <= (MAX_FB2_INLINE_IMAGE_BYTES * 4) / 3 {
+                let cleaned_b64: String = raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                if !cleaned_b64.is_empty() {
+                    let norm_mime = if mime == "image/jpg" {
+                        "image/jpeg".to_owned()
+                    } else {
+                        mime
+                    };
+                    map.insert(id_val, (norm_mime, cleaned_b64));
+                }
+            }
+        }
+    }
+
+    map
+}
+
+fn fb2_fragment_to_html(fragment: &str, binaries: &HashMap<String, (String, String)>) -> String {
+    let mut out = String::with_capacity(fragment.len() + 128);
+    let bytes = fragment.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(end_rel) = fragment[i..].find('>') {
+                let raw_tag = &fragment[i..=i + end_rel];
+                out.push_str(&convert_fb2_tag(raw_tag, binaries));
+                i += end_rel + 1;
+                continue;
+            }
+        }
+        let ch = fragment[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn convert_fb2_tag(raw_tag: &str, binaries: &HashMap<String, (String, String)>) -> String {
+    let trimmed = raw_tag.trim();
+    if trimmed.starts_with("<!--") {
+        return String::new();
+    }
+    let is_close = trimmed.starts_with("</");
+    let inner = trimmed
+        .trim_start_matches("</")
+        .trim_start_matches('<')
+        .trim_end_matches("/>")
+        .trim_end_matches('>')
+        .trim();
+    let name = inner
+        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match (name.as_str(), is_close) {
+        ("title", false) => "<h2>".to_owned(),
+        ("title", true) => "</h2>".to_owned(),
+        ("subtitle", false) => "<h3>".to_owned(),
+        ("subtitle", true) => "</h3>".to_owned(),
+        ("p", false) => "<p>".to_owned(),
+        ("p", true) => "</p>".to_owned(),
+        ("emphasis", false) => "<em>".to_owned(),
+        ("emphasis", true) => "</em>".to_owned(),
+        ("strong", false) => "<strong>".to_owned(),
+        ("strong", true) => "</strong>".to_owned(),
+        ("strikethrough", false) => "<del>".to_owned(),
+        ("strikethrough", true) => "</del>".to_owned(),
+        ("sub", false) => "<sub>".to_owned(),
+        ("sub", true) => "</sub>".to_owned(),
+        ("sup", false) => "<sup>".to_owned(),
+        ("sup", true) => "</sup>".to_owned(),
+        ("code", false) => "<code>".to_owned(),
+        ("code", true) => "</code>".to_owned(),
+        ("epigraph" | "cite", false) => "<blockquote>".to_owned(),
+        ("epigraph" | "cite", true) => "</blockquote>".to_owned(),
+        ("poem" | "stanza", false) => "<div class=\"fb2-poem\">".to_owned(),
+        ("poem" | "stanza", true) => "</div>".to_owned(),
+        ("v", false) => "<p class=\"fb2-verse\">".to_owned(),
+        ("v", true) => "</p>".to_owned(),
+        ("text-author", false) => "<p class=\"fb2-author\"><em>".to_owned(),
+        ("text-author", true) => "</em></p>".to_owned(),
+        ("empty-line", _) => "<hr/>".to_owned(),
+        ("section", false) => "<section>".to_owned(),
+        ("section", true) => "</section>".to_owned(),
+        ("image", false) => {
+            if let Some(href) = extract_attr_ci(raw_tag, "l:href")
+                .or_else(|| extract_attr_ci(raw_tag, "xlink:href"))
+                .or_else(|| extract_attr_ci(raw_tag, "href"))
+            {
+                let key = href.trim().trim_start_matches('#');
+                if let Some((mime, b64)) = binaries.get(key) {
+                    return format!(
+                        "<figure class=\"fb2-figure\"><img src=\"data:{mime};base64,{b64}\" alt=\"\" /></figure>"
+                    );
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+fn extract_attr_ci(tag: &str, attr_name: &str) -> Option<String> {
+    let lower_tag = tag.to_ascii_lowercase();
+    let needle = attr_name.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(rel) = lower_tag[offset..].find(&needle) {
+        let pos = offset + rel;
+        let before_ok = pos == 0
+            || lower_tag.as_bytes()[pos - 1].is_ascii_whitespace()
+            || lower_tag.as_bytes()[pos - 1] == b'<';
+        let after = pos + needle.len();
+        let trimmed = tag[after..].trim_start();
+        if before_ok && trimmed.starts_with('=') {
+            let val_part = trimmed[1..].trim_start();
+            if let Some(quote) = val_part.bytes().next().filter(|&b| b == b'"' || b == b'\'') {
+                let inner = &val_part[1..];
+                if let Some(end) = inner.find(quote as char) {
+                    return Some(inner[..end].to_owned());
+                }
+            }
+        }
+        offset = after;
+    }
+    None
+}
+
+// ============================================================================
+// Plaintext (`.txt` / `.md`) Parser
+// ============================================================================
+
+/// Parses a plaintext (`.txt` / `.md`) file into readable HTML chapters.
+pub fn parse_txt_file(path: &Path, title_hint: &str) -> Result<ParsedEpubBook, ReaderCoreError> {
+    let bytes = fs::read(path)?;
+    let fallback = if title_hint.trim().is_empty() {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled Text")
+    } else {
+        title_hint
+    };
+    parse_txt_bytes(&bytes, fallback)
+}
+
+/// Parses plaintext bytes into chapter-chunked [`ParsedEpubBook`].
+pub fn parse_txt_bytes(bytes: &[u8], title_hint: &str) -> Result<ParsedEpubBook, ReaderCoreError> {
+    let text = decode_text_bytes(bytes);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let raw_paragraphs: Vec<&str> = normalized
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    if raw_paragraphs.is_empty() {
+        return Err(ReaderCoreError::EpubParse(
+            "text file contained no readable content".into(),
+        ));
+    }
+
+    let title = if title_hint.trim().is_empty() {
+        "Untitled Text".to_owned()
+    } else {
+        title_hint.trim().to_owned()
+    };
+
+    let mut chapters: Vec<EpubChapter> = Vec::new();
+    let mut current_title = title.clone();
+    let mut current_html = String::new();
+    let mut current_words = 0usize;
+    let mut total_words = 0usize;
+
+    let flush_chapter = |chapters: &mut Vec<EpubChapter>,
+                         ch_title: &str,
+                         html: &mut String,
+                         words: &mut usize| {
+        if html.is_empty() {
+            return;
+        }
+        let idx = chapters.len();
+        chapters.push(EpubChapter {
+            index: idx,
+            id: format!("txt-ch-{}", idx + 1),
+            href: format!("part-{}", idx + 1),
+            title: ch_title.to_owned(),
+            body_html: std::mem::take(html),
+            word_count: *words,
+        });
+        *words = 0;
+    };
+
+    for para in raw_paragraphs {
+        let is_heading = looks_like_chapter_heading(para);
+        if is_heading && current_words >= 80 {
+            flush_chapter(&mut chapters, &current_title, &mut current_html, &mut current_words);
+            current_title = para.lines().next().unwrap_or(para).trim().to_owned();
+        } else if !is_heading && current_words >= TXT_CHAPTER_WORD_TARGET {
+            flush_chapter(&mut chapters, &current_title, &mut current_html, &mut current_words);
+            current_title = format!("Part {}", chapters.len() + 1);
+        }
+
+        let para_words = para.split_whitespace().count();
+        current_words += para_words;
+        total_words += para_words;
+
+        if is_heading {
+            if chapters.is_empty() && current_html.is_empty() {
+                current_title = para.lines().next().unwrap_or(para).trim().to_owned();
+            }
+            current_html.push_str("<h2>");
+            current_html.push_str(&escape_html_text(para));
+            current_html.push_str("</h2>\n");
+        } else {
+            current_html.push_str("<p>");
+            current_html.push_str(&escape_html_text(para).replace('\n', "<br/>"));
+            current_html.push_str("</p>\n");
+        }
+    }
+
+    flush_chapter(&mut chapters, &current_title, &mut current_html, &mut current_words);
+
+    Ok(ParsedEpubBook {
+        title,
+        author: None,
+        language: None,
+        chapters,
+        total_words,
+    })
+}
+
+fn looks_like_chapter_heading(para: &str) -> bool {
+    if para.len() > 96 || para.contains('\n') {
+        return false;
+    }
+    let trimmed = para.trim();
+    if trimmed.starts_with("# ") || trimmed.starts_with("## ") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("chapter ")
+        || lower.starts_with("part ")
+        || lower.starts_with("book ")
+        || lower.starts_with("глава ")
+        || lower.starts_with("часть ")
+        || lower.starts_with("chapitre ")
+        || lower.starts_with("kapitel ")
+        || lower.starts_with("capítulo ")
+        || lower.starts_with("capitulo ")
+}
+
+// ============================================================================
+// Comic / Manga / Scanned Book Archive (`.cbz`) Reader
+// ============================================================================
+
+/// Scans a `.cbz` ZIP archive and returns its naturally sorted image page list.
+pub fn inspect_cbz_file(path: &Path, title_hint: &str) -> Result<ParsedComicBook, ReaderCoreError> {
+    let bytes = fs::read(path)?;
+    inspect_cbz_bytes(&bytes, title_hint)
+}
+
+/// Scans `.cbz` ZIP bytes and returns its naturally sorted image page list.
+pub fn inspect_cbz_bytes(bytes: &[u8], title_hint: &str) -> Result<ParsedComicBook, ReaderCoreError> {
+    let image_entries = list_sorted_cbz_entries(bytes)?;
+    if image_entries.is_empty() {
+        return Err(ReaderCoreError::EpubParse(
+            "CBZ archive contained no supported image pages (.jpg, .png, .webp, .gif)".into(),
+        ));
+    }
+
+    let pages: Vec<ComicPageInfo> = image_entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, (entry, mime))| ComicPageInfo {
+            index,
+            name: entry.path,
+            mime_type: mime.to_owned(),
+            size_bytes: entry.uncompressed_size,
+        })
+        .collect();
+
+    Ok(ParsedComicBook {
+        title: if title_hint.trim().is_empty() {
+            "Untitled Comic Archive".to_owned()
+        } else {
+            title_hint.trim().to_owned()
+        },
+        page_count: pages.len(),
+        pages,
+    })
+}
+
+/// Extracts and Base64-encodes a single image page (`0`-indexed) from a `.cbz` archive on disk.
+pub fn read_cbz_page_file(
+    path: &Path,
+    page_index: usize,
+) -> Result<ComicPagePayload, ReaderCoreError> {
+    let bytes = fs::read(path)?;
+    read_cbz_page_bytes(&bytes, page_index)
+}
+
+/// Extracts and Base64-encodes a single image page (`0`-indexed) from `.cbz` bytes.
+pub fn read_cbz_page_bytes(
+    bytes: &[u8],
+    page_index: usize,
+) -> Result<ComicPagePayload, ReaderCoreError> {
+    let image_entries = list_sorted_cbz_entries(bytes)?;
+    let (entry, mime) = image_entries.get(page_index).ok_or_else(|| {
+        ReaderCoreError::InvalidRequest(format!(
+            "CBZ page index {page_index} out of bounds (total pages: {})",
+            image_entries.len()
+        ))
+    })?;
+    let unpacked = unpack_zip_entry(bytes, entry, MAX_CBZ_PAGE_BYTES)?;
+    Ok(ComicPagePayload {
+        index: page_index,
+        name: entry.path.clone(),
+        mime_type: (*mime).to_owned(),
+        data_base64: base64::engine::general_purpose::STANDARD.encode(unpacked),
+    })
+}
+
+fn list_sorted_cbz_entries(bytes: &[u8]) -> Result<Vec<(ZipEntryLocation, &'static str)>, ReaderCoreError> {
+    let mut cursor = Cursor::new(bytes);
+    let entries = scan_zip(&mut cursor, false)?;
+
+    let mut image_entries: Vec<(ZipEntryLocation, &'static str)> = entries
+        .into_iter()
+        .filter_map(|entry| {
+            if entry.path.ends_with('/') {
+                return None;
+            }
+            let norm = entry.path.replace('\\', "/");
+            if norm.starts_with("__MACOSX/")
+                || norm
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|fname| fname.starts_with('.'))
+            {
+                return None;
+            }
+            let mime = image_mime_for_path(&norm)?;
+            Some((entry, mime))
+        })
+        .collect();
+
+    image_entries.sort_by(|a, b| natural_cmp(&a.0.path, &b.0.path));
+    Ok(image_entries)
+}
+
+fn image_mime_for_path(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if lower.ends_with(".png") {
+        Some("image/png")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".gif") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn unpack_zip_entry(
+    zip_bytes: &[u8],
+    entry: &ZipEntryLocation,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReaderCoreError> {
+    let start = entry.payload_offset as usize;
+    let end = start
+        .checked_add(entry.compressed_size as usize)
+        .ok_or_else(|| ReaderCoreError::EpubParse("ZIP entry offset overflow".into()))?;
+    if end > zip_bytes.len() {
+        return Err(ReaderCoreError::EpubParse(format!(
+            "ZIP entry '{}' exceeds buffer length",
+            entry.path
+        )));
+    }
+    let raw_slice = &zip_bytes[start..end];
+    match entry.compression_flag {
+        CompressionFlag::None => {
+            if raw_slice.len() > max_bytes {
+                return Err(ReaderCoreError::EpubParse(format!(
+                    "ZIP entry '{}' exceeds {max_bytes} byte limit",
+                    entry.path
+                )));
+            }
+            Ok(raw_slice.to_vec())
+        }
+        CompressionFlag::ZipDeflate => {
+            let mut dec = DeflateDecoder::new(raw_slice).take((max_bytes + 1) as u64);
+            let mut out = Vec::with_capacity(entry.uncompressed_size.min(4 * 1024 * 1024) as usize);
+            dec.read_to_end(&mut out)?;
+            if out.len() > max_bytes {
+                return Err(ReaderCoreError::EpubParse(format!(
+                    "ZIP entry '{}' exceeds {max_bytes} byte limit after inflation",
+                    entry.path
+                )));
+            }
+            Ok(out)
+        }
+        CompressionFlag::ZipZstd | CompressionFlag::Unsupported => Err(ReaderCoreError::EpubParse(
+            format!("unsupported ZIP compression for entry '{}'", entry.path),
+        )),
+    }
+}
+
+/// Natural case-insensitive filename comparison so `page2.jpg` sorts before `page10.jpg`.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ia = a.chars().peekable();
+    let mut ib = b.chars().peekable();
+
+    loop {
+        match (ia.peek(), ib.peek()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(&ca), Some(&cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(&c) = ia.peek() {
+                    if c.is_ascii_digit() {
+                        na.push(c);
+                        ia.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut nb = String::new();
+                while let Some(&c) = ib.peek() {
+                    if c.is_ascii_digit() {
+                        nb.push(c);
+                        ib.next();
+                    } else {
+                        break;
+                    }
+                }
+                let ta = na.trim_start_matches('0');
+                let tb = nb.trim_start_matches('0');
+                let ord = ta
+                    .len()
+                    .cmp(&tb.len())
+                    .then_with(|| ta.cmp(tb))
+                    .then_with(|| na.len().cmp(&nb.len()));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(&ca), Some(&cb)) => {
+                let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                ia.next();
+                ib.next();
+            }
+        }
+    }
+}
+
+// ============================================================================
+// International Text Decoding (UTF-8, UTF-16 LE/BE, Windows-1251 Cyrillic)
+// ============================================================================
+
+fn decode_xml_document_bytes(bytes: &[u8]) -> String {
+    if let Some(decoded) = decode_utf16_bom(bytes) {
+        return decoded;
+    }
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let head = String::from_utf8_lossy(&stripped[..stripped.len().min(256)]).to_ascii_lowercase();
+    if head.contains("windows-1251") || head.contains("cp1251") {
+        return decode_cp1251(stripped);
+    }
+    match std::str::from_utf8(stripped) {
+        Ok(s) => s.to_owned(),
+        Err(_) => decode_cp1251(stripped),
+    }
+}
+
+fn decode_text_bytes(bytes: &[u8]) -> String {
+    if let Some(decoded) = decode_utf16_bom(bytes) {
+        return decoded;
+    }
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    match std::str::from_utf8(stripped) {
+        Ok(s) => s.to_owned(),
+        Err(_) => decode_cp1251(stripped),
+    }
+}
+
+fn decode_utf16_bom(bytes: &[u8]) -> Option<String> {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    None
+}
+
+/// Complete Windows-1251 (`CP1251`) high-byte table (`0x80..=0xFF`) for legacy Russian,
+/// Ukrainian, Bulgarian, Belarusian, and Serbian `.fb2` / `.txt` books.
+#[rustfmt::skip]
+const CP1251_HIGH: [char; 128] = [
+    '\u{0402}', '\u{0403}', '\u{201A}', '\u{0453}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{20AC}', '\u{2030}', '\u{0409}', '\u{2039}', '\u{040A}', '\u{040C}', '\u{040B}', '\u{040F}',
+    '\u{0452}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{FFFD}', '\u{2122}', '\u{0459}', '\u{203A}', '\u{045A}', '\u{045C}', '\u{045B}', '\u{045F}',
+    '\u{00A0}', '\u{040E}', '\u{045E}', '\u{0408}', '\u{00A4}', '\u{0490}', '\u{00A6}', '\u{00A7}',
+    '\u{0401}', '\u{00A9}', '\u{0404}', '\u{00AB}', '\u{00AC}', '\u{00AD}', '\u{00AE}', '\u{0407}',
+    '\u{00B0}', '\u{00B1}', '\u{0406}', '\u{0456}', '\u{0491}', '\u{00B5}', '\u{00B6}', '\u{00B7}',
+    '\u{0451}', '\u{2116}', '\u{0454}', '\u{00BB}', '\u{0458}', '\u{0405}', '\u{0455}', '\u{0457}',
+    '\u{0410}', '\u{0411}', '\u{0412}', '\u{0413}', '\u{0414}', '\u{0415}', '\u{0416}', '\u{0417}',
+    '\u{0418}', '\u{0419}', '\u{041A}', '\u{041B}', '\u{041C}', '\u{041D}', '\u{041E}', '\u{041F}',
+    '\u{0420}', '\u{0421}', '\u{0422}', '\u{0423}', '\u{0424}', '\u{0425}', '\u{0426}', '\u{0427}',
+    '\u{0428}', '\u{0429}', '\u{042A}', '\u{042B}', '\u{042C}', '\u{042D}', '\u{042E}', '\u{042F}',
+    '\u{0430}', '\u{0431}', '\u{0432}', '\u{0433}', '\u{0434}', '\u{0435}', '\u{0436}', '\u{0437}',
+    '\u{0438}', '\u{0439}', '\u{043A}', '\u{043B}', '\u{043C}', '\u{043D}', '\u{043E}', '\u{043F}',
+    '\u{0440}', '\u{0441}', '\u{0442}', '\u{0443}', '\u{0444}', '\u{0445}', '\u{0446}', '\u{0447}',
+    '\u{0448}', '\u{0449}', '\u{044A}', '\u{044B}', '\u{044C}', '\u{044D}', '\u{044E}', '\u{044F}',
+];
+
+fn decode_cp1251(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b < 0x80 {
+            out.push(b as char);
+        } else {
+            out.push(CP1251_HIGH[(b - 0x80) as usize]);
+        }
+    }
+    out
+}
+
+fn escape_html_text(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::epub::build_store_zip;
+
+    #[test]
+    fn parses_utf8_and_zipped_fb2_with_metadata_sections_and_sanitization() {
+        let fb2 = r##"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+  <description>
+    <title-info>
+      <author>
+        <first-name>Фёдор</first-name>
+        <last-name>Достоевский</last-name>
+      </author>
+      <book-title>Преступление и наказание</book-title>
+      <lang>ru</lang>
+      <annotation><p>Классический роман о совести и искуплении.</p></annotation>
+    </title-info>
+  </description>
+  <body>
+    <section>
+      <title><p>Часть первая</p></title>
+      <epigraph><p>В начале июля, в чрезвычайно жаркое время...</p></epigraph>
+      <p>Текст главы с <emphasis>акцентом</emphasis> и <script>alert(1)</script>защитой.</p>
+      <image l:href="#cover.png"/>
+    </section>
+    <section>
+      <title><p>Часть вторая</p></title>
+      <p>Продолжение повествования.</p>
+    </section>
+  </body>
+  <binary id="cover.png" content-type="image/png">iVBORw0KGgo=</binary>
+</FictionBook>"##;
+
+        let parsed = parse_fb2_bytes(fb2.as_bytes()).unwrap();
+        assert_eq!(parsed.title, "Преступление и наказание");
+        assert_eq!(parsed.author.as_deref(), Some("Фёдор Достоевский"));
+        assert_eq!(parsed.language.as_deref(), Some("ru"));
+        assert_eq!(parsed.chapters.len(), 3); // annotation + 2 sections
+        assert_eq!(parsed.chapters[1].title, "Часть первая");
+        assert!(parsed.chapters[1].body_html.contains("<em>акцентом</em>"));
+        assert!(!parsed.chapters[1].body_html.contains("<script>"));
+        assert!(parsed.chapters[1].body_html.contains("data:image/png;base64,iVBORw0KGgo="));
+
+        // Zipped `.fb2.zip` container must parse identically
+        let zipped = build_store_zip(&[("book.fb2".to_owned(), fb2.as_bytes().to_vec())]);
+        let parsed_zip = parse_fb2_bytes(&zipped).unwrap();
+        assert_eq!(parsed_zip.title, parsed.title);
+        assert_eq!(parsed_zip.chapters.len(), parsed.chapters.len());
+    }
+
+    #[test]
+    fn decodes_legacy_windows_1251_cyrillic_fb2() {
+        // "Привет" in CP1251 = [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]
+        let mut raw = b"<?xml version=\"1.0\" encoding=\"windows-1251\"?><FictionBook><description><title-info><book-title>".to_vec();
+        raw.extend_from_slice(&[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]);
+        raw.extend_from_slice(b"</book-title><lang>ru</lang></title-info></description><body><section><p>");
+        raw.extend_from_slice(&[0xCC, 0xE8, 0xF0]); // "Мир"
+        raw.extend_from_slice(b"</p></section></body></FictionBook>");
+
+        let parsed = parse_fb2_bytes(&raw).unwrap();
+        assert_eq!(parsed.title, "Привет");
+        assert!(parsed.chapters[0].body_html.contains("Мир"));
+    }
+
+    #[test]
+    fn inspects_cbz_with_natural_page_order_and_extracts_base64() {
+        let cbz = build_store_zip(&[
+            ("__MACOSX/._page1.jpg".to_owned(), vec![0xFF, 0xD8]),
+            ("vol1/page10.jpg".to_owned(), b"JPEG-TEN".to_vec()),
+            ("vol1/page2.jpg".to_owned(), b"JPEG-TWO".to_vec()),
+            ("vol1/page1.png".to_owned(), b"PNG-ONE".to_vec()),
+            ("vol1/ComicInfo.xml".to_owned(), b"<ComicInfo/>".to_vec()),
+        ]);
+
+        let info = inspect_cbz_bytes(&cbz, "Sample Manga").unwrap();
+        assert_eq!(info.title, "Sample Manga");
+        assert_eq!(info.page_count, 3);
+        assert_eq!(info.pages[0].name, "vol1/page1.png");
+        assert_eq!(info.pages[0].mime_type, "image/png");
+        assert_eq!(info.pages[1].name, "vol1/page2.jpg");
+        assert_eq!(info.pages[2].name, "vol1/page10.jpg");
+
+        let page2 = read_cbz_page_bytes(&cbz, 1).unwrap();
+        assert_eq!(page2.mime_type, "image/jpeg");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&page2.data_base64)
+            .unwrap();
+        assert_eq!(decoded, b"JPEG-TWO");
+    }
+
+    #[test]
+    fn parses_txt_into_chapters_and_escapes_html() {
+        let filler = "word ".repeat(90);
+        let txt = format!(
+            "Chapter 1: Dawn\n\n{filler}<script>evil()</script>\n\nChapter 2: Noon\n\nSecond chapter body."
+        );
+        let parsed = parse_txt_bytes(txt.as_bytes(), "Field Notes").unwrap();
+        assert_eq!(parsed.chapters.len(), 2);
+        assert_eq!(parsed.chapters[0].title, "Chapter 1: Dawn");
+        assert_eq!(parsed.chapters[1].title, "Chapter 2: Noon");
+        assert!(!parsed.chapters[0].body_html.contains("<script>"));
+        assert!(parsed.chapters[0].body_html.contains("&lt;script&gt;"));
+    }
+}
