@@ -24,6 +24,7 @@ pub use config::{ReaderSettings, DEFAULT_ROLLING_CACHE_BYTES, DEFAULT_UPLOAD_LIM
 pub use engine::{
     AppStatusSnapshot, CuratorSyncStatus, CuratorSyncSummary, DownloadJob, DownloadRequest,
     DownloadState, PackImportReport, ReaderEngine, ReaderSearchRequest, StorageLocationUpdate,
+    SwarmTrackerImportReport, SwarmTrackerPreview,
 };
 pub use epub::{
     build_minimal_epub_bytes, parse_epub_bytes, parse_epub_file, sanitize_reader_html, EpubChapter,

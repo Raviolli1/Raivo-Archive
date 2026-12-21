@@ -13,15 +13,17 @@ use index_compiler::{compile_tantivy_shard, ShardCompileOptions};
 use manifest::{
     parse_ed25519_pubkey, parse_raivo_uri, CuratorInvite, CuratorKeypair, CuratorPack,
     CuratorSubscription, DiscoveredCurator, FederatedSearchResponse, GovernancePolicy, RaivoLink,
-    RecommendedCurator, RootManifestPayload, SignedRootManifest, BEP44_DEFAULT_SALT,
-    MANIFEST_SCHEMA_VERSION,
+    RecommendedCurator, RootManifestPayload, SignedRootManifest, SwarmTrackerFilter,
+    BEP44_DEFAULT_SALT, MANIFEST_SCHEMA_VERSION,
 };
+use pin_daemon::PinCatalogFile;
 use reader_core::{
     build_minimal_epub_bytes, AppStatusSnapshot, CachedBookEntry, CuratorSyncSummary, DownloadJob,
     DownloadRequest, NostrDirectoryRefreshReport, NostrIdentityView, NostrPublishReport,
     NostrRelayPreset, NostrRelaySubscription, OpdsCatalogPreset, OpdsCatalogView, PackImportReport,
     ParsedEpubBook, ReaderEngine, ReaderSearchRequest, ReaderSettings, ReadingProgress,
-    StorageLocationUpdate, UpdateCheckResult, WifiSyncStatus,
+    StorageLocationUpdate, SwarmTrackerImportReport, SwarmTrackerPreview, UpdateCheckResult,
+    WifiSyncStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -931,6 +933,92 @@ async fn publish_book_to_nostr(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SwarmTrackerRequest {
+    pub input: String,
+    pub alias: Option<String>,
+    pub min_seeders: Option<u32>,
+    pub max_seeders: Option<u32>,
+    pub match_query: Option<String>,
+    pub limit: Option<usize>,
+    pub sort_rarest_first: Option<bool>,
+}
+
+impl SwarmTrackerRequest {
+    fn to_filter(&self) -> SwarmTrackerFilter {
+        SwarmTrackerFilter {
+            min_seeders: self.min_seeders,
+            max_seeders: self.max_seeders,
+            min_size_bytes: None,
+            max_size_bytes: None,
+            match_query: self
+                .match_query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            groups: Vec::new(),
+            limit: self.limit.filter(|&n| n > 0),
+            sort_rarest_first: self.sort_rarest_first.unwrap_or(true),
+        }
+    }
+}
+
+#[tauri::command]
+async fn preview_swarm_tracker(
+    state: State<'_, AppState>,
+    req: SwarmTrackerRequest,
+) -> Result<SwarmTrackerPreview, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let filter = req.to_filter();
+        engine
+            .preview_swarm_tracker_input(&req.input, &filter)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_swarm_tracker_catalog(
+    state: State<'_, AppState>,
+    req: SwarmTrackerRequest,
+) -> Result<SwarmTrackerImportReport, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let filter = req.to_filter();
+        let alias = req
+            .alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Imported Swarm Tracker")
+            .to_owned();
+        engine
+            .import_swarm_tracker_as_curator(alias, &req.input, &filter)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn export_swarm_tracker_pin_catalog(
+    state: State<'_, AppState>,
+    req: SwarmTrackerRequest,
+) -> Result<PinCatalogFile, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let filter = req.to_filter();
+        engine
+            .export_swarm_tracker_pin_catalog(&req.input, &filter)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// First-run convenience command compiling a small local public-domain Phase 3 Tantivy shard
 /// + genuine `.epub` and `.pdf` fixtures so new users can test search, reading, and KOReader
 /// Wi-Fi Sync immediately without any CLI setup.
@@ -1430,6 +1518,9 @@ pub fn run() {
             discover_nostr_directory,
             publish_curator_to_nostr,
             publish_book_to_nostr,
+            preview_swarm_tracker,
+            import_swarm_tracker_catalog,
+            export_swarm_tracker_pin_catalog,
             start_download,
             list_downloads,
             list_local_library,

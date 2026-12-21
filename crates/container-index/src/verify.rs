@@ -51,6 +51,8 @@ pub enum VerifyError {
     Bep52Mismatch { expected: String, actual: String },
     #[error("missing torrent file on disk: '{0}'")]
     MissingTorrentFile(String),
+    #[error("ZIP local file header resolution failed: {0}")]
+    ZipHeader(String),
 }
 
 /// Verified extraction output alongside the number of raw piece bytes fetched.
@@ -110,8 +112,13 @@ pub fn extract_and_verify_from_stream<R: Read + Seek>(
 
     let raw_piece_bytes_read = raw_pieces_buf.len() as u64;
     let slice_start = record.intra_piece_offset as usize;
-    let slice_end = slice_start + record.byte_length as usize;
-    let stored_payload = &raw_pieces_buf[slice_start..slice_end];
+    let stored_payload = if crate::zip::is_deferred_lfh_zip_record(record) {
+        crate::zip::resolve_lfh_payload_slice(&raw_pieces_buf, slice_start, record.byte_length)
+            .map_err(|e| VerifyError::ZipHeader(e.to_string()))?
+    } else {
+        let slice_end = slice_start + record.byte_length as usize;
+        &raw_pieces_buf[slice_start..slice_end]
+    };
 
     let extracted = match record.compression_flag {
         CompressionFlag::None => stored_payload.to_vec(),

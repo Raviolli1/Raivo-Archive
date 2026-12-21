@@ -21,12 +21,15 @@ import type {
   OpdsCatalogView,
   PackImportReport,
   ParsedEpubBook,
+  PinCatalogFile,
   ReaderSearchRequest,
   ReaderSettings,
   ReadingProgress,
   SampleBootstrapResult,
   StarterCatalogInfo,
   StorageLocationUpdate,
+  SwarmTrackerImportReport,
+  SwarmTrackerPreview,
   UpdateCheckResult,
   UpdateInstallOutcome,
   WifiSyncStatus,
@@ -209,7 +212,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
   const used = previewBooks.reduce((a, b) => a + b.size_bytes, 0);
   const uploaded = previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
   return {
-    app_version: '0.6.0',
+    app_version: '0.7.0',
     data_dir: '~/.local/share/org.raivoarchive.reader',
     effective_books_dir:
       previewSettings.books_storage_dir ?? '~/.local/share/org.raivoarchive.reader/books',
@@ -1210,6 +1213,148 @@ export async function publishBookToNostr(fileSha256: string): Promise<NostrPubli
     rejected_relays: [],
   };
 }
+
+export interface SwarmTrackerRequestParam {
+  input: string;
+  alias?: string | null;
+  min_seeders?: number | null;
+  max_seeders?: number | null;
+  match_query?: string | null;
+  limit?: number | null;
+  sort_rarest_first?: boolean;
+}
+
+function buildPreviewSwarmEntries(input: string) {
+  const magnets = input.match(/magnet:\?[^\s"'<>]+/gi) ?? [];
+  const hashes = input.match(/\b[0-9a-fA-F]{40}\b/g) ?? [];
+  const entries = [
+    ...magnets.map((m, idx) => ({
+      infohash_v1: (m.match(/btih:([0-9a-fA-F]{40})/i)?.[1] ?? `000000000000000000000000000000000000000${idx}`).toLowerCase(),
+      infohash_v2: null,
+      magnet_uri: m,
+      name: decodeURIComponent(m.match(/dn=([^&]+)/i)?.[1] ?? `Imported Magnet #${idx + 1}`).replace(/\+/g, ' '),
+      size_bytes: 0,
+      seeders: 2,
+      leechers: 1,
+      group: 'imported',
+      trackers: [],
+      web_seeds: [],
+      torrent_url: null,
+    })),
+    ...hashes
+      .filter((h) => !magnets.some((m) => m.toLowerCase().includes(h.toLowerCase())))
+      .map((h) => ({
+        infohash_v1: h.toLowerCase(),
+        infohash_v2: null,
+        magnet_uri: `magnet:?xt=urn:btih:${h.toLowerCase()}`,
+        name: `torrent_${h.slice(0, 12).toLowerCase()}`,
+        size_bytes: 0,
+        seeders: 1,
+        leechers: 0,
+        group: 'imported',
+        trackers: [],
+        web_seeds: [],
+        torrent_url: null,
+      })),
+  ];
+  return entries;
+}
+
+export async function previewSwarmTracker(
+  req: SwarmTrackerRequestParam
+): Promise<SwarmTrackerPreview> {
+  if (isTauriRuntime()) {
+    return invoke<SwarmTrackerPreview>('preview_swarm_tracker', {
+      req: {
+        input: req.input,
+        alias: req.alias ?? null,
+        min_seeders: req.min_seeders ?? null,
+        max_seeders: req.max_seeders ?? null,
+        match_query: req.match_query ?? null,
+        limit: req.limit ?? null,
+        sort_rarest_first: req.sort_rarest_first ?? true,
+      },
+    });
+  }
+  const entries = buildPreviewSwarmEntries(req.input);
+  if (entries.length === 0) {
+    throw new Error('Could not parse any torrent infohashes or magnet URIs in browser preview mode.');
+  }
+  return {
+    total_parsed: entries.length,
+    matched_count: entries.length,
+    endangered_count: entries.filter((e) => (e.seeders ?? 99) <= 3).length,
+    total_bytes: entries.reduce((a, b) => a + b.size_bytes, 0),
+    sample_entries: entries.slice(0, 25),
+  };
+}
+
+export async function importSwarmTrackerCatalog(
+  req: SwarmTrackerRequestParam
+): Promise<SwarmTrackerImportReport> {
+  if (isTauriRuntime()) {
+    return invoke<SwarmTrackerImportReport>('import_swarm_tracker_catalog', {
+      req: {
+        input: req.input,
+        alias: req.alias ?? null,
+        min_seeders: req.min_seeders ?? null,
+        max_seeders: req.max_seeders ?? null,
+        match_query: req.match_query ?? null,
+        limit: req.limit ?? null,
+        sort_rarest_first: req.sort_rarest_first ?? true,
+      },
+    });
+  }
+  const preview = await previewSwarmTracker(req);
+  const alias = req.alias?.trim() || 'Imported Swarm Tracker';
+  const subs = await addCuratorSubscription({
+    alias,
+    key_or_policy: `pk:imported-${Date.now()}`,
+    trust_priority: 65,
+    local_shard_dir: `/local/imported_trackers/${alias.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    nostr_relays: [],
+    mirror_urls: [],
+  });
+  return {
+    alias,
+    entries_imported: preview.matched_count,
+    shard_dir: `/local/imported_trackers/${alias.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    subscriptions: subs,
+  };
+}
+
+export async function exportSwarmTrackerPinCatalog(
+  req: SwarmTrackerRequestParam
+): Promise<PinCatalogFile> {
+  if (isTauriRuntime()) {
+    return invoke<PinCatalogFile>('export_swarm_tracker_pin_catalog', {
+      req: {
+        input: req.input,
+        alias: req.alias ?? null,
+        min_seeders: req.min_seeders ?? null,
+        max_seeders: req.max_seeders ?? null,
+        match_query: req.match_query ?? null,
+        limit: req.limit ?? null,
+        sort_rarest_first: req.sort_rarest_first ?? true,
+      },
+    });
+  }
+  const preview = await previewSwarmTracker(req);
+  return {
+    schema_version: 1,
+    candidates: preview.sample_entries.map((e) => ({
+      shard_id: e.name,
+      infohash: e.infohash_v2 ?? e.infohash_v1 ?? '',
+      size_bytes: e.size_bytes || 50 * 1024 * 1024,
+      tier: 'community_shard',
+      torrent_path: null,
+      magnet_uri: e.magnet_uri ?? null,
+      web_seeds: e.web_seeds ?? [],
+      direct_peers: [],
+    })),
+  };
+}
+
 
 
 

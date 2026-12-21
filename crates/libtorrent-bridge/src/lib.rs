@@ -254,6 +254,13 @@ impl LibtorrentSession {
         Ok(self.inner.torrent_status(handle_id)?)
     }
 
+    /// Exports the bencoded `.torrent` bytes for a handle once metadata is available
+    /// (including metadata fetched via `BEP 9` `ut_metadata` from a bare magnet URI),
+    /// preserving the exact verbatim info dictionary and infohash.
+    pub fn export_torrent_bytes(&self, handle_id: i64) -> Result<Vec<u8>, BridgeError> {
+        Ok(self.inner.export_torrent_bytes(handle_id)?)
+    }
+
     /// Immediately pauses all network activity in this `libtorrent-rasterbar` session
     /// (used by the Phase 5 privacy kill-switch if I2P SAM / SOCKS5 / WireGuard drops).
     pub fn pause(&self) {
@@ -337,6 +344,29 @@ impl LibtorrentSession {
     ) -> Result<DhtMutableItem, BridgeError> {
         let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
         Ok(self.inner.dht_get_mutable_bep44(public_key, salt, ms)?)
+    }
+
+    /// Blocks until `BEP 9` (`ut_metadata`) resolves the torrent metadata dictionary
+    /// (`has_metadata == true`), or returns [`BridgeError::Timeout`].
+    pub fn wait_for_metadata(
+        &self,
+        handle_id: i64,
+        timeout: Duration,
+    ) -> Result<TorrentStatusInfo, BridgeError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let st = self.status(handle_id)?;
+            if st.has_metadata {
+                return Ok(st);
+            }
+            if Instant::now() >= deadline {
+                return Err(BridgeError::Timeout {
+                    timeout,
+                    context: "waiting for BEP 9 torrent metadata",
+                });
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     /// Blocks until every piece in `[start_piece..=end_piece]` is verified locally,
@@ -583,5 +613,79 @@ mod tests {
         assert!(nodes[3].is_paused());
         nodes[3].resume();
         assert!(!nodes[3].is_paused());
+    }
+
+    /// Live loopback `BEP 9` (`ut_metadata`) test:
+    /// Seeder serves a multi-file hybrid torrent; Harvester joins ONLY by bare
+    /// `magnet:?xt=urn:btih:...` URI with `default_dont_download = true`, waits for
+    /// BEP 9 metadata, exports `.torrent` bytes, and verifies exact infohash, piece
+    /// hashes, and file list while downloading ZERO payload bytes!
+    #[test]
+    fn loopback_bep9_metadata_export_downloads_zero_payload_bytes() {
+        let dir = tempdir().unwrap();
+        let seed_dir = dir.path().join("seed");
+        let bundle_dir = seed_dir.join("corpus_bundle");
+        let harvest_dir = dir.path().join("harvest");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        fs::create_dir_all(&harvest_dir).unwrap();
+
+        let f1: Vec<u8> = (0..40_000).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+        let f2: Vec<u8> = (0..25_000).map(|i| ((i * 31 + 11) % 251) as u8).collect();
+        fs::write(bundle_dir.join("alpha.pdf"), &f1).unwrap();
+        fs::write(bundle_dir.join("beta.epub"), &f2).unwrap();
+
+        let created = create_torrent(&bundle_dir, 16_384, false, vec![], "bep9 test").unwrap();
+        assert_eq!(created.v1_infohash.len(), 40);
+        let original_meta = TorrentMeta::from_bytes(&created.torrent_bytes).unwrap();
+
+        let seeder = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        let harvester = LibtorrentSession::new(&loopback_session_config()).unwrap();
+
+        let seed_h = seeder
+            .add_torrent_bytes(&created.torrent_bytes, &seed_dir, true, false, false)
+            .unwrap();
+        seeder.wait_for_seeding(seed_h, Duration::from_secs(10)).unwrap();
+
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&dn=corpus_bundle",
+            created.v1_infohash
+        );
+        let harv_h = harvester
+            .add_magnet_uri(&magnet, &harvest_dir, true, false)
+            .unwrap();
+        harvester
+            .connect_peer(harv_h, "127.0.0.1", seeder.listen_port())
+            .unwrap();
+
+        let st = harvester
+            .wait_for_metadata(harv_h, Duration::from_secs(10))
+            .unwrap();
+        assert!(st.has_metadata);
+        assert_eq!(st.total_payload_download, 0);
+
+        let exported_bytes = harvester.export_torrent_bytes(harv_h).unwrap();
+        let exported_meta = TorrentMeta::from_bytes(&exported_bytes).unwrap();
+        assert_eq!(exported_meta.v1_infohash_hex(), original_meta.v1_infohash_hex());
+        assert_eq!(exported_meta.piece_length, original_meta.piece_length);
+        assert_eq!(exported_meta.v1_pieces, original_meta.v1_pieces);
+        let orig_paths: Vec<&str> = original_meta
+            .files
+            .iter()
+            .filter(|f| !f.is_pad)
+            .map(|f| f.path.as_str())
+            .collect();
+        let exp_paths: Vec<&str> = exported_meta
+            .files
+            .iter()
+            .filter(|f| !f.is_pad)
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(exp_paths, orig_paths);
+
+        // Give the session a brief moment and confirm still ZERO payload pieces were downloaded.
+        std::thread::sleep(Duration::from_millis(150));
+        let st_after = harvester.status(harv_h).unwrap();
+        assert_eq!(st_after.have_pieces, 0);
+        assert_eq!(st_after.total_payload_download, 0);
     }
 }

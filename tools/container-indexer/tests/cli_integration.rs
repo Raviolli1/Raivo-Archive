@@ -129,3 +129,120 @@ fn cli_index_inspect_and_verify_slice_end_to_end() {
     assert_eq!(verify_json["container_type"], "zip");
     assert_eq!(fs::read(&extracted_paper).unwrap(), paper_bytes);
 }
+
+#[test]
+fn cli_harvest_bep9_zip_tail_and_catalog_export() {
+    use libtorrent_bridge::{loopback_session_config, LibtorrentSession};
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let seed_dir = dir.path().join("seed");
+    let saved_torrents = dir.path().join("saved_torrents");
+    fs::create_dir_all(&seed_dir).unwrap();
+
+    let filler: Vec<u8> = (0..120_000).map(|i| ((i * 7 + 1) % 251) as u8).collect();
+    let paper = b"Zero-Full-Download Remote ZIP Tail Harvesting Paper ".repeat(300);
+    let zip_bytes = build_test_zip(&[
+        ("padding.bin", &filler, false),
+        ("articles/paper.pdf", &paper, true),
+    ]);
+    fs::write(seed_dir.join("remote_archive.zip"), &zip_bytes).unwrap();
+
+    let piece_len = 16_384u32;
+    let mut pieces = Vec::new();
+    for chunk in zip_bytes.chunks(piece_len as usize) {
+        pieces.extend_from_slice(&Sha1::digest(chunk));
+    }
+    let info = OwnedBencode::Dict(vec![
+        (b"length".to_vec(), OwnedBencode::Int(zip_bytes.len() as i64)),
+        (b"name".to_vec(), OwnedBencode::bytes("remote_archive.zip")),
+        (b"piece length".to_vec(), OwnedBencode::Int(piece_len as i64)),
+        (b"pieces".to_vec(), OwnedBencode::Bytes(pieces)),
+    ]);
+    let torrent_bytes = OwnedBencode::Dict(vec![(b"info".to_vec(), info)]).encode();
+    let meta = container_index::TorrentMeta::from_bytes(&torrent_bytes).unwrap();
+    let v1_ih = meta.v1_infohash_hex().unwrap();
+
+    // Seed over loopback
+    let seeder = LibtorrentSession::new(&loopback_session_config()).unwrap();
+    let sh = seeder
+        .add_torrent_bytes(&torrent_bytes, &seed_dir, true, false, false)
+        .unwrap();
+    seeder.wait_for_seeding(sh, Duration::from_secs(10)).unwrap();
+    let peer = format!("127.0.0.1:{}", seeder.listen_port());
+
+    // Create a mock swarm tracker feed JSON with 1 endangered swarm (ours) + 1 over-seeded swarm
+    let tracker_path = dir.path().join("swarm_tracker.json");
+    fs::write(
+        &tracker_path,
+        serde_json::json!({
+            "torrents": [
+                {
+                    "name": "remote_archive.zip",
+                    "infohash": v1_ih,
+                    "size_bytes": zip_bytes.len(),
+                    "seeders": 2,
+                    "group": "scimag"
+                },
+                {
+                    "name": "popular_ignored.zip",
+                    "infohash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "size_bytes": 1000000,
+                    "seeders": 80,
+                    "group": "scimag"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_container-indexer");
+    let parquet_out = dir.path().join("harvested.parquet");
+    let catalog_out = dir.path().join("pin_catalog.json");
+
+    let harvest = Command::new(bin)
+        .args([
+            "harvest",
+            "--tracker",
+            tracker_path.to_str().unwrap(),
+            "--max-seeders",
+            "5",
+            "--peer",
+            &peer,
+            "--output",
+            parquet_out.to_str().unwrap(),
+            "--save-torrents-dir",
+            saved_torrents.to_str().unwrap(),
+            "--pin-catalog-output",
+            catalog_out.to_str().unwrap(),
+            "--timeout-secs",
+            "20",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        harvest.status.success(),
+        "harvest failed: {}",
+        String::from_utf8_lossy(&harvest.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&harvest.stdout).unwrap();
+    assert_eq!(summary["torrents_harvested"], 1);
+    assert_eq!(summary["records_emitted"], 2);
+    assert!(
+        summary["zip_tail_bytes_downloaded"].as_u64().unwrap() < zip_bytes.len() as u64,
+        "expected tail-only download"
+    );
+
+    let records = container_index::read_records_parquet(&parquet_out).unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records
+        .iter()
+        .any(|r| r.inner_path.as_deref() == Some("articles/paper.pdf")));
+
+    let catalog: pin_daemon::PinCatalogFile =
+        serde_json::from_slice(&fs::read(&catalog_out).unwrap()).unwrap();
+    assert_eq!(catalog.candidates.len(), 1);
+    assert_eq!(catalog.candidates[0].infohash, v1_ih);
+    assert!(catalog.candidates[0].torrent_path.as_ref().unwrap().is_file());
+}

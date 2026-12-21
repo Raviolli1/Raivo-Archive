@@ -714,6 +714,52 @@ TorrentStatusInfo BridgeSession::torrent_status(int64_t handle_id) const {
     return info;
 }
 
+rust::Vec<uint8_t> BridgeSession::export_torrent_bytes(int64_t handle_id) const {
+    lt::torrent_handle h;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        h = impl_->lookup_locked(handle_id);
+    }
+    auto ti = h.torrent_file();
+    if (!ti || !ti->is_valid()) {
+        throw std::runtime_error("torrent metadata is not yet available (BEP 9 pending)");
+    }
+
+    lt::create_torrent ct(*ti);
+
+    // Preserve any trackers or web seeds attached via the magnet URI in addition
+    // to those already inside torrent_info.
+    std::set<std::string> seen_trackers;
+    for (const auto& tr : ti->trackers()) {
+        seen_trackers.insert(tr.url);
+    }
+    for (const auto& tr : h.trackers()) {
+        if (!tr.url.empty() && seen_trackers.insert(tr.url).second) {
+            ct.add_tracker(tr.url, tr.tier);
+        }
+    }
+
+    std::set<std::string> seen_seeds;
+    for (const auto& ws : ti->web_seeds()) {
+        seen_seeds.insert(ws.url);
+    }
+    for (const auto& url : h.url_seeds()) {
+        if (!url.empty() && seen_seeds.insert(url).second) {
+            ct.add_url_seed(url);
+        }
+    }
+
+    std::vector<char> encoded;
+    lt::bencode(std::back_inserter(encoded), ct.generate());
+
+    rust::Vec<uint8_t> out;
+    out.reserve(encoded.size());
+    for (char c : encoded) {
+        out.push_back(static_cast<uint8_t>(c));
+    }
+    return out;
+}
+
 rust::Vec<rust::String> BridgeSession::dht_get_peers_blocking(rust::Str infohash_hex,
                                                               uint32_t timeout_ms) const {
     std::string ih_str(infohash_hex);

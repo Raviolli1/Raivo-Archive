@@ -66,6 +66,8 @@ public:
 
     TorrentStatusInfo torrent_status(int64_t handle_id) const;
 
+    rust::Vec<uint8_t> export_torrent_bytes(int64_t handle_id) const;
+
     rust::Vec<rust::String> dht_get_peers_blocking(rust::Str infohash_hex,
                                                    uint32_t timeout_ms) const;
 

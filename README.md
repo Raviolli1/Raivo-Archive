@@ -27,7 +27,7 @@ You do **not** need a terminal, Docker, or any technical knowledge to use Raivo 
    - If Windows SmartScreen displays a warning for an unsigned open-source installer, click **More info → Run anyway**.
    - Required WebView2 components are installed automatically if missing, and future `.msi` releases upgrade cleanly in place.
 3. Launch **Raivo Archive** from your Start Menu.
-4. **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.6.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—Raivo Archive downloads the `.msi`, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the in-place Windows upgrade automatically (on Linux/macOS it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
+4. **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.7.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—Raivo Archive downloads the `.msi`, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the in-place Windows upgrade automatically (on Linux/macOS it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
 
 ### 2. Try It Right Away (Expanded Multi-Source Public-Domain & Open-Access Catalog)
 When you open Raivo Archive for the first time, click **Connect Public-Domain Starter Catalog** in the **Discover** tab:
@@ -41,9 +41,10 @@ When you open Raivo Archive for the first time, click **Connect Public-Domain St
 - When you click **1-Click Download**, Raivo resolves the fastest source (live BitTorrent swarm or direct open-access mirror) and **automatically promotes every downloaded book into a live Hot BitTorrent v2 swarm** for everyone else.
 - Completely offline? Click **Load Offline 3-Book Demo** instead to test local federated search, Web-of-Trust recommendations, reading, and KOReader Wi-Fi Sync with zero internet access.
 
-### 3. Connect External OPDS Libraries, Nostr Feeds & Community Curators (`Sources` Tab)
-Because Raivo Archive has **no central website to take down**, it unites **signed Raivo Curators**, **OPDS 1.2 / 2.0 digital libraries**, and **Nostr relays (Community Directory + NIP-35 Torrent Feeds)** in one search bar:
+### 3. Connect External OPDS Libraries, Nostr Feeds, Swarm Trackers & Curators (`Sources` Tab)
+Because Raivo Archive has **no central website to take down**, it unites **signed Raivo Curators**, **OPDS 1.2 / 2.0 digital libraries**, **Nostr relays (Community Directory + NIP-35 Torrent Feeds)**, and **third-party Swarm Tracker / Magnet Feeds** in one search bar:
 
+- **Swarm Tracker / Magnet Feed Importer (JSON, NDJSON, CSV/TSV, Magnets)**: Open **Sources → Import Swarm Tracker / Magnet Feed** to paste any external torrent/swarm tracker URL (such as **ATor** JSON exports or Tor `.onion` feeds over SOCKS5), upload a local `.json`/`.csv`/`.txt` export, or paste raw magnet links/infohashes. Filter to endangered swarms (e.g., `Max Seeders: 3`), preview swarm health and total size, then either click **Import to Discover Search** (compiles a local searchable shard with live `v1`/`v2` infohashes and trackers for 1-click download & Hot v2 promotion) or click **Export `library-pin` Catalog (.json)** for headless volunteer seeding.
 - **Nostr Community Directory (`NIP-78`) & NIP-35 Torrent Feeds (`kind: 2003`)**: Open **Sources → Nostr Community Directory & NIP-35 Torrent Feeds** to connect public, self-hosted, or Tor `.onion` Nostr relays (`wss://` / `ws://`) with 1-click presets (**Ditto Search Relay** with live NIP-50 full-text search, **`nos.lol`**, **Primal Public Relay**, and **Snort Relay**):
   - Click **Browse Community Directory** to discover community-announced Raivo Curators (`kind: 30078`) with zero central server—every event is verified with **BIP-340 Schnorr signatures**, corroborated by distinct Nostr publisher keys, and reviewed in the confirmation modal before subscribing.
   - Click **Publish to Nostr** on any subscribed curator to share it to the decentralized directory, or click **Share NIP-35** on any Hot v2 book in your **Library** to announce it as a signed NIP-35 torrent event.
@@ -92,6 +93,7 @@ Everyday readers keep popular books alive; **volunteer hosters protect the rare,
 
 The headless **`library-pin`** daemon is designed to be **zero-file, set-and-forget, and privacy-first**:
 - **Zero-file curator onboarding (`--curator`)**: Pass any `raivo://subscribe?...` invite link, `pk:...` key, or Curator Pack URL once—`library-pin` automatically resolves cryptographically signed manifest updates over Mainline DHT (`BEP 44`), Nostr relays, and mirrors, caches verified manifests locally, and rejects rollbacks automatically.
+- **Direct Swarm Tracker Rescuing (`--swarm-tracker`)**: Point `library-pin` at any external swarm tracker feed (JSON, NDJSON, CSV/TSV, or plain magnet/infohash list—local file or HTTP/HTTPS/Tor `.onion` URL) with `--tracker-max-seeders 3 --tracker-max-shard-size 50GB` to automatically rescue endangered legacy swarms within your disk budget while honoring fail-closed `I2P`/`SOCKS5h` privacy isolation.
 - **Hard disk cap**: Give it `100GB`, `500GB`, or `4TB`—it never exceeds your budget.
 - **Automatic rarity balancing**: Periodically inspects swarm health via BitTorrent Mainline DHT scrapes (`BEP 33`), automatically downloads and seeds under-replicated shards (`< 10` seeders by default) using randomized weighting (preventing volunteers from all dogpiling the same file), and can evict well-replicated surplus shards (`> 25` seeders) to rescue endangered ones.
 - **Fail-closed kill-switch**: In `i2p`, `socks5`, and `wireguard` modes, `library-pin` refuses to start if the anonymous transport is down and immediately pauses `libtorrent` if the tunnel drops while running—never falling back to your home IP.
@@ -99,7 +101,7 @@ The headless **`library-pin`** daemon is designed to be **zero-file, set-and-for
 ### Option A (Recommended): 1-Command Docker + I2P Node
 Best for a home server, NAS (Unraid / TrueNAS / Synology), Raspberry Pi, or spare Linux PC. Runs `library-pin` paired with an isolated `i2pd` SAM v3.1 sidecar container—clearnet DHT, LSD, UPnP, and mixed peers are hard-disabled.
 
-**Prerequisites:** Docker and Docker Compose, spare storage, and either a `raivo://` invite link / Curator Pack (`LIBRARY_PIN_CURATOR`) or a local manifest/torrent directory (`LIBRARY_PIN_CATALOG`).
+**Prerequisites:** Docker and Docker Compose, spare storage, and either a `raivo://` invite link / Curator Pack (`LIBRARY_PIN_CURATOR`), a swarm tracker export (`LIBRARY_PIN_SWARM_TRACKER`), or a local manifest/torrent directory (`LIBRARY_PIN_CATALOG`).
 
 ```bash
 # 1. Clone the repository
@@ -112,8 +114,9 @@ LIBRARY_PIN_DISK_BUDGET=500GB \
 LIBRARY_PIN_CURATOR="raivo://subscribe?alias=Example&pk=pk:..." \
 docker compose -f deploy/docker-compose.library-pin.yml up -d
 
-#    Or if using a local root_manifest.json / .torrent folder in deploy/config/:
-#    LIBRARY_PIN_DISK_BUDGET=500GB LIBRARY_PIN_CATALOG=/config/catalog.json \
+#    Or rescue endangered swarms from a local tracker export in deploy/config/:
+#    LIBRARY_PIN_DISK_BUDGET=500GB LIBRARY_PIN_SWARM_TRACKER=/config/tracker.json \
+#      LIBRARY_PIN_TRACKER_MAX_SEEDERS=3 LIBRARY_PIN_TRACKER_MAX_SHARD_SIZE=50GB \
 #      docker compose -f deploy/docker-compose.library-pin.yml up -d
 
 # 3. Watch live logs to confirm I2P SAM handshake & shard pinning
@@ -123,7 +126,7 @@ docker compose -f deploy/docker-compose.library-pin.yml logs -f library-pin
 To change your disk budget later, update `LIBRARY_PIN_DISK_BUDGET` (e.g. `2TB`) and re-run `docker compose -f deploy/docker-compose.library-pin.yml up -d`. Pinned shards, verified manifests, and anti-rollback watermarks persist safely in the `library_pin_data` Docker volume.
 
 ### Option B: Bare-Metal Linux / Seedbox with WireGuard VPN or SOCKS5
-If you already run a WireGuard VPN interface (`wg0`) or a SOCKS5 proxy on a Linux host or VPS, build `library-pin` (see [Linux build prerequisites](#linux-ubuntu-2404--debian)) and point `--curator` directly at a `raivo://` invite link, `pk:...` key, or Curator Pack URL:
+If you already run a WireGuard VPN interface (`wg0`) or a SOCKS5 proxy on a Linux host or VPS, build `library-pin` (see [Linux build prerequisites](#linux-ubuntu-2404--debian)) and point `--curator` and/or `--swarm-tracker` directly at your chosen feeds:
 
 ```bash
 # 1. Build the release binary
@@ -137,6 +140,9 @@ cargo build --release -p library-pin
   --disk-budget 500GB \
   --transport wireguard --wg-interface wg0 \
   --curator "raivo://subscribe?alias=Example&pk=pk:..." \
+  --swarm-tracker /path/to/swarm_tracker.json \
+  --tracker-max-seeders 3 \
+  --tracker-max-shard-size 50GB \
   --storage-dir /var/lib/library-pin \
   --once
 
@@ -150,7 +156,7 @@ cargo build --release -p library-pin
   --download-limit-kbps 5120
 ```
 
-For a **SOCKS5 proxy** (e.g., Tor `127.0.0.1:9050` or a private VPN SOCKS5 endpoint), swap the transport flags—all Nostr, HTTPS, and `.onion` manifest fetches automatically route through `SOCKS5h` with zero clearnet DNS leaks:
+For a **SOCKS5 proxy** (e.g., Tor `127.0.0.1:9050` or a private VPN SOCKS5 endpoint), swap the transport flags—all Nostr, HTTPS, swarm tracker URL, and `.onion` fetches automatically route through `SOCKS5h` with zero clearnet DNS leaks:
 ```bash
 ./target/release/library-pin \
   --disk-budget 250GB \
@@ -172,10 +178,13 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 | `--disk-budget` / `LIBRARY_PIN_DISK_BUDGET` | `500GB` | Hard disk cap for auto-pinned shards (supports `GB`, `GiB`, `TB`, `TiB`, `MB`). |
 | `--transport` / `LIBRARY_PIN_TRANSPORT` | `i2p` | Privacy transport: `i2p` (default, fail-closed), `socks5`, `wireguard`, or `clearnet`. |
 | `--curator` / `LIBRARY_PIN_CURATOR` | *(optional)* | Zero-file auto-resolving curator target: `pk:...`, `raivo://subscribe?...`, `raivo://pack?...`, Curator Pack URL, or `CuratorPack`/`GovernancePolicy` JSON path. |
-| `--catalog` / `LIBRARY_PIN_CATALOG` | *(optional)* | Local path to a `SignedRootManifest` JSON, `PinCatalogFile` JSON, or `.torrent` folder (can be combined with `--curator`). |
+| `--swarm-tracker` / `LIBRARY_PIN_SWARM_TRACKER` | *(optional)* | Repeatable swarm tracker feed URL or local file (JSON, NDJSON, CSV/TSV, magnets/infohashes). |
+| `--tracker-max-seeders` / `--tracker-min-seeders` | *(none)* | Filter imported tracker swarms by seeder count (e.g. `--tracker-max-seeders 3 --tracker-min-seeders 1` to rescue endangered live swarms). |
+| `--tracker-max-shard-size` / `--tracker-match` / `--tracker-limit` | *(none)* | Filter imported tracker swarms by max size (e.g. `50GB`), keyword/group (`--tracker-group`), or rarest-first count cap. |
+| `--catalog` / `LIBRARY_PIN_CATALOG` | *(optional)* | Local path to a `SignedRootManifest` JSON, `PinCatalogFile` JSON, or `.torrent` folder (can be combined with `--curator` and `--swarm-tracker`). |
 | `--nostr-relay` / `LIBRARY_PIN_NOSTR_RELAYS` | *(none)* | Extra Nostr WebSocket relays (`wss://...`) for `--curator` manifest resolution. |
 | `--mirror-url` / `LIBRARY_PIN_MIRROR_URLS` | *(none)* | Extra HTTP/HTTPS/Tor `.onion` manifest mirrors for `--curator` resolution. |
-| `--manifest-proxy` / `LIBRARY_PIN_MANIFEST_PROXY` | *(none)* | Optional `SOCKS5h` proxy (`host:port`) for anonymous manifest/pack resolution (auto-set in `--transport socks5`). |
+| `--manifest-proxy` / `LIBRARY_PIN_MANIFEST_PROXY` | *(none)* | Optional `SOCKS5h` proxy (`host:port`) for anonymous manifest/pack/tracker resolution (auto-set in `--transport socks5`). |
 | `--storage-dir` / `LIBRARY_PIN_STORAGE_DIR` | `./library_pin_data` | Directory for downloaded shards, cached verified manifests, anti-rollback watermarks, and `pin_state.json`. |
 | `--target-redundancy` | `10` | Minimum desired seeders per shard; shards below this count are prioritized. |
 | `--eviction-surplus` | `25` | Seeder count above which a shard may be evicted to rescue an endangered shard. |
@@ -188,7 +197,8 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 ## Core Features
 
 ### Native Desktop & Mobile Reader (`apps/reader-tauri`)
-- **Instant Faceted Search & Multi-Source Work Merging**: Query across subscribed Raivo Curators, external OPDS 1.2/2.0 libraries, and Nostr NIP-35 torrent relays in parallel by full text, ISBN-13, DOI, format (`EPUB` / `PDF`), language, publication year range, source, and STEM/vector flag—automatically merging matching editions (by SHA-256, BitTorrent v2/v1 infohash, ISBN-13, DOI, or title/author) into unified multi-source book cards with clickable mirror chips, or operating 100% air-gapped via offline SQLite FTS5.
+- **Instant Faceted Search & Multi-Source Work Merging**: Query across subscribed Raivo Curators, imported Swarm Tracker feeds, external OPDS 1.2/2.0 libraries, and Nostr NIP-35 torrent relays in parallel by full text, ISBN-13, DOI, format (`EPUB` / `PDF`), language, publication year range, source, and STEM/vector flag—automatically merging matching editions (by SHA-256, BitTorrent v2/v1 infohash, ISBN-13, DOI, or title/author) into unified multi-source book cards with clickable mirror chips, or operating 100% air-gapped via offline SQLite FTS5.
+- **Swarm Tracker & Magnet Feed Importer**: Paste any third-party swarm tracker URL or JSON/NDJSON/CSV/magnet export in **Sources → Import Swarm Tracker / Magnet Feed**, filter by seeder count or keyword, preview endangered swarms, compile into a local searchable Discover shard (carrying live `v1`/`v2` infohashes and announce trackers for 1-click download & Hot v2 promotion), or export a ready-to-run `library-pin --catalog` JSON.
 - **Nostr Community Directory (`NIP-78`) & NIP-35 Torrent Feeds (`kind: 2003`)**: Pure-Rust `wss://` / `ws://` (native TLS + `SOCKS5h` Tor proxy) Nostr client with strict **BIP-340 Schnorr** (`k256`) signature verification, NIP-11 capability probing, and NIP-50 search. Discover & publish signed Raivo Curators across decentralized relays with zero central directory, search live NIP-35 book torrents with tracker injection into `libtorrent-rasterbar`, and share local Hot v2 books back as signed NIP-35 events.
 - **OPDS 1.2 & OPDS 2.0 Client**: Connect open digital libraries (ManyBooks, Project Gutenberg Live OPDS, Open Library OPDS 2.0, Standard Ebooks Patrons) or any self-hosted Calibre-Web, Kavita, Komga, or Tor `.onion` OPDS catalog with OpenSearch / RFC 6570 auto-discovery, optional local Basic Auth credentials, 1-hop acquisition link resolution, and automatic fallback downloads into Hot BitTorrent v2 seeding.
 - **1-Click Downloads & Gentle Background Seeding**: Automatically resolves books from local cache, fast per-file BitTorrent v2 swarms, institutional open-access `BEP 19` WebSeeds, or surgical legacy v1 container piece slices. Defaults to a polite **10 GiB rolling LRU cache** (user-pinned favorites are never evicted) and a **256 KiB/s background upload cap**.
@@ -203,9 +213,10 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 - Implements Tantivy's `Directory` trait over an LRU memory + disk cache backed by live `libtorrent-rasterbar` selective piece fetching, static HTTP mirrors, or local disk—touching only a few `128 KiB` chunks per query with strict SHA-256 verification.
 - Supports lightweight incremental **delta shards** with tombstones (superseding or removing stale works without rebuilding the base index) plus an air-gapped **SQLite FTS5 + trained Zstandard dictionary** offline catalog bundle.
 
-### Two-Tier Cold-to-Hot Hybrid Transport (`crates/libtorrent-bridge`, `crates/bt-slicer`)
+### Two-Tier Cold-to-Hot Hybrid Transport & Zero-Full-Download Harvester (`crates/libtorrent-bridge`, `crates/bt-slicer`)
 - **Hot Tier (`BEP 52` BitTorrent v2 + `BEP 19` WebSeeds)**: High-demand works are distilled into thematic BitTorrent v2 collections whose 16 KiB Merkle roots allow collection seeders to seamlessly serve single-file downloaders, augmented by open-access HTTP WebSeeds.
-- **Cold Tier (Zero-Metadata `BEP 3` Surgical Piece Slicing)**: Legacy multi-gigabyte BitTorrent v1 `.tar`, `.zip`, and ZIP64 archives remain directly usable without repacking. Clients fetch strictly the 1–2 pieces spanning the requested file's pre-indexed byte offset, verify piece SHA-1 hashes, inflate `DEFLATE` streams in memory when needed, verify `file_sha256`, and automatically promote the extracted file into the Hot BitTorrent v2 swarm.
+- **Cold Tier (Zero-Metadata `BEP 3` Surgical Piece Slicing)**: Legacy multi-gigabyte BitTorrent v1 `.tar`, `.zip`, and ZIP64 archives remain directly usable without repacking. Clients fetch strictly the 1–2 pieces spanning the requested file's pre-indexed byte offset, auto-resolve variable-length ZIP Local File Headers at slice time when indexed remotely, verify piece SHA-1 hashes, inflate `DEFLATE` streams in memory when needed, verify `CRC-32`/`file_sha256`, and automatically promote the extracted file into the Hot BitTorrent v2 swarm.
+- **Remote `BEP 9` + ZIP/ZIP64 Tail Harvester (`container-indexer harvest`)**: Joins existing swarms by magnet URI or tracker feed with `default_dont_download = true`, exports verbatim `.torrent` metadata via `BEP 9` (`ut_metadata`), and fetches **strictly** the trailing EOCD + ZIP64 + Central Directory pieces (`<0.1%` of multi-GB `.zip` containers) to emit surgical `container_offsets.parquet` rows and `library-pin` catalogs without downloading terabytes of legacy payloads.
 
 ### Serverless Naming & Multi-Curator Governance (`crates/manifest`, `tools/curator-cli`)
 - Replaces DNS domains and centralized servers with **Ed25519** and **`M-of-N` threshold quorum** signed root manifests verified via strict canonical Ed25519 (`verify_strict`), blocking duplicate-signer ballot stuffing and tampered payloads.
@@ -216,12 +227,12 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 - **1-Click Discovery (`raivo://` Invites, Curator Packs & Web of Trust)**: Curators generate clickable `raivo://subscribe?...` links (registered automatically by the Windows `.msi`) and OPML-style JSON Curator Packs (`raivo://pack?...`), and can cryptographically vouch for sibling curators inside `recommended_curators`. Search merges locally across subscribed curators, deduplicates by `file_sha256`, tracks `curators_vouching`, and lets higher trust priority win metadata errata overrides.
 
 ### `Library@Home` Auto-Pinning Daemon & Privacy Layer (`crates/pin-daemon`, `tools/library-pin`)
-- Headless daemon (`library-pin --disk-budget 500GB --transport i2p --curator <raivo://...|pk:...>`) that automatically resolves and updates verified curator manifests, samples swarm health via iterative **`BEP 33` DHT Bloom-filter scrapes** (`BFsd` / `BFpe`), prioritizes under-replicated shards (`estimated_seeds < target_redundancy`) using **anti-stampede randomized weighted selection**, and can evict over-replicated surplus shards to rescue endangered works strictly within disk budget.
+- Headless daemon (`library-pin --disk-budget 500GB --transport i2p --curator <raivo://...|pk:...> --swarm-tracker <url_or_path>`) that automatically resolves verified curator manifests and external swarm tracker feeds, samples swarm health via iterative **`BEP 33` DHT Bloom-filter scrapes** (`BFsd` / `BFpe`), prioritizes under-replicated shards (`estimated_seeds < target_redundancy`) using **anti-stampede randomized weighted selection**, and can evict over-replicated surplus shards to rescue endangered works strictly within disk budget.
 - **Fail-Closed Privacy Transports**: Native **I2P SAM v3.1** TCP client (`HELLO`, `DEST GENERATE`, `NAMING LOOKUP` with clearnet DHT and mixed peers hard-disabled), **SOCKS5** proxy probing (RFC 1928 / RFC 1929), and **WireGuard / VPN** interface binding (`listen_interfaces` + `outgoing_interfaces`) guarded by a live `KillSwitchSupervisor` that immediately pauses `libtorrent` if the anonymous tunnel drops.
 
 ### Offline Curation & Container Byte-Offset Indexing (`pipeline/`, `crates/container-index`, `tools/container-indexer`)
 - Out-of-core **DuckDB** metadata pipeline normalizing ISBN-10/ISBN-13 (Mod-11 / Mod-10 checksums), DOIs, Unicode titles, and author keys; clustering editions across OpenLibrary, Open Syllabus, Wikidata, and OpenAlex signals; preferring crisp EPUBs for prose and born-digital vector PDFs for STEM; and capping output to a configurable Core Library byte budget.
-- Parallel streaming Rust scanner indexing `.torrent` piece tables, uncompressed `.tar` headers (`ustar`, GNU LongName, base-256, PAX), and `.zip` / ZIP64 Central Directories without unpacking payloads into ZSTD-compressed Parquet offset tables.
+- Parallel streaming Rust scanner indexing `.torrent` piece tables, uncompressed `.tar` headers (`ustar`, GNU LongName, base-256, PAX), and `.zip` / ZIP64 Central Directories (both locally and remotely via `harvest`) without unpacking payloads into ZSTD-compressed Parquet offset tables.
 
 ---
 
@@ -295,11 +306,11 @@ Raivo-Archive/
 │   ├── pin-daemon/                        # Library@Home auto-pinning engine, BEP 33 estimator, weighted balancer, I2P SAM/SOCKS5/WG kill-switch
 │   └── reader-core/                       # Pure-native application backend, remote curator sync, 5-tier download, 10 GiB seeder, EPUB/OPDS
 ├── tools/
-│   ├── container-indexer/                 # Legacy archive offset scanner CLI (`index`, `inspect-torrent`, `verify-slice`)
+│   ├── container-indexer/                 # Legacy archive offset scanner & remote BEP 9 / ZIP-tail harvester (`index`, `harvest`, `inspect-torrent`, `verify-slice`)
 │   ├── core-distiller/                    # Rolling BitTorrent v2 core packager & Cold-to-Hot CLI (`distill-v2`, `fetch`, `seed`)
 │   ├── search-index/                      # Search shard compiler & query CLI (`compile`, `compile-delta`, `build-offline-sqlite`, `query`)
 │   ├── curator-cli/                       # Governance & publishing CLI (`keygen`, `init-policy`, `init-manifest`, `co-sign`, `invite`, `export-pack`, `publish`, `resolve`)
-│   └── library-pin/                       # Headless volunteer auto-pinning CLI (`library-pin --disk-budget 500GB --transport i2p --curator ...`)
+│   └── library-pin/                       # Headless volunteer auto-pinning CLI (`library-pin --disk-budget 500GB --transport i2p --curator ... --swarm-tracker ...`)
 ├── deploy/
 │   ├── Dockerfile.library-pin             # Multi-stage non-root container image for `library-pin`
 │   └── docker-compose.library-pin.yml     # Volunteer stack pairing `i2pd` SAM v3.1 sidecar with `library-pin`
@@ -327,7 +338,7 @@ $env:VCPKG_DEFAULT_TRIPLET = "x64-windows-static-md-rel"
 cd apps\reader-tauri
 npm ci
 npx @tauri-apps/cli@2 build --bundles msi
-# Output: target\release\bundle\msi\Raivo Archive_0.3.0_x64_en-US.msi
+# Output: target\release\bundle\msi\Raivo Archive_0.7.0_x64_en-US.msi
 ```
 
 Automated Windows `.msi` releases are also built directly on GitHub Actions via [`.github/workflows/release-windows-msi.yml`](.github/workflows/release-windows-msi.yml) on any `v*` tag push or manual workflow dispatch.
@@ -379,8 +390,21 @@ cargo run --release -p curator-cli -- init-manifest \
   --output /data/starter_shard/root_manifest.json
 ```
 
-### 1. Index Legacy Containers & Distill Core Manifest
+### 1. Harvest Remote Swarms (`BEP 9` + ZIP-Tail) or Index Local Containers
+Index existing multi-terabyte swarms **without downloading their full payloads** using `container-indexer harvest` (pulls `BEP 9` `.torrent` metadata + strictly the trailing `<0.1%` ZIP/ZIP64 Central Directory pieces), or index local payload directories directly:
+
 ```bash
+# Option A: Remote zero-full-download harvest from a swarm tracker export (JSON/NDJSON/CSV/magnets)
+cargo run --release -p container-indexer -- harvest \
+  --tracker /path/to/swarm_tracker.json \
+  --max-seeders 5 --rarest-first --limit 50 \
+  --socks5-proxy 127.0.0.1:9050 \
+  --save-torrents-dir /data/harvested_torrents \
+  --output /data/container_offsets.parquet \
+  --pin-catalog-output /data/endangered_pin_catalog.json \
+  --skip-errors
+
+# Option B: Local streaming scan over downloaded .torrent + .tar/.zip payload directories
 cargo run --release -p container-indexer -- index \
   --torrents /path/to/torrents/ --data-dir /path/to/payloads/ \
   --output /data/container_offsets.parquet

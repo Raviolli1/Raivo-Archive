@@ -21,6 +21,13 @@ const LFH_SIG: u32 = 0x0403_4b50;
 const EOCD_MIN_LEN: u64 = 22;
 const MAX_ZIP_COMMENT: u64 = 65_535;
 const ZIP64_LOCATOR_LEN: u64 = 20;
+const ZIP64_EOCD_MIN_LEN: u64 = 56;
+
+/// Maximum trailing bytes to fetch from a remote `.zip`/ZIP64 file in a single
+/// tail request to locate the EOCD, optional 20-byte ZIP64 locator, and adjacent
+/// 56-byte ZIP64 EOCD record (`65_535 + 22 + 20 + 56 = 65_633` bytes).
+pub const ZIP_TAIL_WINDOW_MAX: u64 =
+    MAX_ZIP_COMMENT + EOCD_MIN_LEN + ZIP64_LOCATOR_LEN + ZIP64_EOCD_MIN_LEN;
 
 #[derive(Debug, Error)]
 pub enum ZipScanError {
@@ -40,6 +47,35 @@ pub enum ZipScanError {
     UnsupportedCompressionForHashing { path: String, method: u16 },
 }
 
+/// Result of inspecting only the trailing tail window of a `.zip` / ZIP64 archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZipTailLocation {
+    /// Central Directory offset and byte length are fully resolved.
+    CentralDirectory {
+        cd_offset: u64,
+        cd_size: u64,
+        total_entries: u64,
+    },
+    /// ZIP64 EOCD record sits before the fetched tail window; fetch 56 bytes at
+    /// `z64_eocd_offset` and pass them to [`parse_zip64_eocd_record`].
+    NeedsZip64Eocd { z64_eocd_offset: u64 },
+}
+
+/// Central Directory metadata for one non-directory ZIP member, parsed strictly
+/// from the Central Directory buffer without seeking to Local File Headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipCdEntry {
+    pub path: String,
+    pub local_header_offset: u64,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub compression_flag: CompressionFlag,
+    pub raw_compression_method: u16,
+    pub crc32: u32,
+    pub name_len: u16,
+    pub cd_extra_len: u16,
+}
+
 /// Exact location and header metadata of a file entry inside a `.zip` / ZIP64 archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipEntryLocation {
@@ -56,50 +92,81 @@ pub struct ZipEntryLocation {
     pub digests: Option<FileDigests>,
 }
 
-/// Scans a `.zip` or ZIP64 container without unpacking payloads.
-pub fn scan_zip<R: Read + Seek>(
-    reader: &mut R,
-    hash_payloads: bool,
-) -> Result<Vec<ZipEntryLocation>, ZipScanError> {
-    let file_len = reader.seek(SeekFrom::End(0))?;
-    if file_len < EOCD_MIN_LEN {
+/// Parses a 56-byte ZIP64 End of Central Directory record and returns
+/// `(cd_offset, cd_size, total_entries)`.
+pub fn parse_zip64_eocd_record(z64: &[u8], file_len: u64) -> Result<(u64, u64, u64), ZipScanError> {
+    if z64.len() < ZIP64_EOCD_MIN_LEN as usize {
+        return Err(ZipScanError::Corrupt(format!(
+            "truncated ZIP64 EOCD record: expected >= 56 bytes, got {}",
+            z64.len()
+        )));
+    }
+    if read_u32_le(z64, 0) != ZIP64_EOCD_SIG {
+        return Err(ZipScanError::Corrupt(
+            "invalid ZIP64 EOCD signature".to_string(),
+        ));
+    }
+    let total_entries = read_u64_le(z64, 32);
+    let cd_size = read_u64_le(z64, 40);
+    let cd_offset = read_u64_le(z64, 48);
+    if cd_offset.saturating_add(cd_size) > file_len {
+        return Err(ZipScanError::Corrupt(format!(
+            "ZIP64 Central Directory range [{cd_offset}..+{cd_size}) exceeds file length {file_len}"
+        )));
+    }
+    Ok((cd_offset, cd_size, total_entries))
+}
+
+/// Locates the Central Directory using ONLY a trailing tail slice `[tail_start_offset..file_len)`.
+///
+/// Designed for zero-full-download remote BitTorrent ZIP-tail harvesting where only the
+/// final `<= ZIP_TAIL_WINDOW_MAX` bytes of a multi-GB `.zip` have been fetched.
+pub fn locate_zip_central_directory_from_tail(
+    tail: &[u8],
+    tail_start_offset: u64,
+    file_len: u64,
+) -> Result<ZipTailLocation, ZipScanError> {
+    if file_len < EOCD_MIN_LEN || tail.len() < EOCD_MIN_LEN as usize {
         return Err(ZipScanError::MissingEocd);
     }
+    if tail_start_offset.saturating_add(tail.len() as u64) != file_len {
+        return Err(ZipScanError::Corrupt(format!(
+            "ZIP tail window [{tail_start_offset}..+{}) does not end at file_len {file_len}",
+            tail.len()
+        )));
+    }
 
-    // Locate EOCD in the trailing window (up to 65535-byte comment + 22-byte EOCD).
-    let search_window = file_len.min(MAX_ZIP_COMMENT + EOCD_MIN_LEN) as usize;
-    let window_start = file_len - search_window as u64;
-    reader.seek(SeekFrom::Start(window_start))?;
-    let mut tail = vec![0u8; search_window];
-    reader.read_exact(&mut tail)?;
-
-    let eocd_rel = find_eocd(&tail).ok_or(ZipScanError::MissingEocd)?;
-    let eocd_abs = window_start + eocd_rel as u64;
+    let eocd_rel = find_eocd(tail).ok_or(ZipScanError::MissingEocd)?;
+    let eocd_abs = tail_start_offset + eocd_rel as u64;
     let eocd = &tail[eocd_rel..eocd_rel + 22];
 
-    let mut total_entries = read_u16_le(eocd, 10) as u64;
-    let mut cd_size = read_u32_le(eocd, 12) as u64;
-    let mut cd_offset = read_u32_le(eocd, 16) as u64;
+    let total_entries = read_u16_le(eocd, 10) as u64;
+    let cd_size = read_u32_le(eocd, 12) as u64;
+    let cd_offset = read_u32_le(eocd, 16) as u64;
 
-    // Check for ZIP64 EOCD Locator immediately preceding standard EOCD.
-    if eocd_abs >= ZIP64_LOCATOR_LEN {
-        let loc_offset = eocd_abs - ZIP64_LOCATOR_LEN;
-        reader.seek(SeekFrom::Start(loc_offset))?;
-        let mut loc = [0u8; 20];
-        reader.read_exact(&mut loc)?;
-        if read_u32_le(&loc, 0) == ZIP64_LOCATOR_SIG {
-            let z64_eocd_offset = read_u64_le(&loc, 8);
-            reader.seek(SeekFrom::Start(z64_eocd_offset))?;
-            let mut z64 = [0u8; 56];
-            reader.read_exact(&mut z64)?;
-            if read_u32_le(&z64, 0) != ZIP64_EOCD_SIG {
+    if eocd_abs >= ZIP64_LOCATOR_LEN && eocd_rel >= ZIP64_LOCATOR_LEN as usize {
+        let loc_rel = eocd_rel - ZIP64_LOCATOR_LEN as usize;
+        let loc = &tail[loc_rel..eocd_rel];
+        if read_u32_le(loc, 0) == ZIP64_LOCATOR_SIG {
+            let z64_eocd_offset = read_u64_le(loc, 8);
+            if z64_eocd_offset >= tail_start_offset {
+                let z64_rel = (z64_eocd_offset - tail_start_offset) as usize;
+                if z64_rel + ZIP64_EOCD_MIN_LEN as usize <= tail.len() {
+                    let (z_cd_off, z_cd_size, z_entries) =
+                        parse_zip64_eocd_record(&tail[z64_rel..z64_rel + 56], file_len)?;
+                    return Ok(ZipTailLocation::CentralDirectory {
+                        cd_offset: z_cd_off,
+                        cd_size: z_cd_size,
+                        total_entries: z_entries,
+                    });
+                }
+            }
+            if z64_eocd_offset.saturating_add(ZIP64_EOCD_MIN_LEN) > file_len {
                 return Err(ZipScanError::Corrupt(format!(
-                    "invalid ZIP64 EOCD signature at offset {z64_eocd_offset}"
+                    "ZIP64 EOCD offset {z64_eocd_offset} exceeds file length {file_len}"
                 )));
             }
-            total_entries = read_u64_le(&z64, 32);
-            cd_size = read_u64_le(&z64, 40);
-            cd_offset = read_u64_le(&z64, 48);
+            return Ok(ZipTailLocation::NeedsZip64Eocd { z64_eocd_offset });
         }
     }
 
@@ -109,21 +176,20 @@ pub fn scan_zip<R: Read + Seek>(
         )));
     }
 
-    // Read the entire Central Directory (typically tiny relative to payload bytes).
-    reader.seek(SeekFrom::Start(cd_offset))?;
-    let mut cd_buf = vec![0u8; cd_size as usize];
-    reader.read_exact(&mut cd_buf)?;
+    Ok(ZipTailLocation::CentralDirectory {
+        cd_offset,
+        cd_size,
+        total_entries,
+    })
+}
 
-    struct RawCdEntry {
-        path: String,
-        compression_method: u16,
-        crc32: u32,
-        compressed_size: u64,
-        uncompressed_size: u64,
-        local_header_offset: u64,
-    }
-
-    let mut raw_entries = Vec::with_capacity(total_entries.min(1_000_000) as usize);
+/// Parses every non-directory member from a raw ZIP / ZIP64 Central Directory buffer
+/// without reading any Local File Headers from the middle of the archive.
+pub fn parse_zip_central_directory_bytes(
+    cd_buf: &[u8],
+    file_len: u64,
+) -> Result<Vec<ZipCdEntry>, ZipScanError> {
+    let mut entries = Vec::new();
     let mut pos = 0usize;
     while pos < cd_buf.len() {
         if pos + 46 > cd_buf.len() {
@@ -131,25 +197,25 @@ pub fn scan_zip<R: Read + Seek>(
                 "truncated Central Directory entry at CD offset {pos}"
             )));
         }
-        let sig = read_u32_le(&cd_buf, pos);
+        let sig = read_u32_le(cd_buf, pos);
         if sig != CD_ENTRY_SIG {
             return Err(ZipScanError::Corrupt(format!(
                 "unexpected CD signature {sig:#010x} at CD offset {pos}"
             )));
         }
 
-        let compression_method = read_u16_le(&cd_buf, pos + 10);
-        let crc32 = read_u32_le(&cd_buf, pos + 16);
-        let comp_32 = read_u32_le(&cd_buf, pos + 20);
-        let uncomp_32 = read_u32_le(&cd_buf, pos + 24);
-        let name_len = read_u16_le(&cd_buf, pos + 28) as usize;
-        let extra_len = read_u16_le(&cd_buf, pos + 30) as usize;
-        let comment_len = read_u16_le(&cd_buf, pos + 32) as usize;
-        let lfh_32 = read_u32_le(&cd_buf, pos + 42);
+        let compression_method = read_u16_le(cd_buf, pos + 10);
+        let crc32 = read_u32_le(cd_buf, pos + 16);
+        let comp_32 = read_u32_le(cd_buf, pos + 20);
+        let uncomp_32 = read_u32_le(cd_buf, pos + 24);
+        let name_len = read_u16_le(cd_buf, pos + 28);
+        let extra_len = read_u16_le(cd_buf, pos + 30);
+        let comment_len = read_u16_le(cd_buf, pos + 32) as usize;
+        let lfh_32 = read_u32_le(cd_buf, pos + 42);
 
         let name_start = pos + 46;
-        let extra_start = name_start + name_len;
-        let next_pos = extra_start + extra_len + comment_len;
+        let extra_start = name_start + name_len as usize;
+        let next_pos = extra_start + extra_len as usize + comment_len;
         if next_pos > cd_buf.len() {
             return Err(ZipScanError::Corrupt(format!(
                 "CD entry variable fields overflow CD buffer at offset {pos}"
@@ -157,7 +223,7 @@ pub fn scan_zip<R: Read + Seek>(
         }
 
         let path = String::from_utf8_lossy(&cd_buf[name_start..extra_start]).into_owned();
-        let extra = &cd_buf[extra_start..extra_start + extra_len];
+        let extra = &cd_buf[extra_start..extra_start + extra_len as usize];
 
         let mut uncompressed_size = uncomp_32 as u64;
         let mut compressed_size = comp_32 as u64;
@@ -182,16 +248,112 @@ pub fn scan_zip<R: Read + Seek>(
         if path.ends_with('/') {
             continue;
         }
+        if local_header_offset.saturating_add(30) > file_len {
+            return Err(ZipScanError::Corrupt(format!(
+                "LFH offset {local_header_offset} out of bounds for '{path}'"
+            )));
+        }
 
-        raw_entries.push(RawCdEntry {
+        entries.push(ZipCdEntry {
             path,
-            compression_method,
-            crc32,
+            local_header_offset,
             compressed_size,
             uncompressed_size,
-            local_header_offset,
+            compression_flag: CompressionFlag::from_zip_method(compression_method),
+            raw_compression_method: compression_method,
+            crc32,
+            name_len,
+            cd_extra_len: extra_len,
         });
     }
+    Ok(entries)
+}
+
+/// Resolves a tail-harvested ZIP member's actual compressed payload slice at extraction
+/// time by reading the 30-byte Local File Header at `lfh_rel_offset` inside `buf`
+/// (skipping variable-length LFH filename + extra fields) and returning `&buf[payload..+compressed_size]`.
+pub fn resolve_lfh_payload_slice(
+    buf: &[u8],
+    lfh_rel_offset: usize,
+    compressed_size: u64,
+) -> Result<&[u8], ZipScanError> {
+    if lfh_rel_offset.saturating_add(30) > buf.len() {
+        return Err(ZipScanError::Corrupt(format!(
+            "ZIP Local File Header at offset {lfh_rel_offset} exceeds buffer length {}",
+            buf.len()
+        )));
+    }
+    let sig = read_u32_le(buf, lfh_rel_offset);
+    if sig != LFH_SIG {
+        return Err(ZipScanError::Corrupt(format!(
+            "invalid ZIP Local File Header signature {sig:#010x} at offset {lfh_rel_offset}"
+        )));
+    }
+    let lfh_name_len = read_u16_le(buf, lfh_rel_offset + 26) as usize;
+    let lfh_extra_len = read_u16_le(buf, lfh_rel_offset + 28) as usize;
+    let payload_start = lfh_rel_offset
+        .checked_add(30)
+        .and_then(|v| v.checked_add(lfh_name_len))
+        .and_then(|v| v.checked_add(lfh_extra_len))
+        .ok_or_else(|| ZipScanError::Corrupt("ZIP LFH offset overflow".into()))?;
+    let payload_end = payload_start
+        .checked_add(compressed_size as usize)
+        .ok_or_else(|| ZipScanError::Corrupt("ZIP payload range overflow".into()))?;
+    if payload_end > buf.len() {
+        return Err(ZipScanError::Corrupt(format!(
+            "ZIP payload range {payload_start}..{payload_end} exceeds fetched piece bytes {}",
+            buf.len()
+        )));
+    }
+    Ok(&buf[payload_start..payload_end])
+}
+
+/// Returns `true` when `record` was produced by remote ZIP-tail harvesting where
+/// `container_byte_offset == local_header_offset` (so slice-time LFH resolution is needed).
+pub fn is_deferred_lfh_zip_record(record: &archive_schema::ContainerOffsetRecord) -> bool {
+    record.container_type == archive_schema::ContainerType::Zip
+        && record.local_header_offset == Some(record.container_byte_offset)
+}
+
+/// Scans a `.zip` or ZIP64 container without unpacking payloads.
+pub fn scan_zip<R: Read + Seek>(
+    reader: &mut R,
+    hash_payloads: bool,
+) -> Result<Vec<ZipEntryLocation>, ZipScanError> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    if file_len < EOCD_MIN_LEN {
+        return Err(ZipScanError::MissingEocd);
+    }
+
+    // Locate EOCD (and adjacent ZIP64 Locator/EOCD) in the trailing window.
+    let search_window = file_len.min(ZIP_TAIL_WINDOW_MAX) as usize;
+    let window_start = file_len - search_window as u64;
+    reader.seek(SeekFrom::Start(window_start))?;
+    let mut tail = vec![0u8; search_window];
+    reader.read_exact(&mut tail)?;
+
+    let (cd_offset, cd_size) =
+        match locate_zip_central_directory_from_tail(&tail, window_start, file_len)? {
+            ZipTailLocation::CentralDirectory {
+                cd_offset,
+                cd_size,
+                ..
+            } => (cd_offset, cd_size),
+            ZipTailLocation::NeedsZip64Eocd { z64_eocd_offset } => {
+                reader.seek(SeekFrom::Start(z64_eocd_offset))?;
+                let mut z64 = [0u8; 56];
+                reader.read_exact(&mut z64)?;
+                let (off, sz, _) = parse_zip64_eocd_record(&z64, file_len)?;
+                (off, sz)
+            }
+        };
+
+    // Read the entire Central Directory (typically tiny relative to payload bytes).
+    reader.seek(SeekFrom::Start(cd_offset))?;
+    let mut cd_buf = vec![0u8; cd_size as usize];
+    reader.read_exact(&mut cd_buf)?;
+
+    let raw_entries = parse_zip_central_directory_bytes(&cd_buf, file_len)?;
 
     // Resolve exact Local File Header lengths so payload_offset is 100% exact.
     let mut results = Vec::with_capacity(raw_entries.len());
@@ -229,7 +391,7 @@ pub fn scan_zip<R: Read + Seek>(
             )));
         }
 
-        let compression_flag = CompressionFlag::from_zip_method(entry.compression_method);
+        let compression_flag = entry.compression_flag;
 
         let digests = if hash_payloads {
             reader.seek(SeekFrom::Start(payload_offset))?;
@@ -245,7 +407,7 @@ pub fn scan_zip<R: Read + Seek>(
                 _ => {
                     return Err(ZipScanError::UnsupportedCompressionForHashing {
                         path: entry.path,
-                        method: entry.compression_method,
+                        method: entry.raw_compression_method,
                     });
                 }
             };
@@ -261,7 +423,7 @@ pub fn scan_zip<R: Read + Seek>(
             compressed_size: entry.compressed_size,
             uncompressed_size: entry.uncompressed_size,
             compression_flag,
-            raw_compression_method: entry.compression_method,
+            raw_compression_method: entry.raw_compression_method,
             crc32: entry.crc32,
             digests,
         });

@@ -8,7 +8,7 @@ pub mod torrent;
 pub mod verify;
 pub mod zip;
 
-pub use indexer::{index_torrent, IndexError, IndexOptions, IndexSummary};
+pub use indexer::{build_zip_tail_records, index_torrent, IndexError, IndexOptions, IndexSummary};
 pub use parquet_io::{
     container_offset_arrow_schema, read_records_parquet, write_records_jsonl,
     write_records_parquet, ContainerParquetWriter, ParquetIoError,
@@ -16,6 +16,11 @@ pub use parquet_io::{
 pub use torrent::{TorrentError, TorrentFileEntry, TorrentMeta, TorrentVersion};
 pub use verify::{
     extract_and_verify_from_stream, VerifiedSlice, VerifyError, VirtualTorrentStream,
+};
+pub use zip::{
+    is_deferred_lfh_zip_record, locate_zip_central_directory_from_tail,
+    parse_zip64_eocd_record, parse_zip_central_directory_bytes, resolve_lfh_payload_slice,
+    ZipCdEntry, ZipScanError, ZipTailLocation, ZIP_TAIL_WINDOW_MAX,
 };
 
 #[cfg(test)]
@@ -163,5 +168,73 @@ mod integration_tests {
         assert_eq!(reloaded[3].compression_flag, CompressionFlag::ZipDeflate);
         assert_eq!(reloaded[4].container_type, ContainerType::LooseFile);
         assert_eq!(reloaded[4].intra_piece_offset, 0); // aligned by BEP 47 pad file!
+    }
+
+    #[test]
+    fn deferred_lfh_zip_tail_records_extract_and_verify_cleanly() {
+        let dir = tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        fs::create_dir_all(&data_root).unwrap();
+
+        let p1 = b"Raw stored book inside remote ZIP archive ".repeat(500);
+        let p2 = b"Deflate compressed monograph inside remote ZIP ".repeat(600);
+        // `build_test_zip` deliberately adds a 4-byte LFH extra field absent from the CD!
+        let zip_bytes = build_test_zip(&[
+            ("books/stored_book.pdf", &p1, false),
+            ("books/deflate_book.epub", &p2, true),
+        ]);
+        fs::write(data_root.join("remote.zip"), &zip_bytes).unwrap();
+
+        let piece_len = 16_384u32;
+        let mut pieces = Vec::new();
+        for chunk in zip_bytes.chunks(piece_len as usize) {
+            pieces.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let info = OwnedBencode::Dict(vec![
+            (b"length".to_vec(), OwnedBencode::Int(zip_bytes.len() as i64)),
+            (b"name".to_vec(), OwnedBencode::bytes("remote.zip")),
+            (b"piece length".to_vec(), OwnedBencode::Int(piece_len as i64)),
+            (b"pieces".to_vec(), OwnedBencode::Bytes(pieces)),
+        ]);
+        let torrent_bytes = OwnedBencode::Dict(vec![(b"info".to_vec(), info)]).encode();
+        let meta = TorrentMeta::from_bytes(&torrent_bytes).unwrap();
+
+        // Simulate tail-only fetch (EOCD + CD only, never touching LFHs during indexing!)
+        let file_len = zip_bytes.len() as u64;
+        let tail_start = file_len.saturating_sub(ZIP_TAIL_WINDOW_MAX);
+        let loc = locate_zip_central_directory_from_tail(
+            &zip_bytes[tail_start as usize..],
+            tail_start,
+            file_len,
+        )
+        .unwrap();
+        let (cd_offset, cd_size) = match loc {
+            ZipTailLocation::CentralDirectory {
+                cd_offset, cd_size, ..
+            } => (cd_offset, cd_size),
+            other => panic!("expected direct CentralDirectory, got {other:?}"),
+        };
+        let cd_entries = parse_zip_central_directory_bytes(
+            &zip_bytes[cd_offset as usize..(cd_offset + cd_size) as usize],
+            file_len,
+        )
+        .unwrap();
+        assert_eq!(cd_entries.len(), 2);
+
+        let records =
+            build_zip_tail_records(&meta, &meta.files[0], &cd_entries, cd_offset, true).unwrap();
+        assert!(records.iter().all(is_deferred_lfh_zip_record));
+
+        let parquet_path = dir.path().join("tail_offsets.parquet");
+        write_records_parquet(&parquet_path, &records).unwrap();
+        let reloaded = read_records_parquet(&parquet_path).unwrap();
+        assert_eq!(reloaded, records);
+
+        let mut vstream = VirtualTorrentStream::open(&meta, &data_root).unwrap();
+        let total_len = vstream.total_len();
+        let v0 = extract_and_verify_from_stream(&mut vstream, total_len, &reloaded[0]).unwrap();
+        let v1 = extract_and_verify_from_stream(&mut vstream, total_len, &reloaded[1]).unwrap();
+        assert_eq!(v0.bytes, p1);
+        assert_eq!(v1.bytes, p2);
     }
 }

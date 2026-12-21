@@ -16,6 +16,7 @@ pub mod curator_source;
 pub mod daemon;
 pub mod error;
 pub mod privacy;
+pub mod tracker_source;
 
 pub use balancer::{
     parse_byte_budget, BalancerConfig, EvictionDecision, PinDecision, PinnedShardSnapshot,
@@ -37,4 +38,9 @@ pub use error::PinDaemonError;
 pub use privacy::{
     probe_network_interface, probe_socks5, I2pSamClient, KillSwitchDecision, KillSwitchSupervisor,
     PrivacyHealthStatus, PrivacyTransport, SamDestination, SamHelloReply,
+};
+pub use tracker_source::{
+    candidate_from_tracker_entry, candidates_from_swarm_tracker_entries,
+    infer_tier_from_tracker_entry, pin_catalog_from_swarm_tracker_entries,
+    SwarmTrackerCatalogResolver, SwarmTrackerResolutionSummary, DEFAULT_UNKNOWN_SHARD_SIZE_BYTES,
 };

@@ -7,6 +7,7 @@ description = "Zero-metadata BEP 3 surgical v1 piece-range slicer, Content-Addre
 
 [dependencies]
 archive-schema.workspace = true
+container-index.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
 hex.workspace = true
@@ -18,5 +19,4 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-container-index.workspace = true
 tempfile.workspace = true

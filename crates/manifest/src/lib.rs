@@ -20,6 +20,7 @@ pub mod federation;
 pub mod keygen;
 pub mod model;
 pub mod nostr;
+pub mod swarm_tracker;
 pub mod transport;
 pub mod zbase32;
 
@@ -45,6 +46,11 @@ pub use model::{
 pub use nostr::{
     fetch_relay_nip11_info, generate_nostr_secret_key, nostr_pubkey_hex, sign_nostr_event,
     verify_nostr_event, NostrEvent, NostrNip11Info, NostrRelayClient,
+};
+pub use swarm_tracker::{
+    filter_swarm_tracker_entries, load_swarm_tracker_entries, normalize_v1_hex, normalize_v2_hex,
+    parse_human_size_bytes, parse_magnet_uri_entry, parse_swarm_tracker_bytes, SwarmTrackerEntry,
+    SwarmTrackerFilter, MAX_SWARM_TRACKER_BYTES,
 };
 pub use transport::{
     fetch_http_bytes, fetch_url_bytes, fetch_url_bytes_with_auth, AntiRollbackWatermarkStore,

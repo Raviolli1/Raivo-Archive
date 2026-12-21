@@ -17,15 +17,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use archive_schema::ContainerOffsetRecord;
 use base64::Engine as _;
 use bt_slicer::{FetchRequest, FetchTier, HybridArchiveClient};
+use index_compiler::{compile_tantivy_shard, ShardCompileOptions};
 use libtorrent_bridge::{LibtorrentSession, SessionConfig};
 use manifest::{
-    fetch_curator_pack_from_url, fetch_url_bytes, fetch_url_bytes_with_auth, parse_raivo_uri,
-    CuratorInvite, CuratorPack, CuratorSubscription, CuratorSubscriptionStore, DiscoveredCurator,
+    fetch_curator_pack_from_url, fetch_url_bytes, fetch_url_bytes_with_auth,
+    filter_swarm_tracker_entries, load_swarm_tracker_entries, parse_raivo_uri, CuratorInvite,
+    CuratorKeypair, CuratorPack, CuratorSubscription, CuratorSubscriptionStore, DiscoveredCurator,
     FederatedCatalogSearcher, FederatedSearchHit, FederatedSearchResponse, GovernancePolicy,
     LibtorrentBep44Transport, MultiTransportResolver, NostrEnvelopeTransport, RaivoLink,
-    SignedRootManifest, TorOnionHttpTransport, WorkMirrorSource, BEP44_DEFAULT_SALT,
+    SignedRootManifest, SwarmTrackerEntry, SwarmTrackerFilter, TorOnionHttpTransport,
+    WorkMirrorSource, BEP44_DEFAULT_SALT,
 };
-use pin_daemon::PrivacyTransport;
+use pin_daemon::{pin_catalog_from_swarm_tracker_entries, PinCatalogFile, PrivacyTransport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tantivy_p2p_vfs::{
@@ -61,6 +64,25 @@ const MAX_OPEN_ACCESS_BOOK_BYTES: usize = 256 * 1024 * 1024;
 pub struct PackImportReport {
     pub pack_name: String,
     pub curators_imported: usize,
+    pub subscriptions: Vec<CuratorSubscription>,
+}
+
+/// Preview summary of an external swarm tracker / magnet feed prior to importing or exporting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmTrackerPreview {
+    pub total_parsed: usize,
+    pub matched_count: usize,
+    pub endangered_count: usize,
+    pub total_bytes: u64,
+    pub sample_entries: Vec<SwarmTrackerEntry>,
+}
+
+/// Result returned after compiling an imported swarm tracker feed into a local searchable Raivo shard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmTrackerImportReport {
+    pub alias: String,
+    pub entries_imported: usize,
+    pub shard_dir: PathBuf,
     pub subscriptions: Vec<CuratorSubscription>,
 }
 
@@ -1801,7 +1823,12 @@ impl ReaderEngine {
 
         // Tier 2: Live BitTorrent v2 Magnet over Mainline DHT (when `v2_infohash` is present)
         if let Some(ref v2_hash) = req.doc.v2_infohash {
-            let matching_v2_trackers = collect_matching_trackers(&req.fallback_sources, Some(v2_hash), None);
+            let matching_v2_trackers = collect_matching_trackers(
+                &req.fallback_sources,
+                req.doc.retrieval_json.as_deref(),
+                Some(v2_hash),
+                None,
+            );
             let is_nostr_v2 = req.fallback_sources.iter().any(|m| {
                 m.source_kind == "nostr" && m.v2_infohash.as_deref() == Some(v2_hash.as_str())
             });
@@ -1897,7 +1924,12 @@ impl ReaderEngine {
 
         // Tier 4: Existing Legacy BitTorrent v1 Magnet over Mainline DHT (auto-promoted to Hot v2!)
         if let Some(ref v1_hash) = req.doc.v1_infohash {
-            let matching_v1_trackers = collect_matching_trackers(&req.fallback_sources, None, Some(v1_hash));
+            let matching_v1_trackers = collect_matching_trackers(
+                &req.fallback_sources,
+                req.doc.retrieval_json.as_deref(),
+                None,
+                Some(v1_hash),
+            );
             let is_nostr_v1 = req.fallback_sources.iter().any(|m| {
                 m.source_kind == "nostr" && m.v1_infohash.as_deref() == Some(v1_hash.as_str())
             });
@@ -2424,6 +2456,220 @@ impl ReaderEngine {
             .unwrap()
             .insert(job.job_id.clone(), job.clone());
     }
+
+    fn load_and_filter_swarm_tracker(
+        &self,
+        input: &str,
+        filter: &SwarmTrackerFilter,
+    ) -> Result<(usize, Vec<SwarmTrackerEntry>), ReaderCoreError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest(
+                "Paste a swarm tracker URL, JSON/NDJSON/CSV export, or magnet list.".into(),
+            ));
+        }
+        let proxy = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            self.resolve_http_proxy_policy()?
+        } else {
+            None
+        };
+        let all = load_swarm_tracker_entries(trimmed, proxy.as_deref(), Duration::from_secs(20))?;
+        let total_parsed = all.len();
+        let matched = filter_swarm_tracker_entries(&all, filter);
+        Ok((total_parsed, matched))
+    }
+
+    /// Parses and filters a swarm tracker feed (URL, local file, or pasted JSON/NDJSON/CSV/magnets)
+    /// and returns a lightweight preview for the desktop Sources tab.
+    pub fn preview_swarm_tracker_input(
+        &self,
+        input: &str,
+        filter: &SwarmTrackerFilter,
+    ) -> Result<SwarmTrackerPreview, ReaderCoreError> {
+        let (total_parsed, matched) = self.load_and_filter_swarm_tracker(input, filter)?;
+        let endangered_count = matched
+            .iter()
+            .filter(|e| e.seeders.is_some_and(|s| s <= 3))
+            .count();
+        let total_bytes = matched.iter().fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+        let sample_entries = matched.iter().take(25).cloned().collect();
+        Ok(SwarmTrackerPreview {
+            total_parsed,
+            matched_count: matched.len(),
+            endangered_count,
+            total_bytes,
+            sample_entries,
+        })
+    }
+
+    /// Compiles a filtered swarm tracker feed into a local Phase 3 Tantivy search shard and
+    /// attaches it as a local curator subscription so every torrent is immediately searchable
+    /// in Discover and 1-click downloadable via BitTorrent + Hot v2 auto-promotion.
+    pub fn import_swarm_tracker_as_curator(
+        &self,
+        alias: String,
+        input: &str,
+        filter: &SwarmTrackerFilter,
+    ) -> Result<SwarmTrackerImportReport, ReaderCoreError> {
+        let clean_alias = alias.trim();
+        let final_alias = if clean_alias.is_empty() {
+            "Imported Swarm Tracker".to_owned()
+        } else {
+            clean_alias.to_owned()
+        };
+
+        let (_, matched) = self.load_and_filter_swarm_tracker(input, filter)?;
+        if matched.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest(
+                "Zero swarm entries matched your filters; broaden filters and try again.".into(),
+            ));
+        }
+
+        let docs: Vec<CatalogDocument> = matched
+            .iter()
+            .filter_map(|entry| swarm_entry_to_catalog_doc(entry, &final_alias))
+            .collect();
+        if docs.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest(
+                "No valid torrent infohashes were found in the filtered swarm feed.".into(),
+            ));
+        }
+
+        let slug = sanitize_shard_slug(&final_alias);
+        let shard_dir = self.data_dir.join("imported_trackers").join(&slug);
+        if shard_dir.exists() {
+            let _ = fs::remove_dir_all(&shard_dir);
+        }
+        fs::create_dir_all(&shard_dir)?;
+
+        compile_tantivy_shard(
+            &docs,
+            &shard_dir,
+            &ShardCompileOptions {
+                shard_id: format!("tracker-{slug}"),
+                build_torrent: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| ReaderCoreError::InvalidRequest(format!("failed compiling tracker shard: {e}")))?;
+
+        let kp = CuratorKeypair::generate()?;
+        let subscriptions = self.upsert_curator(
+            final_alias.clone(),
+            GovernancePolicy::single_key(&kp.public_key_bytes()),
+            65,
+            Some(shard_dir.clone()),
+            vec![],
+            vec![],
+            None,
+        )?;
+        self.shard_cache.lock().unwrap().clear();
+
+        info!(
+            alias = %final_alias,
+            entries = docs.len(),
+            shard_dir = %shard_dir.display(),
+            "imported swarm tracker feed as searchable local shard"
+        );
+
+        Ok(SwarmTrackerImportReport {
+            alias: final_alias,
+            entries_imported: docs.len(),
+            shard_dir,
+            subscriptions,
+        })
+    }
+
+    /// Converts a filtered swarm tracker feed into a `library-pin --catalog` [`PinCatalogFile`].
+    pub fn export_swarm_tracker_pin_catalog(
+        &self,
+        input: &str,
+        filter: &SwarmTrackerFilter,
+    ) -> Result<PinCatalogFile, ReaderCoreError> {
+        let (_, matched) = self.load_and_filter_swarm_tracker(input, filter)?;
+        if matched.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest(
+                "Zero swarm entries matched your filters; nothing to export.".into(),
+            ));
+        }
+        Ok(pin_catalog_from_swarm_tracker_entries(&matched))
+    }
+}
+
+fn sanitize_shard_slug(alias: &str) -> String {
+    let mut out = String::new();
+    for ch in alias.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "swarm-feed".to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn infer_format_from_swarm_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    for ext in ["epub", "pdf", "djvu", "mobi", "azw3", "cbz", "cbr", "zip", "tar"] {
+        if lower.ends_with(&format!(".{ext}")) {
+            return ext.to_owned();
+        }
+    }
+    "torrent".to_owned()
+}
+
+fn swarm_entry_to_catalog_doc(
+    entry: &SwarmTrackerEntry,
+    source_alias: &str,
+) -> Option<CatalogDocument> {
+    let primary_ih = entry.primary_infohash()?;
+    let format = infer_format_from_swarm_name(&entry.name);
+    let retrieval_json = if !entry.trackers.is_empty() || entry.seeders.is_some() {
+        Some(
+            serde_json::json!({
+                "kind": "swarm_tracker_hint",
+                "trackers": entry.trackers,
+                "seeders": entry.seeders,
+                "leechers": entry.leechers,
+                "group": entry.group,
+            })
+            .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let demand_score = match entry.seeders {
+        Some(s) => (100.0 / (1.0 + s as f64)).max(1.0),
+        None => 20.0,
+    };
+
+    Some(CatalogDocument {
+        work_cluster_id: format!("swarm:{primary_ih}"),
+        title: entry.name.clone(),
+        author: entry.group.clone().or_else(|| Some(source_alias.to_owned())),
+        isbn13: None,
+        doi: None,
+        language: None,
+        format,
+        year: None,
+        is_stem: false,
+        filesize: entry.size_bytes,
+        demand_score,
+        file_sha256: None,
+        file_md5: None,
+        bt2_merkle_root: None,
+        v1_infohash: entry.infohash_v1.clone(),
+        v2_infohash: entry.infohash_v2.clone(),
+        collection_name: entry.group.clone().or_else(|| Some(source_alias.to_owned())),
+        oa_pdf_url: entry.web_seeds.first().cloned(),
+        retrieval_json,
+    })
 }
 
 fn build_session_config(settings: &ReaderSettings, loopback_mode: bool) -> SessionConfig {
@@ -2535,6 +2781,7 @@ fn ensure_verified_index_manifest(
 
 fn collect_matching_trackers(
     sources: &[WorkMirrorSource],
+    retrieval_json: Option<&str>,
     v2_infohash: Option<&str>,
     v1_infohash: Option<&str>,
 ) -> Vec<String> {
@@ -2547,6 +2794,19 @@ fn collect_matching_trackers(
                 let clean = tr.trim();
                 if !clean.is_empty() && !out.iter().any(|existing| existing == clean) {
                     out.push(clean.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(raw) = retrieval_json {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+            if let Some(arr) = val.get("trackers").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(clean) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !out.iter().any(|existing| existing == clean) {
+                            out.push(clean.to_owned());
+                        }
+                    }
                 }
             }
         }
@@ -3647,6 +3907,85 @@ mod tests {
         let downloaded_book = dl.completed_book.unwrap();
         assert_eq!(downloaded_book.file_sha256, expected_sha);
         assert!(downloaded_book.seeding_active);
+    }
+
+    #[test]
+    fn swarm_tracker_preview_import_search_and_pin_catalog_export() {
+        let tmp = tempdir().unwrap();
+        let engine = ReaderEngine::open(tmp.path(), true).unwrap();
+
+        let feed_json = r#"{
+            "torrents": [
+                {
+                    "name": "quantum_electrodynamics_monograph.pdf",
+                    "infohash": "0123456789abcdef0123456789abcdef01234567",
+                    "size": "42 MB",
+                    "seeders": 2,
+                    "group": "open_physics",
+                    "trackers": ["udp://tracker.opentrackr.org:1337/announce"]
+                },
+                {
+                    "name": "popular_fiction_pack.zip",
+                    "infohash": "fedcba9876543210fedcba9876543210fedcba98",
+                    "size": "5 GB",
+                    "seeders": 120,
+                    "group": "fiction"
+                }
+            ]
+        }"#;
+
+        let filter = SwarmTrackerFilter {
+            max_seeders: Some(5),
+            sort_rarest_first: true,
+            ..Default::default()
+        };
+
+        let preview = engine
+            .preview_swarm_tracker_input(feed_json, &filter)
+            .unwrap();
+        assert_eq!(preview.total_parsed, 2);
+        assert_eq!(preview.matched_count, 1);
+        assert_eq!(preview.endangered_count, 1);
+        assert_eq!(preview.total_bytes, 42_000_000);
+        assert_eq!(
+            preview.sample_entries[0].name,
+            "quantum_electrodynamics_monograph.pdf"
+        );
+
+        let imported = engine
+            .import_swarm_tracker_as_curator(
+                "ATor Endangered Physics".into(),
+                feed_json,
+                &filter,
+            )
+            .unwrap();
+        assert_eq!(imported.entries_imported, 1);
+        assert!(imported.shard_dir.join("index_manifest.json").is_file());
+
+        // Immediately searchable in Discover!
+        let search = engine
+            .search(ReaderSearchRequest {
+                text: "quantum electrodynamics".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search.hits.len(), 1);
+        assert_eq!(
+            search.hits[0].doc.v1_infohash.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(search.hits[0].doc.format, "pdf");
+
+        // Export ready-to-run library-pin catalog JSON
+        let pin_catalog = engine
+            .export_swarm_tracker_pin_catalog(feed_json, &filter)
+            .unwrap();
+        assert_eq!(pin_catalog.schema_version, 1);
+        assert_eq!(pin_catalog.candidates.len(), 1);
+        assert_eq!(
+            pin_catalog.candidates[0].infohash,
+            "0123456789abcdef0123456789abcdef01234567"
+        );
     }
 }
 

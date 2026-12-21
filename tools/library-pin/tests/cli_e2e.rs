@@ -176,3 +176,66 @@ fn library_pin_once_pins_and_seeds_real_v2_shard_within_disk_budget() {
         payload
     );
 }
+
+#[test]
+fn library_pin_swarm_tracker_filters_and_schedules_endangered_swarms() {
+    let tmp = tempdir().unwrap();
+    let storage_dir = tmp.path().join("tracker_pin_storage");
+    let feed_path = tmp.path().join("ator_feed.json");
+
+    fs::write(
+        &feed_path,
+        r#"{
+            "torrents": [
+                {
+                    "name": "endangered_scimag_001.zip",
+                    "infohash": "1111111111111111111111111111111111111111",
+                    "size": "1 MB",
+                    "seeders": 1,
+                    "group": "scimag"
+                },
+                {
+                    "name": "healthy_popular_002.zip",
+                    "infohash": "2222222222222222222222222222222222222222",
+                    "size": "1 MB",
+                    "seeders": 85,
+                    "group": "scimag"
+                },
+                {
+                    "name": "too_big_endangered_003.zip",
+                    "infohash": "3333333333333333333333333333333333333333",
+                    "size": "500 GB",
+                    "seeders": 1,
+                    "group": "scimag"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let (ok, stdout, stderr) = run_cli(&[
+        "--disk-budget",
+        "10MB",
+        "--transport",
+        "clearnet",
+        "--dht-loopback",
+        "--swarm-tracker",
+        feed_path.to_str().unwrap(),
+        "--tracker-max-seeders",
+        "3",
+        "--tracker-max-shard-size",
+        "5MB",
+        "--storage-dir",
+        storage_dir.to_str().unwrap(),
+        "--once",
+    ]);
+    assert!(ok, "library-pin --swarm-tracker --once failed: {stderr}");
+    let rep: Value = serde_json::from_str(&stdout).unwrap();
+    let pinned = rep["plan"]["pin"].as_array().unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0]["shard_id"], "endangered_scimag_001.zip");
+    assert_eq!(
+        pinned[0]["infohash"],
+        "1111111111111111111111111111111111111111"
+    );
+}

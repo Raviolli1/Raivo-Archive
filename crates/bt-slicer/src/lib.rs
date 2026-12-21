@@ -3,10 +3,15 @@
 
 pub mod cas;
 pub mod client;
+pub mod harvester;
 pub mod wire_slicer;
 
 pub use cas::{CasError, CasStore, HotSwarmEntry, StoredFile};
 pub use client::{ClientError, FetchOutcome, FetchRequest, FetchTier, HybridArchiveClient};
+pub use harvester::{
+    harvest_magnet_or_torrent, HarvestError, HarvestOptions, HarvestedTorrentReport,
+    DEFAULT_MAX_ZIP_CD_BYTES,
+};
 pub use wire_slicer::{
     extract_and_verify_payload, slice_record_from_peers, WireSliceError, WireSliceOutcome,
 };

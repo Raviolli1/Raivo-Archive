@@ -180,6 +180,8 @@ pub mod ffi {
 
         fn torrent_status(self: &BridgeSession, handle_id: i64) -> Result<TorrentStatusInfo>;
 
+        fn export_torrent_bytes(self: &BridgeSession, handle_id: i64) -> Result<Vec<u8>>;
+
         fn dht_get_peers_blocking(
             self: &BridgeSession,
             infohash_hex: &str,

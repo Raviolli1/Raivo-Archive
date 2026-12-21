@@ -13,6 +13,7 @@ container-index.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+index-compiler.workspace = true
 libtorrent-bridge.workspace = true
 manifest.workspace = true
 pin-daemon.workspace = true
@@ -24,6 +25,5 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-index-compiler.workspace = true
 sha1.workspace = true
 tempfile.workspace = true

@@ -6,9 +6,11 @@ import {
   checkForUpdates,
   discoverNostrDirectory,
   enableStarterCatalog,
+  exportSwarmTrackerPinCatalog,
   getAppStatus,
   getNostrIdentity,
   getStarterCatalogInfo,
+  importSwarmTrackerCatalog,
   installLatestUpdate,
   listLocalLibrary,
   listNostrRelayPresets,
@@ -17,6 +19,7 @@ import {
   listOpdsPresets,
   openEpubBook,
   pickBooksStorageFolder,
+  previewSwarmTracker,
   publishBookToNostr,
   publishCuratorToNostr,
   removeNostrRelay,
@@ -54,7 +57,7 @@ describe('format utilities', () => {
 });
 
 describe('dual-mode reader backend contract', () => {
-  it('supports faceted search, download, EPUB open, pinning, starter catalog, OPDS feeds, Nostr Directory/NIP-35, and Wi-Fi Sync lifecycle', async () => {
+  it('supports faceted search, download, EPUB open, pinning, starter catalog, OPDS feeds, Nostr Directory/NIP-35, Swarm Tracker import, and Wi-Fi Sync lifecycle', async () => {
     const status = await getAppStatus();
     expect(status.settings.rolling_cache_budget_bytes).toBe(10 * 1024 * 1024 * 1024);
     expect(status.settings.upload_rate_limit_kbps).toBe(256);
@@ -133,6 +136,20 @@ describe('dual-mode reader backend contract', () => {
     const updatedRelay = await updateNostrRelay({ id: nostrPresets[0].id, books_only: false });
     expect(updatedRelay[0].books_only).toBe(false);
     expect(await removeNostrRelay(nostrPresets[0].id)).toHaveLength(0);
+
+    // Swarm tracker preview, Discover import, and library-pin catalog export
+    const sampleFeed =
+      'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Endangered+Physics+Pack.zip';
+    const swarmPrev = await previewSwarmTracker({ input: sampleFeed, max_seeders: 5 });
+    expect(swarmPrev.matched_count).toBe(1);
+    const swarmImp = await importSwarmTrackerCatalog({
+      input: sampleFeed,
+      alias: 'ATor Preview',
+    });
+    expect(swarmImp.entries_imported).toBe(1);
+    const pinCat = await exportSwarmTrackerPinCatalog({ input: sampleFeed });
+    expect(pinCat.schema_version).toBe(1);
+    expect(pinCat.candidates).toHaveLength(1);
 
     const pinned = await togglePinBook(dl.completed_book!.file_sha256, true);
     expect(pinned.pinned_by_user).toBe(true);

@@ -308,6 +308,101 @@ pub fn index_torrent(
     Ok((records, summary))
 }
 
+/// Builds surgical [`ContainerOffsetRecord`] rows directly from Central Directory
+/// entries fetched via remote ZIP-tail harvesting (without reading any Local File
+/// Headers in the middle of the `.zip`).
+///
+/// Each record stores `container_byte_offset = entry.local_header_offset` (equal to
+/// `local_header_offset`), and computes `[start_piece..=end_piece]` to cover both
+/// the variable-length LFH and compressed payload so `bt-slicer` / `verify` can
+/// auto-resolve the exact payload start in a single piece-range fetch.
+pub fn build_zip_tail_records(
+    meta: &TorrentMeta,
+    entry: &TorrentFileEntry,
+    cd_entries: &[crate::zip::ZipCdEntry],
+    cd_offset: u64,
+    infer_md5_from_filename: bool,
+) -> Result<Vec<ContainerOffsetRecord>, IndexError> {
+    let v1_hex = meta.v1_infohash_hex();
+    let v2_hex = meta.v2_infohash_hex();
+    let file_index = entry.file_index.unwrap_or(0);
+
+    // Collect sorted LFH offsets + cd_offset as upper-bound sentinels so we know
+    // the tightest safe LFH+payload span for every member in the archive.
+    let mut boundaries: Vec<u64> = cd_entries.iter().map(|e| e.local_header_offset).collect();
+    boundaries.push(cd_offset.min(entry.length));
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut records = Vec::with_capacity(cd_entries.len());
+    for member in cd_entries {
+        let next_boundary = boundaries
+            .iter()
+            .copied()
+            .find(|&b| b > member.local_header_offset)
+            .unwrap_or(entry.length)
+            .min(entry.length);
+
+        let available_until_next = next_boundary.saturating_sub(member.local_header_offset);
+        let max_zip_lfh = 30u64
+            .saturating_add(member.name_len as u64)
+            .saturating_add(65_535)
+            .saturating_add(member.compressed_size)
+            .saturating_add(24);
+        let default_allowance = 30u64
+            .saturating_add(member.name_len as u64)
+            .saturating_add((member.cd_extra_len as u64).max(4096))
+            .saturating_add(member.compressed_size);
+
+        let span_len = if available_until_next
+            >= 30u64
+                .saturating_add(member.name_len as u64)
+                .saturating_add(member.compressed_size)
+            && available_until_next <= max_zip_lfh
+        {
+            available_until_next
+        } else {
+            default_allowance.min(entry.length.saturating_sub(member.local_header_offset))
+        };
+
+        let global_offset = entry.v1_offset + member.local_header_offset;
+        let (start_piece, end_piece, intra_piece_offset) =
+            compute_piece_span(global_offset, span_len, meta.piece_length);
+        let piece_sha1_list = meta.piece_hashes_range(start_piece, end_piece)?;
+        let (file_sha256, file_md5, bt2_merkle_root) =
+            extract_digests(None, &member.path, None, infer_md5_from_filename);
+
+        records.push(ContainerOffsetRecord {
+            file_sha256,
+            file_md5,
+            bt2_merkle_root,
+            v1_infohash: v1_hex.clone(),
+            v2_infohash: v2_hex.clone(),
+            torrent_name: meta.name.clone(),
+            torrent_file_index: file_index,
+            torrent_file_path: entry.path.clone(),
+            inner_path: Some(member.path.clone()),
+            container_type: ContainerType::Zip,
+            piece_length: meta.piece_length,
+            torrent_total_length: meta.total_v1_stream_length,
+            start_piece,
+            end_piece,
+            piece_sha1_list,
+            global_byte_offset: global_offset,
+            intra_piece_offset,
+            container_byte_offset: member.local_header_offset,
+            byte_length: member.compressed_size,
+            uncompressed_length: member.uncompressed_size,
+            compression_flag: member.compression_flag,
+            raw_compression_method: member.raw_compression_method,
+            crc32: Some(member.crc32),
+            local_header_offset: Some(member.local_header_offset),
+        });
+    }
+
+    Ok(records)
+}
+
 /// Resolves a torrent file's local path on disk under `data_root`.
 pub fn resolve_on_disk(
     data_root: &Path,

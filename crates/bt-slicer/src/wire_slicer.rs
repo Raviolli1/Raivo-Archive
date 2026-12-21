@@ -514,17 +514,25 @@ pub fn extract_and_verify_payload(
     peer_used: SocketAddr,
 ) -> Result<WireSliceOutcome, WireSliceError> {
     let slice_start = record.intra_piece_offset as usize;
-    let slice_end = slice_start + record.byte_length as usize;
-    if slice_end > raw_pieces_buf.len() {
-        return Err(WireSliceError::Protocol {
-            peer: peer_used,
-            detail: format!(
-                "sliced range {slice_start}..{slice_end} exceeds downloaded piece bytes {}",
-                raw_pieces_buf.len()
-            ),
-        });
-    }
-    let stored = &raw_pieces_buf[slice_start..slice_end];
+    let stored = if container_index::is_deferred_lfh_zip_record(record) {
+        container_index::resolve_lfh_payload_slice(raw_pieces_buf, slice_start, record.byte_length)
+            .map_err(|err| WireSliceError::Protocol {
+                peer: peer_used,
+                detail: format!("ZIP local file header resolution failed: {err}"),
+            })?
+    } else {
+        let slice_end = slice_start + record.byte_length as usize;
+        if slice_end > raw_pieces_buf.len() {
+            return Err(WireSliceError::Protocol {
+                peer: peer_used,
+                detail: format!(
+                    "sliced range {slice_start}..{slice_end} exceeds downloaded piece bytes {}",
+                    raw_pieces_buf.len()
+                ),
+            });
+        }
+        &raw_pieces_buf[slice_start..slice_end]
+    };
 
     let extracted = match record.compression_flag {
         CompressionFlag::None => stored.to_vec(),

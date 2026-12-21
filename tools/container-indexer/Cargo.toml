@@ -8,15 +8,19 @@ description = "CLI for streaming BitTorrent v1/v2/hybrid + TAR/ZIP byte-offset i
 [dependencies]
 anyhow.workspace = true
 archive-schema.workspace = true
+bt-slicer.workspace = true
 clap.workspace = true
 container-index.workspace = true
 hex.workspace = true
+libtorrent-bridge.workspace = true
+manifest.workspace = true
+pin-daemon.workspace = true
 rayon.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
 sha1.workspace = true
-tempfile.workspace = true

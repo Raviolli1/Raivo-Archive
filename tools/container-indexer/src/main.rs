@@ -9,28 +9,41 @@
 //! - `verify-slice`: Reads an indexed record from `container_offsets.parquet`,
 //!   fetches *only* `[start_piece..=end_piece]` from the torrent payload stream,
 //!   verifies piece SHA-1 + CRC-32 + SHA-256 + BEP 52 Merkle root, and optionally
-//!   writes the extracted file to disk.
+//! - `harvest`: Connects to existing BitTorrent swarms via a swarm tracker feed
+//!   (JSON/NDJSON/CSV/magnets), bare magnet URIs, or raw infohashes, pulls `BEP 9`
+//!   (`ut_metadata`) `.torrent` files and (optionally) only the trailing ZIP/ZIP64
+//!   Central Directory pieces (`<0.1%` of archive bytes), and emits surgical
+//!   `container_offsets.parquet`, JSONL, and/or `library-pin` `PinCatalogFile` JSON.
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use bt_slicer::{harvest_magnet_or_torrent, HarvestOptions};
 use clap::{Parser, Subcommand};
 use container_index::{
     extract_and_verify_from_stream, index_torrent, read_records_parquet, write_records_jsonl,
     ContainerParquetWriter, IndexOptions, TorrentMeta, VirtualTorrentStream,
 };
+use libtorrent_bridge::{default_session_config, proxy_type, LibtorrentSession};
+use manifest::{
+    filter_swarm_tracker_entries, load_swarm_tracker_entries, normalize_v1_hex, normalize_v2_hex,
+    parse_human_size_bytes, parse_magnet_uri_entry, SwarmTrackerEntry, SwarmTrackerFilter,
+};
+use pin_daemon::pin_catalog_from_swarm_tracker_entries;
 use rayon::prelude::*;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use walkdir::WalkDir;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "container-indexer",
     version,
-    about = "Streaming BitTorrent v1/v2 + TAR/ZIP byte-offset scanner for decentralized archival indexing"
+    about = "Streaming BitTorrent v1/v2 + TAR/ZIP byte-offset scanner and remote BEP 9 / ZIP-tail harvester for decentralized archival indexing"
 )]
 struct Cli {
     /// Increase logging verbosity (-v = debug, -vv = trace).
@@ -86,6 +99,9 @@ enum Commands {
         skip_errors: bool,
     },
 
+    /// Remotely harvest `BEP 9` metadata + ZIP/ZIP64 Central-Directory tails from swarm trackers or magnets without downloading full payloads.
+    Harvest(Box<HarvestArgs>),
+
     /// Inspect a `.torrent` file and print v1/v2 infohashes, piece geometry, and file table.
     InspectTorrent {
         /// Path to the `.torrent` file.
@@ -122,6 +138,101 @@ enum Commands {
         #[arg(long)]
         extract_to: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct HarvestArgs {
+    /// Repeatable swarm tracker feed URL (`http(s)://...` or `.onion`) or local file (JSON, NDJSON, CSV/TSV, magnets/infohashes).
+    #[arg(long = "tracker")]
+    trackers: Vec<String>,
+
+    /// Repeatable bare magnet URI (`magnet:?xt=urn:btih:...`).
+    #[arg(long = "magnet")]
+    magnets: Vec<String>,
+
+    /// Repeatable bare 40-char v1 (hex/base32) or 64-char v2 infohash.
+    #[arg(long = "infohash")]
+    infohashes: Vec<String>,
+
+    /// Optional local `.torrent` file or directory to harvest remote ZIP tails for without BEP 9 lookup.
+    #[arg(long)]
+    torrents: Option<PathBuf>,
+
+    /// Output path for the ZSTD-compressed `container_offsets.parquet` index.
+    #[arg(long)]
+    output: Option<PathBuf>,
+
+    /// Optional secondary JSONL output path.
+    #[arg(long)]
+    jsonl_output: Option<PathBuf>,
+
+    /// Optional `library-pin --catalog` `PinCatalogFile` JSON output path.
+    #[arg(long)]
+    pin_catalog_output: Option<PathBuf>,
+
+    /// Optional directory to cache and export harvested `<infohash>.torrent` files.
+    #[arg(long)]
+    save_torrents_dir: Option<PathBuf>,
+
+    /// Disable remote ZIP/ZIP64 Central Directory tail fetching (only pull BEP 9 metadata + loose files).
+    #[arg(long, default_value_t = false)]
+    no_zip_tail: bool,
+
+    /// Convert filtered tracker entries directly to `--pin-catalog-output` JSON without contacting BitTorrent peers.
+    #[arg(long, default_value_t = false)]
+    catalog_only: bool,
+
+    /// Minimum tracker-reported seeder count.
+    #[arg(long)]
+    min_seeders: Option<u32>,
+
+    /// Maximum tracker-reported seeder count (e.g. `--max-seeders 3` to prioritize endangered swarms).
+    #[arg(long)]
+    max_seeders: Option<u32>,
+
+    /// Minimum declared torrent size (e.g. `10MB`, `1GB`).
+    #[arg(long)]
+    min_size: Option<String>,
+
+    /// Maximum declared torrent size (e.g. `50GB`, `2TB`).
+    #[arg(long)]
+    max_size: Option<String>,
+
+    /// Case-insensitive keyword filter matched against name, group, and infohash.
+    #[arg(long = "match")]
+    match_query: Option<String>,
+
+    /// Repeatable collection/group filter (e.g. `--group libgen_rs`).
+    #[arg(long = "group")]
+    groups: Vec<String>,
+
+    /// Maximum number of filtered torrents to harvest.
+    #[arg(long)]
+    limit: Option<usize>,
+
+    /// Sort filtered entries ascending by tracker-reported seeders (rarest first).
+    #[arg(long, default_value_t = false)]
+    rarest_first: bool,
+
+    /// Optional SOCKS5h proxy (`host:port`, e.g. Tor `127.0.0.1:9050`) for both tracker URL fetches and BitTorrent connections.
+    #[arg(long)]
+    socks5_proxy: Option<String>,
+
+    /// Repeatable direct peer endpoint (`ip:port`) to connect immediately.
+    #[arg(long = "peer")]
+    peers: Vec<String>,
+
+    /// Per-torrent timeout in seconds for BEP 9 metadata and ZIP-tail piece fetches.
+    #[arg(long, default_value_t = 45)]
+    timeout_secs: u64,
+
+    /// Parquet row group / flush batch size.
+    #[arg(long, default_value_t = 65_536)]
+    batch_size: usize,
+
+    /// Continue harvesting remaining torrents if an individual swarm fails or times out.
+    #[arg(long, default_value_t = false)]
+    skip_errors: bool,
 }
 
 fn main() -> Result<()> {
@@ -229,6 +340,332 @@ fn main() -> Result<()> {
                 output = %output.display(),
                 "container indexing complete"
             );
+            Ok(())
+        }
+
+        Commands::Harvest(args) => {
+            let HarvestArgs {
+                trackers,
+                magnets,
+                infohashes,
+                torrents,
+                output,
+                jsonl_output,
+                pin_catalog_output,
+                save_torrents_dir,
+                no_zip_tail,
+                catalog_only,
+                min_seeders,
+                max_seeders,
+                min_size,
+                max_size,
+                match_query,
+                groups,
+                limit,
+                rarest_first,
+                socks5_proxy,
+                peers,
+                timeout_secs,
+                batch_size,
+                skip_errors,
+            } = *args;
+            if trackers.is_empty()
+                && magnets.is_empty()
+                && infohashes.is_empty()
+                && torrents.is_none()
+            {
+                bail!(
+                    "provide at least one of --tracker, --magnet, --infohash, or --torrents"
+                );
+            }
+            if !catalog_only
+                && output.is_none()
+                && jsonl_output.is_none()
+                && pin_catalog_output.is_none()
+                && save_torrents_dir.is_none()
+            {
+                bail!(
+                    "provide at least one output: --output, --jsonl-output, --pin-catalog-output, or --save-torrents-dir"
+                );
+            }
+
+            let timeout = Duration::from_secs(timeout_secs.max(1));
+            let min_size_bytes = match min_size.as_deref() {
+                Some(raw) => Some(
+                    parse_human_size_bytes(raw)
+                        .ok_or_else(|| anyhow!("invalid --min-size '{raw}'"))?,
+                ),
+                None => None,
+            };
+            let max_size_bytes = match max_size.as_deref() {
+                Some(raw) => Some(
+                    parse_human_size_bytes(raw)
+                        .ok_or_else(|| anyhow!("invalid --max-size '{raw}'"))?,
+                ),
+                None => None,
+            };
+
+            let mut entries: Vec<SwarmTrackerEntry> = Vec::new();
+            for src in &trackers {
+                let loaded = load_swarm_tracker_entries(src, socks5_proxy.as_deref(), timeout)
+                    .with_context(|| format!("failed loading swarm tracker '{src}'"))?;
+                info!(source = %src, count = loaded.len(), "loaded swarm tracker entries");
+                entries.extend(loaded);
+            }
+            for raw_magnet in &magnets {
+                let e = parse_magnet_uri_entry(raw_magnet)
+                    .ok_or_else(|| anyhow!("invalid --magnet URI: '{raw_magnet}'"))?;
+                entries.push(e);
+            }
+            for raw_ih in &infohashes {
+                if let Some(h2) = normalize_v2_hex(raw_ih) {
+                    let mut e = SwarmTrackerEntry {
+                        infohash_v1: None,
+                        infohash_v2: Some(h2.clone()),
+                        magnet_uri: None,
+                        name: format!("torrent_{}", &h2[..12]),
+                        size_bytes: 0,
+                        seeders: None,
+                        leechers: None,
+                        group: None,
+                        trackers: Vec::new(),
+                        web_seeds: Vec::new(),
+                        torrent_url: None,
+                    };
+                    e.magnet_uri = e.build_magnet_uri();
+                    entries.push(e);
+                } else if let Some(h1) = normalize_v1_hex(raw_ih) {
+                    let mut e = SwarmTrackerEntry {
+                        infohash_v1: Some(h1.clone()),
+                        infohash_v2: None,
+                        magnet_uri: None,
+                        name: format!("torrent_{}", &h1[..12]),
+                        size_bytes: 0,
+                        seeders: None,
+                        leechers: None,
+                        group: None,
+                        trackers: Vec::new(),
+                        web_seeds: Vec::new(),
+                        torrent_url: None,
+                    };
+                    e.magnet_uri = e.build_magnet_uri();
+                    entries.push(e);
+                } else {
+                    bail!("invalid --infohash '{raw_ih}' (expected 40-char hex / 32-char base32 v1 or 64-char hex v2)");
+                }
+            }
+
+            let filter = SwarmTrackerFilter {
+                min_seeders,
+                max_seeders,
+                min_size_bytes,
+                max_size_bytes,
+                match_query,
+                groups,
+                limit,
+                sort_rarest_first: rarest_first,
+            };
+            let mut filtered = filter_swarm_tracker_entries(&entries, &filter);
+
+            // Also include any explicit local `.torrent` files
+            let mut local_torrent_blobs: Vec<(SwarmTrackerEntry, Vec<u8>)> = Vec::new();
+            if let Some(ref tpath) = torrents {
+                for p in discover_torrents(tpath)? {
+                    let bytes = fs::read(&p)
+                        .with_context(|| format!("failed reading '{}'", p.display()))?;
+                    let meta = TorrentMeta::from_bytes(&bytes)
+                        .with_context(|| format!("failed parsing '{}'", p.display()))?;
+                    let mut e = SwarmTrackerEntry {
+                        infohash_v1: meta.v1_infohash_hex(),
+                        infohash_v2: meta.v2_infohash_hex(),
+                        magnet_uri: None,
+                        name: meta.name.clone(),
+                        size_bytes: meta.total_v1_stream_length,
+                        seeders: None,
+                        leechers: None,
+                        group: None,
+                        trackers: Vec::new(),
+                        web_seeds: Vec::new(),
+                        torrent_url: None,
+                    };
+                    e.magnet_uri = e.build_magnet_uri();
+                    local_torrent_blobs.push((e, bytes));
+                }
+            }
+
+            if filtered.is_empty() && local_torrent_blobs.is_empty() {
+                bail!("zero torrents remained after applying filters");
+            }
+
+            if catalog_only {
+                let mut all_entries = filtered.clone();
+                for (e, _) in &local_torrent_blobs {
+                    all_entries.push(e.clone());
+                }
+                let catalog = pin_catalog_from_swarm_tracker_entries(&all_entries);
+                let json_out = serde_json::to_string_pretty(&catalog)?;
+                if let Some(ref p) = pin_catalog_output {
+                    if let Some(parent) = p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::write(p, &json_out)?;
+                    info!(
+                        candidates = catalog.candidates.len(),
+                        path = %p.display(),
+                        "wrote library-pin catalog JSON"
+                    );
+                } else {
+                    println!("{json_out}");
+                }
+                return Ok(());
+            }
+
+            let direct_peers: Vec<SocketAddr> = peers
+                .iter()
+                .map(|p| {
+                    p.parse::<SocketAddr>()
+                        .with_context(|| format!("invalid --peer socket address '{p}'"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut session_cfg = default_session_config();
+            session_cfg.allow_multiple_connections_per_ip = !direct_peers.is_empty();
+            if let Some(ref proxy_spec) = socks5_proxy {
+                let (host, port_str) = proxy_spec.rsplit_once(':').ok_or_else(|| {
+                    anyhow!("invalid --socks5-proxy '{proxy_spec}' (expected host:port)")
+                })?;
+                let port: u16 = port_str
+                    .parse()
+                    .with_context(|| format!("invalid port in --socks5-proxy '{proxy_spec}'"))?;
+                session_cfg.proxy_type = proxy_type::SOCKS5;
+                session_cfg.proxy_hostname = host.to_owned();
+                session_cfg.proxy_port = port;
+                session_cfg.proxy_hostnames = true;
+                session_cfg.proxy_peer_connections = true;
+                session_cfg.proxy_tracker_connections = true;
+                session_cfg.anonymous_mode = true;
+                session_cfg.enable_dht = false;
+            }
+            let session = LibtorrentSession::new(&session_cfg)
+                .context("failed to initialize libtorrent-rasterbar harvester session")?;
+
+            let work_tmp = tempfile::tempdir().context("failed creating harvest temp dir")?;
+            let mut harvest_opts = HarvestOptions::with_work_dir(work_tmp.path());
+            harvest_opts.zip_tail = !no_zip_tail;
+            harvest_opts.save_torrents_dir = save_torrents_dir.clone();
+            harvest_opts.direct_peers = direct_peers;
+            harvest_opts.metadata_timeout = timeout;
+            harvest_opts.piece_timeout = timeout;
+
+            let mut parquet_writer = match output.as_ref() {
+                Some(path) => Some(ContainerParquetWriter::create(path, batch_size).with_context(
+                    || format!("failed to create Parquet output '{}'", path.display()),
+                )?),
+                None => None,
+            };
+            let mut all_jsonl_records = Vec::new();
+            let mut reports = Vec::new();
+            let mut ok_count = 0usize;
+            let mut err_count = 0usize;
+            let mut total_zip_tail_bytes = 0u64;
+            let mut total_records = 0usize;
+
+            // Combine magnet-based targets + local torrent targets
+            let mut work_items: Vec<(SwarmTrackerEntry, Option<Vec<u8>>)> = filtered
+                .drain(..)
+                .map(|e| (e, None))
+                .collect();
+            for (e, bytes) in local_torrent_blobs {
+                work_items.push((e, Some(bytes)));
+            }
+
+            let mut enriched_entries_for_catalog: Vec<SwarmTrackerEntry> = Vec::new();
+
+            for (mut entry, initial_bytes) in work_items {
+                let magnet = entry.build_magnet_uri();
+                let hint = entry.primary_infohash().map(ToOwned::to_owned);
+                match harvest_magnet_or_torrent(
+                    &session,
+                    magnet.as_deref(),
+                    initial_bytes.as_deref(),
+                    hint.as_deref(),
+                    &harvest_opts,
+                ) {
+                    Ok((records, report)) => {
+                        if report.torrent_total_length > 0 {
+                            entry.size_bytes = report.torrent_total_length;
+                        }
+                        if entry.infohash_v1.is_none() {
+                            entry.infohash_v1 = report.v1_infohash.clone();
+                        }
+                        if entry.infohash_v2.is_none() {
+                            entry.infohash_v2 = report.v2_infohash.clone();
+                        }
+                        entry.name = report.name.clone();
+                        enriched_entries_for_catalog.push(entry);
+
+                        total_zip_tail_bytes =
+                            total_zip_tail_bytes.saturating_add(report.zip_tail_bytes_downloaded);
+                        total_records += records.len();
+                        if jsonl_output.is_some() {
+                            all_jsonl_records.extend(records.iter().cloned());
+                        }
+                        if let Some(ref mut pw) = parquet_writer {
+                            pw.write_records(records)?;
+                        }
+                        ok_count += 1;
+                        reports.push(report);
+                    }
+                    Err(err) => {
+                        err_count += 1;
+                        if skip_errors {
+                            warn!(torrent = %entry.name, error = %err, "harvest failed; skipping");
+                            enriched_entries_for_catalog.push(entry);
+                        } else {
+                            return Err(err)
+                                .with_context(|| format!("failed harvesting '{}'", entry.name));
+                        }
+                    }
+                }
+            }
+
+            let rows_written = match parquet_writer {
+                Some(pw) => pw.finish()?,
+                None => total_records as u64,
+            };
+            if let Some(ref jpath) = jsonl_output {
+                write_records_jsonl(jpath, &all_jsonl_records)?;
+            }
+            if let Some(ref cat_path) = pin_catalog_output {
+                let mut catalog =
+                    pin_catalog_from_swarm_tracker_entries(&enriched_entries_for_catalog);
+                // Attach any locally saved `.torrent` paths to matching candidates
+                for cand in &mut catalog.candidates {
+                    if let Some(rep) = reports.iter().find(|r| {
+                        r.v2_infohash.as_deref() == Some(cand.infohash.as_str())
+                            || r.v1_infohash.as_deref() == Some(cand.infohash.as_str())
+                    }) {
+                        cand.torrent_path = rep.saved_torrent_path.clone();
+                    }
+                }
+                if let Some(parent) = cat_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(cat_path, serde_json::to_string_pretty(&catalog)?)?;
+            }
+
+            let summary = serde_json::json!({
+                "torrents_harvested": ok_count,
+                "torrents_failed": err_count,
+                "records_emitted": rows_written,
+                "zip_tail_bytes_downloaded": total_zip_tail_bytes,
+                "reports": reports,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
 

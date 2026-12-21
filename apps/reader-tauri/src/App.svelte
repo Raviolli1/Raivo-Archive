@@ -12,10 +12,12 @@
     enableStarterCatalog,
     exportCuratorInvite,
     exportCuratorPack,
+    exportSwarmTrackerPinCatalog,
     getAppStatus,
     getNostrIdentity,
     getStarterCatalogInfo,
     importLocalBook,
+    importSwarmTrackerCatalog,
     installLatestUpdate,
     isTauriRuntime,
     listCurators,
@@ -30,6 +32,7 @@
     openReleasePage,
     pickBooksStorageFolder,
     previewCuratorInput,
+    previewSwarmTracker,
     publishBookToNostr,
     publishCuratorToNostr,
     removeCuratorSubscription,
@@ -71,6 +74,7 @@
     PrivacyTransport,
     ReaderSettings,
     StarterCatalogInfo,
+    SwarmTrackerPreview,
     UpdateCheckResult,
     WifiSyncStatus,
     WorkMirrorSource,
@@ -139,6 +143,17 @@
   let newNostrDirectory = $state<boolean>(true);
   let newNostrBooksOnly = $state<boolean>(true);
 
+  // Swarm Tracker / Magnet Feed importer state
+  let swarmInput = $state<string>('');
+  let swarmAlias = $state<string>('');
+  let swarmMinSeeders = $state<string>('');
+  let swarmMaxSeeders = $state<string>('');
+  let swarmMatchQuery = $state<string>('');
+  let swarmLimit = $state<string>('2500');
+  let swarmRarestFirst = $state<boolean>(true);
+  let swarmBusy = $state<boolean>(false);
+  let swarmPreview = $state<SwarmTrackerPreview | null>(null);
+
   // Faceted search filters
   let queryText = $state<string>('');
   let filterFormat = $state<string>('');
@@ -175,7 +190,7 @@
   let offlineSqlitePath = $state<string>('');
 
   const versionTooltip = $derived.by(() => {
-    const cur = status?.app_version ?? '0.6.0';
+    const cur = status?.app_version ?? '0.7.0';
     if (checkingUpdates) return `Raivo Archive v${cur} — Checking GitHub Releases…`;
     if (updateInfo?.update_available) {
       return `Raivo Archive v${cur} — Update available: ${updateInfo.latest_tag} (click to update)`;
@@ -1059,6 +1074,109 @@
     }
   }
 
+  function buildSwarmTrackerReq() {
+    const parseOptInt = (raw: string): number | null => {
+      const t = raw.trim();
+      if (!t) return null;
+      const n = Number(t);
+      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+    };
+    return {
+      input: swarmInput.trim(),
+      alias: swarmAlias.trim() || null,
+      min_seeders: parseOptInt(swarmMinSeeders),
+      max_seeders: parseOptInt(swarmMaxSeeders),
+      match_query: swarmMatchQuery.trim() || null,
+      limit: parseOptInt(swarmLimit),
+      sort_rarest_first: swarmRarestFirst,
+    };
+  }
+
+  async function handleSwarmFileSelected(ev: Event) {
+    const inputEl = ev.currentTarget as HTMLInputElement;
+    const file = inputEl.files?.[0];
+    inputEl.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      swarmInput = text;
+      if (!swarmAlias.trim()) {
+        swarmAlias = file.name.replace(/\.(json|jsonl|ndjson|csv|tsv|txt)$/i, '');
+      }
+      await handlePreviewSwarmTracker();
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function handlePreviewSwarmTracker() {
+    if (swarmBusy || !swarmInput.trim()) return;
+    swarmBusy = true;
+    notice = null;
+    try {
+      swarmPreview = await previewSwarmTracker(buildSwarmTrackerReq());
+      notice = {
+        kind: 'info',
+        text: `Parsed ${swarmPreview.total_parsed} swarm${swarmPreview.total_parsed === 1 ? '' : 's'} — ${swarmPreview.matched_count} matched (${swarmPreview.endangered_count} endangered ≤3 seeders).`,
+      };
+    } catch (err) {
+      swarmPreview = null;
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      swarmBusy = false;
+    }
+  }
+
+  async function handleImportSwarmTracker() {
+    if (swarmBusy || !swarmInput.trim()) return;
+    swarmBusy = true;
+    notice = null;
+    try {
+      const report = await importSwarmTrackerCatalog(buildSwarmTrackerReq());
+      curators = report.subscriptions;
+      await refreshAll();
+      await runSearch();
+      notice = {
+        kind: 'info',
+        text: `Imported ${report.entries_imported} torrent${report.entries_imported === 1 ? '' : 's'} as "${report.alias}". Searchable now in Discover!`,
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      swarmBusy = false;
+    }
+  }
+
+  async function handleExportSwarmPinCatalog() {
+    if (swarmBusy || !swarmInput.trim()) return;
+    swarmBusy = true;
+    notice = null;
+    try {
+      const catalog = await exportSwarmTrackerPinCatalog(buildSwarmTrackerReq());
+      const blob = new Blob([JSON.stringify(catalog, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const slug = (swarmAlias.trim() || 'swarm-tracker')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      a.href = url;
+      a.download = `${slug || 'swarm-tracker'}-library-pin-catalog.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      notice = {
+        kind: 'info',
+        text: `Exported ${catalog.candidates.length} candidate${catalog.candidates.length === 1 ? '' : 's'} for library-pin --catalog.`,
+      };
+    } catch (err) {
+      notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      swarmBusy = false;
+    }
+  }
+
   function handleWindowClick(ev: MouseEvent) {
     if (
       showUpdatePopover &&
@@ -1139,14 +1257,14 @@
             {:else if updateInfo?.update_available}
               Update {updateInfo.latest_tag}
             {:else}
-              v{status?.app_version ?? '0.6.0'}
+              v{status?.app_version ?? '0.7.0'}
             {/if}
           </button>
 
           {#if showUpdatePopover}
             <div class="version-popover" role="dialog" aria-label="Raivo Archive Version and Updates">
               <div class="version-popover-head">
-                <strong>Raivo Archive v{status?.app_version ?? '0.6.0'}</strong>
+                <strong>Raivo Archive v{status?.app_version ?? '0.7.0'}</strong>
                 {#if updateInfo?.update_available}
                   <span class="tag tag-accent">{updateInfo.latest_tag} ready</span>
                 {:else if updateInfo}
@@ -2107,6 +2225,172 @@
             {addingNostr ? 'Probing Nostr Relay…' : 'Connect Nostr Relay'}
           </button>
         </form>
+      </section>
+
+      <section class="panel" style="margin-top: 16px;">
+        <h2>Import Swarm Tracker / Magnet Feed (JSON, CSV, Magnets)</h2>
+        <p class="panel-sub">
+          Connect any third-party torrent/swarm tracker export (such as <strong>ATor</strong> JSON feeds,
+          LibGen/Internet Archive CSV/NDJSON lists, Tor <code>.onion</code> feeds over SOCKS5, or plain magnet/infohash
+          lists). Filter to endangered swarms, import them into a local searchable Discover shard, or export a
+          ready-to-run <code>library-pin --catalog</code> JSON for volunteer seeding.
+        </p>
+
+        <div class="form-grid">
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="swarm-feed-input">Tracker Feed URL (http/https/.onion) or Pasted JSON / NDJSON / CSV / Magnets</label>
+            <textarea
+              id="swarm-feed-input"
+              rows="3"
+              style="width: 100%; resize: vertical; font-family: var(--font-mono); font-size: 0.82rem; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-canvas); color: var(--ink);"
+              placeholder="https://example.org/torrents.json  OR  paste JSON/CSV/magnet:?xt=urn:btih:... lines"
+              bind:value={swarmInput}
+            ></textarea>
+          </div>
+          <div class="field">
+            <label for="swarm-alias">Source Name (Discover Catalog Alias)</label>
+            <input
+              id="swarm-alias"
+              type="text"
+              placeholder="e.g. ATor Endangered Swarms"
+              bind:value={swarmAlias}
+            />
+          </div>
+          <div class="field">
+            <label for="swarm-match">Keyword / Collection Filter (optional)</label>
+            <input
+              id="swarm-match"
+              type="text"
+              placeholder="e.g. scimag, libgen, physics"
+              bind:value={swarmMatchQuery}
+            />
+          </div>
+          <div class="field">
+            <label for="swarm-min-seeders">Min Seeders (optional)</label>
+            <input
+              id="swarm-min-seeders"
+              type="number"
+              min="0"
+              placeholder="e.g. 1"
+              bind:value={swarmMinSeeders}
+            />
+          </div>
+          <div class="field">
+            <label for="swarm-max-seeders">Max Seeders (e.g. 3 for endangered)</label>
+            <input
+              id="swarm-max-seeders"
+              type="number"
+              min="0"
+              placeholder="e.g. 3"
+              bind:value={swarmMaxSeeders}
+            />
+          </div>
+          <div class="field">
+            <label for="swarm-limit">Max Imported Entries</label>
+            <input
+              id="swarm-limit"
+              type="number"
+              min="1"
+              placeholder="2500"
+              bind:value={swarmLimit}
+            />
+          </div>
+          <div class="field" style="justify-content: flex-end;">
+            <label class="facet-toggle">
+              <input type="checkbox" bind:checked={swarmRarestFirst} />
+              Sort rarest seeders first
+            </label>
+          </div>
+        </div>
+
+        <div class="action-row" style="flex-wrap: wrap; justify-content: space-between; margin-top: 8px;">
+          <div class="action-row" style="flex-wrap: wrap;">
+            <button
+              id="preview-swarm-btn"
+              type="button"
+              class="btn btn-secondary"
+              disabled={swarmBusy || !swarmInput.trim()}
+              onclick={() => void handlePreviewSwarmTracker()}
+            >
+              {swarmBusy ? 'Working…' : 'Preview Feed'}
+            </button>
+            <label class="btn btn-secondary" style="cursor: pointer; display: inline-flex; align-items: center;">
+              Load Feed File (.json/.csv/.txt)
+              <input
+                type="file"
+                accept=".json,.jsonl,.ndjson,.csv,.tsv,.txt,application/json,text/csv,text/plain"
+                style="display: none;"
+                onchange={handleSwarmFileSelected}
+              />
+            </label>
+          </div>
+          <div class="action-row" style="flex-wrap: wrap;">
+            <button
+              id="import-swarm-btn"
+              type="button"
+              class="btn btn-primary"
+              disabled={swarmBusy || !swarmInput.trim()}
+              onclick={() => void handleImportSwarmTracker()}
+            >
+              Import to Discover Search
+            </button>
+            <button
+              id="export-swarm-pin-btn"
+              type="button"
+              class="btn btn-secondary"
+              disabled={swarmBusy || !swarmInput.trim()}
+              onclick={() => void handleExportSwarmPinCatalog()}
+            >
+              Export library-pin Catalog (.json)
+            </button>
+          </div>
+        </div>
+
+        {#if swarmPreview}
+          <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-hairline);">
+            <div class="meta-line" style="margin-bottom: 10px;">
+              <span class="tag">{swarmPreview.total_parsed} parsed</span>
+              <span class="tag tag-accent">{swarmPreview.matched_count} matched</span>
+              {#if swarmPreview.endangered_count > 0}
+                <span class="tag tag-amber">{swarmPreview.endangered_count} endangered (≤3 seeders)</span>
+              {/if}
+              {#if swarmPreview.total_bytes > 0}
+                <span class="tag">{formatBytes(swarmPreview.total_bytes)} total</span>
+              {/if}
+            </div>
+            {#if swarmPreview.sample_entries.length > 0}
+              <div style="max-height: 240px; overflow-y: auto; border: 1px solid var(--border-hairline); border-radius: var(--radius-sm);">
+                {#each swarmPreview.sample_entries.slice(0, 15) as entry, idx (`${entry.infohash_v2 ?? entry.infohash_v1 ?? idx}`)}
+                  <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border-hairline); font-size: 0.84rem;">
+                    <div style="min-width: 0;">
+                      <div style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                        {entry.name}
+                      </div>
+                      <div class="meta-line" style="margin-top: 2px;">
+                        {#if entry.group}
+                          <span class="tag">{entry.group}</span>
+                        {/if}
+                        {#if entry.size_bytes > 0}
+                          <span>{formatBytes(entry.size_bytes)}</span>
+                        {/if}
+                        <span class="mono">{shortHash(entry.infohash_v2 ?? entry.infohash_v1 ?? '')}</span>
+                      </div>
+                    </div>
+                    <div style="flex-shrink: 0;">
+                      {#if entry.seeders != null}
+                        <span class={`tag ${entry.seeders <= 3 ? 'tag-amber' : 'tag-sage'}`}>
+                          {entry.seeders} seed{entry.seeders === 1 ? '' : 's'}
+                        </span>
+                      {:else}
+                        <span class="tag">magnet</span>
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
       </section>
 
       <section class="panel" style="margin-top: 16px;">

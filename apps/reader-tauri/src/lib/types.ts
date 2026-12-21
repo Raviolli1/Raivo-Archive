@@ -433,4 +433,48 @@ export interface UpdateInstallOutcome {
   sha256_hex: string | null;
 }
 
+export interface SwarmTrackerEntry {
+  infohash_v1?: string | null;
+  infohash_v2?: string | null;
+  magnet_uri?: string | null;
+  name: string;
+  size_bytes: number;
+  seeders?: number | null;
+  leechers?: number | null;
+  group?: string | null;
+  trackers?: string[];
+  web_seeds?: string[];
+  torrent_url?: string | null;
+}
+
+export interface SwarmTrackerPreview {
+  total_parsed: number;
+  matched_count: number;
+  endangered_count: number;
+  total_bytes: number;
+  sample_entries: SwarmTrackerEntry[];
+}
+
+export interface SwarmTrackerImportReport {
+  alias: string;
+  entries_imported: number;
+  shard_dir: string;
+  subscriptions: CuratorSubscription[];
+}
+
+export interface PinCatalogFile {
+  schema_version: number;
+  candidates: Array<{
+    shard_id: string;
+    infohash: string;
+    size_bytes: number;
+    tier: string;
+    torrent_path?: string | null;
+    magnet_uri?: string | null;
+    web_seeds: string[];
+    direct_peers: string[];
+  }>;
+}
+
+
 

@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, ValueEnum};
-use manifest::BEP44_DEFAULT_SALT;
+use manifest::{parse_human_size_bytes, SwarmTrackerFilter, BEP44_DEFAULT_SALT};
 use pin_daemon::{
     load_candidates_from_path, parse_byte_budget, parse_curator_specs, BalancerConfig,
     CuratorCatalogResolver, KillSwitchSupervisor, PinDaemon, PinDaemonConfig, PrivacyTransport,
-    SwarmCandidate,
+    SwarmCandidate, SwarmTrackerCatalogResolver,
 };
 use tracing::{error, info, warn};
 
@@ -34,7 +34,7 @@ enum TransportMode {
 #[command(
     name = "library-pin",
     version,
-    about = "Library@Home headless auto-pinning daemon with BEP 33 rarity balancing, zero-file curator resolution, and fail-closed privacy transports"
+    about = "Library@Home headless auto-pinning daemon with BEP 33 rarity balancing, zero-file curator resolution, swarm tracker feeds, and fail-closed privacy transports"
 )]
 struct Cli {
     /// Maximum disk space budget allocated to auto-pinned shards (e.g. `500GB`, `2TB`, `256MiB`).
@@ -84,6 +84,35 @@ struct Cli {
     #[arg(long = "curator", env = "LIBRARY_PIN_CURATOR")]
     curators: Vec<String>,
 
+    /// Repeatable third-party swarm tracker feed URL (`http(s)://...` or `.onion`) or local file
+    /// (JSON, NDJSON, CSV/TSV, or plain-text magnets/infohashes, e.g. ATor exports).
+    #[arg(long = "swarm-tracker", env = "LIBRARY_PIN_SWARM_TRACKER")]
+    swarm_trackers: Vec<String>,
+
+    /// Optional maximum tracker-reported seeders filter for `--swarm-tracker` (e.g. `3` to rescue endangered swarms).
+    #[arg(long, value_name = "COUNT", env = "LIBRARY_PIN_TRACKER_MAX_SEEDERS")]
+    tracker_max_seeders: Option<String>,
+
+    /// Optional minimum tracker-reported seeders filter for `--swarm-tracker` (e.g. `1` to skip dead swarms).
+    #[arg(long, value_name = "COUNT", env = "LIBRARY_PIN_TRACKER_MIN_SEEDERS")]
+    tracker_min_seeders: Option<String>,
+
+    /// Optional maximum individual shard size filter for `--swarm-tracker` (e.g. `50GB`, `500MB`).
+    #[arg(long, env = "LIBRARY_PIN_TRACKER_MAX_SHARD_SIZE")]
+    tracker_max_shard_size: Option<String>,
+
+    /// Optional case-insensitive keyword filter for `--swarm-tracker` (matches name, group, or infohash).
+    #[arg(long, env = "LIBRARY_PIN_TRACKER_MATCH")]
+    tracker_match: Option<String>,
+
+    /// Optional collection/group allow-list for `--swarm-tracker` (comma-separated or repeatable).
+    #[arg(long = "tracker-group", env = "LIBRARY_PIN_TRACKER_GROUPS", value_delimiter = ',')]
+    tracker_groups: Vec<String>,
+
+    /// Optional cap on how many rarest matching entries are imported from `--swarm-tracker` feeds.
+    #[arg(long, value_name = "COUNT", env = "LIBRARY_PIN_TRACKER_LIMIT")]
+    tracker_limit: Option<String>,
+
     /// Optional extra Nostr WebSocket relays (`wss://...`) for `--curator` manifest resolution.
     #[arg(long = "nostr-relay", env = "LIBRARY_PIN_NOSTR_RELAYS", value_delimiter = ',')]
     nostr_relays: Vec<String>,
@@ -96,7 +125,7 @@ struct Cli {
     #[arg(long, default_value = BEP44_DEFAULT_SALT, env = "LIBRARY_PIN_DHT_SALT")]
     dht_salt: String,
 
-    /// Optional SOCKS5h proxy (`host:port`, e.g. Tor `127.0.0.1:9050`) for anonymous manifest/pack fetches.
+    /// Optional SOCKS5h proxy (`host:port`, e.g. Tor `127.0.0.1:9050`) for anonymous manifest/pack/tracker fetches.
     #[arg(long, env = "LIBRARY_PIN_MANIFEST_PROXY")]
     manifest_proxy: Option<String>,
 
@@ -205,6 +234,7 @@ fn build_transport(cli: &Cli) -> Result<PrivacyTransport> {
 fn collect_cycle_candidates(
     catalog_path: Option<&PathBuf>,
     curator_resolver: Option<&CuratorCatalogResolver>,
+    tracker_resolver: Option<&SwarmTrackerCatalogResolver>,
     daemon: &PinDaemon,
 ) -> Result<Vec<SwarmCandidate>> {
     let mut combined = Vec::new();
@@ -222,6 +252,18 @@ fn collect_cycle_candidates(
         let summary = resolver.resolve_candidates(daemon.session())?;
         for fail in &summary.failures {
             warn!(detail = %fail, "curator resolution warning");
+        }
+        for cand in summary.candidates {
+            if seen.insert(cand.infohash.to_ascii_lowercase()) {
+                combined.push(cand);
+            }
+        }
+    }
+
+    if let Some(resolver) = tracker_resolver {
+        let summary = resolver.resolve_candidates();
+        for fail in &summary.failures {
+            warn!(detail = %fail, "swarm tracker feed warning");
         }
         for cand in summary.candidates {
             if seen.insert(cand.infohash.to_ascii_lowercase()) {
@@ -270,6 +312,13 @@ fn main() -> Result<()> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
+    let raw_trackers: Vec<String> = cli
+        .swarm_trackers
+        .iter()
+        .flat_map(|item| item.lines())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     let extra_relays: Vec<String> = cli
         .nostr_relays
         .iter()
@@ -289,8 +338,10 @@ fn main() -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    if catalog_path.is_none() && raw_curators.is_empty() {
-        bail!("provide --curator <pk:...|raivo://...|pack.json> and/or --catalog <path> (unless --probe-only is set)");
+    if catalog_path.is_none() && raw_curators.is_empty() && raw_trackers.is_empty() {
+        bail!(
+            "provide --curator <pk:...|raivo://...|pack.json>, --swarm-tracker <url_or_path>, and/or --catalog <path> (unless --probe-only is set)"
+        );
     }
 
     let effective_pack_proxy = match &transport {
@@ -315,8 +366,80 @@ fn main() -> Result<()> {
             &cli.storage_dir,
             specs,
             transport.clone(),
-            manifest_proxy,
+            manifest_proxy.clone(),
             Duration::from_secs(15),
+        ))
+    } else {
+        None
+    };
+
+    let tracker_resolver = if !raw_trackers.is_empty() {
+        let parse_opt_u32 = |opt: Option<&str>, flag: &str| -> Result<Option<u32>> {
+            match opt.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Ok(Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| anyhow!("invalid {flag} '{raw}' (expected non-negative integer)"))?,
+                )),
+                None => Ok(None),
+            }
+        };
+        let parse_opt_usize = |opt: Option<&str>, flag: &str| -> Result<Option<usize>> {
+            match opt.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Ok(Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| anyhow!("invalid {flag} '{raw}' (expected non-negative integer)"))?,
+                )),
+                None => Ok(None),
+            }
+        };
+        let min_seeders = parse_opt_u32(cli.tracker_min_seeders.as_deref(), "--tracker-min-seeders")?;
+        let max_seeders = parse_opt_u32(cli.tracker_max_seeders.as_deref(), "--tracker-max-seeders")?;
+        let tracker_limit = parse_opt_usize(cli.tracker_limit.as_deref(), "--tracker-limit")?;
+        let max_size_bytes = match cli
+            .tracker_max_shard_size
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                parse_human_size_bytes(raw)
+                    .ok_or_else(|| anyhow!("invalid --tracker-max-shard-size '{raw}'"))?,
+            ),
+            None => None,
+        };
+        let tracker_match = cli
+            .tracker_match
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let tracker_filter = SwarmTrackerFilter {
+            min_seeders,
+            max_seeders,
+            min_size_bytes: None,
+            max_size_bytes,
+            match_query: tracker_match,
+            groups: cli
+                .tracker_groups
+                .iter()
+                .map(|g| g.trim().to_owned())
+                .filter(|g| !g.is_empty())
+                .collect(),
+            limit: tracker_limit,
+            sort_rarest_first: true,
+        };
+        info!(
+            sources = raw_trackers.len(),
+            max_seeders = ?tracker_filter.max_seeders,
+            min_seeders = ?tracker_filter.min_seeders,
+            "configured swarm tracker feed importer"
+        );
+        Some(SwarmTrackerCatalogResolver::new(
+            raw_trackers,
+            tracker_filter,
+            transport.clone(),
+            manifest_proxy,
+            Duration::from_secs(20),
         ))
     } else {
         None
@@ -352,10 +475,14 @@ fn main() -> Result<()> {
     );
 
     if cli.once {
-        let candidates =
-            collect_cycle_candidates(catalog_path.as_ref(), curator_resolver.as_ref(), &daemon)?;
+        let candidates = collect_cycle_candidates(
+            catalog_path.as_ref(),
+            curator_resolver.as_ref(),
+            tracker_resolver.as_ref(),
+            &daemon,
+        )?;
         if candidates.is_empty() {
-            bail!("configured --curator / --catalog sources yielded zero shard candidates");
+            bail!("configured --curator / --swarm-tracker / --catalog sources yielded zero shard candidates");
         }
         let scraper = daemon.live_bep33_scraper();
         let mut report = daemon.run_rebalance_cycle(&candidates, &scraper)?;
@@ -370,7 +497,12 @@ fn main() -> Result<()> {
 
     // Continuous headless daemon loop
     loop {
-        match collect_cycle_candidates(catalog_path.as_ref(), curator_resolver.as_ref(), &daemon) {
+        match collect_cycle_candidates(
+            catalog_path.as_ref(),
+            curator_resolver.as_ref(),
+            tracker_resolver.as_ref(),
+            &daemon,
+        ) {
             Ok(candidates) if !candidates.is_empty() => {
                 let scraper = daemon.live_bep33_scraper();
                 match daemon.run_rebalance_cycle(&candidates, &scraper) {
