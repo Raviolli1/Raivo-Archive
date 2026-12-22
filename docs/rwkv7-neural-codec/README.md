@@ -1,5 +1,8 @@
 # Stage B Neural Codec (`RNLM2` / RWKV-7 World 0.1B)
 
+> [!NOTE]
+> **Work in Progress (Future Exploration):** This branch (`feat/rwkv7-neural-codec`) is an experimental WIP parked for future work. The neural codec architecture is **not** part of—nor relevant right now to—the current `main` Raivo Archive codebase, which operates on canonical `.rbk` / `.rpk` Stage A (`ZstdDict`) and legacy containers.
+
 A deterministic, zero-floating-point neural entropy codec for Raivo Archive's `.rbk` / `.rpk` storage pipeline, paired with a **zero-torrent, 12 GB VRAM** PyTorch QAT training pipeline and **0-bit Python ↔ Rust parity verification**.
 
 ---

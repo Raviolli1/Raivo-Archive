@@ -1,5 +1,8 @@
 # Raivo-Archive Stage B Neural Codec Training Pipeline (`RNLM2` / RWKV-7 World 0.1B)
 
+> [!NOTE]
+> **Work in Progress (Future Exploration):** This experimental neural codec pipeline lives on `feat/rwkv7-neural-codec` for future reference and is not currently relevant to the `main` Raivo Archive codebase.
+
 Self-contained, **zero-torrent**, **12 GB VRAM / 32 GB RAM** PyTorch QAT training, `RNLM2` export,
 and **0-bit Python ↔ Rust parity verification** pipeline targeting
 `BlinkDL/rwkv7-g1` (`rwkv7-g1d-0.1b-20260129-ctx8192.pth`, Apache-2.0, 382 MB).
