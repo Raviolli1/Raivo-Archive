@@ -294,6 +294,10 @@ pub struct RpkPackStats {
     pub total_alignment_pad_bytes: u64,
     pub final_rpk_bytes: u64,
     pub dict_bytes: u32,
+    #[serde(default)]
+    pub neural_frame_count: u32,
+    #[serde(default)]
+    pub neural_fallback_frame_count: u32,
 }
 
 /// Complete compact footer index stored Zstd-compressed at the tail of every `.rpk` file.

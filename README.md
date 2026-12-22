@@ -13,6 +13,7 @@ It is engineered from the ground up with **zero central servers, zero DNS depend
 - [For Volunteer Hosters & Seeders (`Library@Home`)](#for-volunteer-hosters--seeders-libraryhome) — donate spare disk space safely over I2P, WireGuard VPN, or SOCKS5 with automatic rarity balancing.
 - [Core Features](#core-features) & [System Architecture](#system-architecture) — how zero-chokepoint search, storage, and governance work under the hood.
 - [Building from Source](#building-from-source) & [Operator & Curator CLI Workflows](#operator--curator-cli-workflows) — compile locally or publish your own signed community catalog.
+- [Stage B Neural Codec (`RNLM2` / RWKV-7 World 0.1B)](docs/rwkv7-neural-codec/README.md) — zero-float deterministic neural compression, `.rpk` auto-fallback, and 12 GB VRAM QAT training tutorial.
 
 ---
 

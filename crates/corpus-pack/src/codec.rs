@@ -458,6 +458,13 @@ impl CodecRegistry {
         self.neural_by_sha256.get(sha)
     }
 
+    /// Iterates over all registered Stage A `ZstdDict` codecs (`(sha256_bytes, dict_bytes)`).
+    pub fn zstd_dicts(&self) -> impl Iterator<Item = ([u8; 32], &[u8])> {
+        self.by_sha256
+            .values()
+            .map(|c| (c.dict_sha256, c.dict_bytes.as_slice()))
+    }
+
     /// Resolves the best-matching Stage A `ZstdDict` codec for `(language, domain)`:
     /// exact `(lang, domain)` -> `(lang, "*")` -> `("*", domain)` -> `("*", "*")`.
     pub fn find_for_bucket(&self, language: &str, domain: &str) -> Option<&ZstdDictCodec> {

@@ -25,8 +25,8 @@ use container_index::{
     TorrentMeta, VirtualTorrentStream,
 };
 use corpus_pack::{
-    build_rpk_file, write_dictionary_file, CodecRegistry, ExternalCodecDict, ExternalNeuralCodec,
-    GlobalAssetPool, RpkBuildOptions,
+    build_rpk_file_with_policy, write_dictionary_file, CodecRegistry, ExternalCodecDict,
+    ExternalNeuralCodec, GlobalAssetPool, NeuralFallbackPolicy, RpkBuildOptions,
 };
 use libtorrent_bridge::{create_torrent, default_session_config, loopback_session_config};
 use neural_codec::RnlmModel;
@@ -63,6 +63,8 @@ pub struct DistillRpkArgs {
     pub use_neural_ans: bool,
     /// Independent chapter-chunk size in bytes for Stage B `NeuralAns` (`8–32 KiB`, default `16 KiB`).
     pub neural_chunk_size: usize,
+    /// Per-frame safety fallback policy for Stage B `NeuralAns` (`auto`, `always`, or `never`).
+    pub neural_fallback: NeuralFallbackPolicy,
     /// Optional immutable codec ID paired with `--dict-file` or `--neural-model`.
     pub codec_id: Option<String>,
     pub enable_edition_deltas: bool,
@@ -375,6 +377,8 @@ pub fn run_distill_rpk(args: &DistillRpkArgs) -> Result<()> {
     let mut total_final_rpk_bytes = 0u64;
     let mut total_deltas = 0u64;
     let mut total_frames = 0u64;
+    let mut total_neural_frames = 0u64;
+    let mut total_neural_fallback_frames = 0u64;
     let mut total_books = 0u64;
 
     for (shard_name, entries) in shards {
@@ -398,7 +402,8 @@ pub fn run_distill_rpk(args: &DistillRpkArgs) -> Result<()> {
         };
 
         let external_dict = if external_neural.is_some() {
-            None
+            // Preserve an explicitly passed --dict-file as an optional ZstdDict fallback candidate.
+            explicit_external_dict.clone()
         } else if let Some(ref explicit) = explicit_external_dict {
             Some(explicit.clone())
         } else {
@@ -436,8 +441,9 @@ pub fn run_distill_rpk(args: &DistillRpkArgs) -> Result<()> {
             enable_edition_deltas: args.enable_edition_deltas,
         };
 
-        let report = build_rpk_file(&rpk_path, books, &build_opts)
-            .with_context(|| format!("failed building .rpk shard '{shard_name}'"))?;
+        let report =
+            build_rpk_file_with_policy(&rpk_path, books, &build_opts, args.neural_fallback)
+                .with_context(|| format!("failed building .rpk shard '{shard_name}'"))?;
 
         let dict_path_opt = if let Some(ref dict_bytes) = report.dictionary_bytes {
             let dp = packs_root.join(format!("{shard_name}.zdict"));
@@ -483,6 +489,8 @@ pub fn run_distill_rpk(args: &DistillRpkArgs) -> Result<()> {
         total_final_rpk_bytes += st.final_rpk_bytes;
         total_deltas += u64::from(st.delta_book_count);
         total_frames += u64::from(st.frame_count);
+        total_neural_frames += u64::from(st.neural_frame_count);
+        total_neural_fallback_frames += u64::from(st.neural_fallback_frame_count);
         total_books += u64::from(st.book_count);
 
         for b in &report.index.books {
@@ -527,6 +535,8 @@ pub fn run_distill_rpk(args: &DistillRpkArgs) -> Result<()> {
             books = st.book_count,
             deltas = st.delta_book_count,
             frames = st.frame_count,
+            neural_frames = st.neural_frame_count,
+            neural_fallback_frames = st.neural_fallback_frame_count,
             rpk_records = idx_summary.rpk_records,
             raw_rbk_bytes = st.total_raw_rbk_bytes,
             rpk_bytes = st.final_rpk_bytes,
@@ -551,6 +561,8 @@ pub fn run_distill_rpk(args: &DistillRpkArgs) -> Result<()> {
             "books": st.book_count,
             "edition_deltas": st.delta_book_count,
             "solid_frames": st.frame_count,
+            "neural_frames": st.neural_frame_count,
+            "neural_fallback_frames": st.neural_fallback_frame_count,
             "source_bytes": st.total_source_bytes,
             "raw_rbk_bytes": st.total_raw_rbk_bytes,
             "solid_compressed_bytes": st.total_solid_compressed_bytes,
@@ -583,6 +595,8 @@ pub fn run_distill_rpk(args: &DistillRpkArgs) -> Result<()> {
         "books_skipped": skipped_count,
         "edition_deltas_coded": total_deltas,
         "solid_frames_built": total_frames,
+        "neural_frames_built": total_neural_frames,
+        "neural_fallback_frames": total_neural_fallback_frames,
         "scanned_pdfs_flagged_for_vlm_ocr": scanned_vlm_ocr_needed,
         "rpk_shards_built": shard_summaries.len(),
         "rpk_offset_rows_written": offset_rows_written,

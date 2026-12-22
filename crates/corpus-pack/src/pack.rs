@@ -24,8 +24,8 @@ use container_index::{
     RpkPackStats, RpkTrailer, RPF_HEADER_LEN, RPK_HEADER_LEN,
 };
 use neural_codec::{
-    compress_chunked, decompress_chunked, ConditioningMetadata, RnlmModel,
-    DEFAULT_NEURAL_CHUNK_BYTES,
+    compress_chunked, compress_rns2_chunks_with_prompts, decompress_chunked, ConditioningMetadata,
+    RnlmModel, DEFAULT_NEURAL_CHUNK_BYTES, MAX_NEURAL_CHUNK_BYTES, MIN_NEURAL_CHUNK_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,6 +41,34 @@ pub const DEFAULT_RPK_PIECE_LENGTH: u32 = 512 * 1024;
 pub const DEFAULT_MAX_BOOKS_PER_FRAME: usize = 16;
 /// Default inline Zstd dictionary size (`64 KiB`) stored in Piece 0 when no external dict is pinned.
 pub const DEFAULT_MAX_DICT_BYTES: usize = 64 * 1024;
+
+/// Controls whether Stage B `NeuralAns` frames automatically fall back to `ZipZstd` / `ZstdDict`
+/// when a pathological solid frame (e.g., dense random or numeric tables) compresses smaller with Zstd.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeuralFallbackPolicy {
+    /// Automatic: enabled for `RNLM2` (`model.version() >= 2`), disabled for legacy `RNLM1`
+    /// (`model.version() == 1`) so legacy Stage B fixtures remain 100% backwards-compatible.
+    #[default]
+    Auto,
+    /// Always compare every `NeuralAns` frame against Zstd (`ZipZstd` + optional `ZstdDict`) and
+    /// emit whichever is strictly smaller.
+    Always,
+    /// Never fall back — always emit `CompressionFlag::NeuralAns` (useful for testing synthetic
+    /// untrained `RNLM2` weights or forcing strict neural encoding).
+    Never,
+}
+
+impl NeuralFallbackPolicy {
+    #[inline]
+    pub fn should_fallback(self, model: &RnlmModel) -> bool {
+        match self {
+            Self::Auto => model.version() >= 2,
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
+}
 
 /// External immutable Stage A dictionary (e.g. `raivo-dict-en-prose-v1`, `1–4 MiB`) pinned in
 /// `RootManifestPayload.codec_artifacts` and referenced by `dict_sha256` with zero per-shard duplication.
@@ -150,13 +178,24 @@ struct PendingFrameEntry {
     is_backfilled: bool,
 }
 
-/// Builds a piece-aligned seekable solid `.rpk` file on disk from a collection of [`CanonicalBook`]s.
+/// Builds a piece-aligned seekable solid `.rpk` file on disk from a collection of [`CanonicalBook`]s
+/// using [`NeuralFallbackPolicy::Auto`].
 pub fn build_rpk_file(
     output_path: &Path,
     books: Vec<CanonicalBook>,
     opts: &RpkBuildOptions,
 ) -> Result<RpkBuildReport, CorpusPackError> {
-    let (bytes, report) = build_rpk_bytes(books, opts)?;
+    build_rpk_file_with_policy(output_path, books, opts, NeuralFallbackPolicy::Auto)
+}
+
+/// Builds a piece-aligned seekable solid `.rpk` file on disk with an explicit [`NeuralFallbackPolicy`].
+pub fn build_rpk_file_with_policy(
+    output_path: &Path,
+    books: Vec<CanonicalBook>,
+    opts: &RpkBuildOptions,
+    fallback_policy: NeuralFallbackPolicy,
+) -> Result<RpkBuildReport, CorpusPackError> {
+    let (bytes, report) = build_rpk_bytes_with_policy(books, opts, fallback_policy)?;
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -168,10 +207,20 @@ pub fn build_rpk_file(
     Ok(report)
 }
 
-/// Builds a piece-aligned seekable solid `.rpk` byte buffer in memory from a collection of [`CanonicalBook`]s.
+/// Builds a piece-aligned seekable solid `.rpk` byte buffer in memory from a collection of [`CanonicalBook`]s
+/// using [`NeuralFallbackPolicy::Auto`].
 pub fn build_rpk_bytes(
+    books: Vec<CanonicalBook>,
+    opts: &RpkBuildOptions,
+) -> Result<(Vec<u8>, RpkBuildReport), CorpusPackError> {
+    build_rpk_bytes_with_policy(books, opts, NeuralFallbackPolicy::Auto)
+}
+
+/// Builds a piece-aligned seekable solid `.rpk` byte buffer in memory with an explicit [`NeuralFallbackPolicy`].
+pub fn build_rpk_bytes_with_policy(
     mut books: Vec<CanonicalBook>,
     opts: &RpkBuildOptions,
+    fallback_policy: NeuralFallbackPolicy,
 ) -> Result<(Vec<u8>, RpkBuildReport), CorpusPackError> {
     if books.is_empty() {
         return Err(CorpusPackError::InvalidConfig(
@@ -323,7 +372,28 @@ pub fn build_rpk_bytes(
         bool,
         Option<String>,
     ) = if let Some(neural) = external_neural {
-        (None, true, Some(neural.codec_id.clone()))
+        let fallback_dict = if let Some(ref ext) = opts.external_dict {
+            if ext.dict_bytes.is_empty() {
+                return Err(CorpusPackError::InvalidConfig(
+                    "external_dict.dict_bytes cannot be empty".into(),
+                ));
+            }
+            if ext.codec_id.trim().is_empty() {
+                return Err(CorpusPackError::InvalidConfig(
+                    "external_dict.codec_id cannot be empty".into(),
+                ));
+            }
+            let sha256: [u8; 32] = Sha256::digest(&ext.dict_bytes).into();
+            let sha256_hex = hex::encode(sha256);
+            Some(TrainedDictionary {
+                sha256,
+                sha256_hex,
+                bytes: ext.dict_bytes.clone(),
+            })
+        } else {
+            None
+        };
+        (fallback_dict, true, Some(neural.codec_id.clone()))
     } else if let Some(ref ext) = opts.external_dict {
         if ext.dict_bytes.is_empty() {
             return Err(CorpusPackError::InvalidConfig(
@@ -674,6 +744,7 @@ pub fn build_rpk_bytes(
                 &mut cur_frame_fulls,
                 trained_dict.as_ref(),
                 external_neural,
+                fallback_policy,
                 opts.zstd_level,
                 effective_target,
                 &mut frames_meta,
@@ -758,6 +829,7 @@ pub fn build_rpk_bytes(
                     &mut cur_frame_fulls,
                     trained_dict.as_ref(),
                     external_neural,
+                    fallback_policy,
                     opts.zstd_level,
                     effective_target,
                     &mut frames_meta,
@@ -806,6 +878,7 @@ pub fn build_rpk_bytes(
             &mut cur_frame_fulls,
             trained_dict.as_ref(),
             external_neural,
+            fallback_policy,
             opts.zstd_level,
             target_frame_bytes,
             &mut frames_meta,
@@ -834,6 +907,7 @@ pub fn build_rpk_bytes(
                 &mut cur_frame_fulls,
                 trained_dict.as_ref(),
                 external_neural,
+                fallback_policy,
                 opts.zstd_level,
                 target_frame_bytes,
                 &mut frames_meta,
@@ -887,6 +961,8 @@ pub fn build_rpk_bytes(
         books = footer_index.stats.book_count,
         deltas = footer_index.stats.delta_book_count,
         frames = footer_index.stats.frame_count,
+        neural_frames = footer_index.stats.neural_frame_count,
+        neural_fallback_frames = footer_index.stats.neural_fallback_frame_count,
         raw_rbk_bytes = footer_index.stats.total_raw_rbk_bytes,
         rpk_bytes = out.len(),
         "built piece-aligned seekable solid .rpk pack"
@@ -970,6 +1046,7 @@ fn flush_solid_frame(
     cur_frame_fulls: &mut Vec<(u16, usize)>,
     dict: Option<&TrainedDictionary>,
     neural: Option<&ExternalNeuralCodec>,
+    fallback_policy: NeuralFallbackPolicy,
     zstd_level: i32,
     target_frame_bytes: usize,
     frames_meta: &mut Vec<RpkFrameMeta>,
@@ -979,7 +1056,14 @@ fn flush_solid_frame(
     let mut checked_entries: Vec<PendingFrameEntry> = std::mem::take(cur_entries);
     let mut popped_backfilled: Vec<usize> = Vec::new();
 
-    let (solid_block, uncompressed_crc32, compressed, compression_flag, dict_sha256) = loop {
+    let (
+        solid_block,
+        uncompressed_crc32,
+        compressed,
+        compression_flag,
+        dict_sha256,
+        fallback_from_neural_bytes,
+    ) = loop {
         let tuples: Vec<(u8, u16, usize, &[u8])> = checked_entries
             .iter()
             .map(|e| {
@@ -994,26 +1078,90 @@ fn flush_solid_frame(
         let solid_block = assemble_solid_block(prepared, &tuples);
         let uncompressed_crc32 = crc32fast::hash(&solid_block);
 
-        let (compressed, compression_flag, dict_sha256) = if let Some(nc) = neural {
-            let cond_meta = ConditioningMetadata::from_canonical_book(
-                &prepared[checked_entries[0].book_idx].book,
-            );
-            let c = compress_chunked(
-                &nc.model,
-                &solid_block,
-                nc.chunk_size,
-                Some(&cond_meta),
-                true,
-            )?;
-            (c, CompressionFlag::NeuralAns, nc.model.sha256)
-        } else {
-            let (c, _) = compress_solid_block(&solid_block, dict, zstd_level)?;
-            let (flag, sha) = match dict {
-                Some(d) => (CompressionFlag::ZstdDict, d.sha256),
-                None => (CompressionFlag::ZipZstd, [0u8; 32]),
+        let (compressed, compression_flag, dict_sha256, fallback_from_neural_bytes) =
+            if let Some(nc) = neural {
+                let neural_compressed = if let Some(rwkv7) = nc.model.as_v2() {
+                    let cs = nc
+                        .chunk_size
+                        .clamp(MIN_NEURAL_CHUNK_BYTES, MAX_NEURAL_CHUNK_BYTES);
+                    let dir_len = 2 + checked_entries.len() * RPF_DIR_ENTRY_LEN;
+                    let book_metas: Vec<ConditioningMetadata> = checked_entries
+                        .iter()
+                        .map(|e| {
+                            ConditioningMetadata::from_canonical_book(
+                                &prepared[e.book_idx].book,
+                            )
+                        })
+                        .collect();
+                    let mut chunk_specs: Vec<(&[u8], Option<&ConditioningMetadata>)> =
+                        Vec::new();
+                    for sub in solid_block[..dir_len].chunks(cs) {
+                        chunk_specs.push((sub, None));
+                    }
+                    let mut offset = dir_len;
+                    for (entry_i, entry) in checked_entries.iter().enumerate() {
+                        let end = offset + entry.payload.len();
+                        for sub in solid_block[offset..end].chunks(cs) {
+                            chunk_specs.push((sub, Some(&book_metas[entry_i])));
+                        }
+                        offset = end;
+                    }
+                    debug_assert_eq!(offset, solid_block.len());
+                    compress_rns2_chunks_with_prompts(rwkv7, &chunk_specs, true)?
+                } else {
+                    let cond_meta = ConditioningMetadata::from_canonical_book(
+                        &prepared[checked_entries[0].book_idx].book,
+                    );
+                    compress_chunked(
+                        &nc.model,
+                        &solid_block,
+                        nc.chunk_size,
+                        Some(&cond_meta),
+                        true,
+                    )?
+                };
+
+                let neural_len = neural_compressed.len();
+                if fallback_policy.should_fallback(&nc.model) {
+                    let (mut best_fb, _) =
+                        compress_solid_block(&solid_block, None, zstd_level)?;
+                    let mut best_fb_flag = CompressionFlag::ZipZstd;
+                    let mut best_fb_sha = [0u8; 32];
+                    if let Some(d) = dict {
+                        let (zdict_bytes, _) =
+                            compress_solid_block(&solid_block, Some(d), zstd_level)?;
+                        if zdict_bytes.len() < best_fb.len() {
+                            best_fb = zdict_bytes;
+                            best_fb_flag = CompressionFlag::ZstdDict;
+                            best_fb_sha = d.sha256;
+                        }
+                    }
+                    if best_fb.len() < neural_len {
+                        (best_fb, best_fb_flag, best_fb_sha, Some(neural_len))
+                    } else {
+                        (
+                            neural_compressed,
+                            CompressionFlag::NeuralAns,
+                            nc.model.sha256,
+                            None,
+                        )
+                    }
+                } else {
+                    (
+                        neural_compressed,
+                        CompressionFlag::NeuralAns,
+                        nc.model.sha256,
+                        None,
+                    )
+                }
+            } else {
+                let (c, _) = compress_solid_block(&solid_block, dict, zstd_level)?;
+                let (flag, sha) = match dict {
+                    Some(d) => (CompressionFlag::ZstdDict, d.sha256),
+                    None => (CompressionFlag::ZipZstd, [0u8; 32]),
+                };
+                (c, flag, sha, None)
             };
-            (c, flag, sha)
-        };
 
         let wire_len = RPF_HEADER_LEN + compressed.len();
         if wire_len > target_frame_bytes
@@ -1030,10 +1178,25 @@ fn flush_solid_frame(
             compressed,
             compression_flag,
             dict_sha256,
+            fallback_from_neural_bytes,
         );
     };
 
     let frame_index = frames_meta.len() as u32;
+    if neural.is_some() {
+        if compression_flag == CompressionFlag::NeuralAns {
+            stats.neural_frame_count += 1;
+        } else {
+            stats.neural_fallback_frame_count += 1;
+            debug!(
+                frame_index,
+                neural_bytes = fallback_from_neural_bytes.unwrap_or(0),
+                fallback_bytes = compressed.len(),
+                fallback_flag = ?compression_flag,
+                "neural solid frame fell back to zstd"
+            );
+        }
+    }
     let file_offset = out.len() as u64;
     let frame_hdr = RpfFrameHeader {
         compression_flag,
@@ -1215,6 +1378,7 @@ pub struct RpkReader<R: Read + Seek> {
     trailer: RpkTrailer,
     index: RpkFooterIndex,
     dictionary: Option<Vec<u8>>,
+    fallback_dicts: HashMap<[u8; 32], Vec<u8>>,
     neural_model: Option<Arc<RnlmModel>>,
     by_edition_id: HashMap<String, usize>,
 }
@@ -1243,6 +1407,16 @@ impl RpkReader<File> {
     ) -> Result<Self, CorpusPackError> {
         let file = File::open(path)?;
         Self::from_reader_with_neural_model(file, model)
+    }
+
+    /// Opens a `.rpk` pack file from disk, supplying optional external Stage A dictionary and Stage B neural model.
+    pub fn open_with_codecs(
+        path: impl AsRef<Path>,
+        external_dict: Option<Vec<u8>>,
+        neural_model: Option<Arc<RnlmModel>>,
+    ) -> Result<Self, CorpusPackError> {
+        let file = File::open(path)?;
+        Self::from_reader_with_codecs(file, external_dict, neural_model)
     }
 
     /// Opens a `.rpk` pack file from disk, automatically resolving any external pinned Stage A
@@ -1276,6 +1450,15 @@ impl RpkReader<Cursor<Vec<u8>>> {
         model: Arc<RnlmModel>,
     ) -> Result<Self, CorpusPackError> {
         Self::from_reader_with_neural_model(Cursor::new(bytes), model)
+    }
+
+    /// Opens an in-memory `.rpk` byte buffer with optional external Stage A dictionary and Stage B neural model.
+    pub fn from_bytes_with_codecs(
+        bytes: Vec<u8>,
+        external_dict: Option<Vec<u8>>,
+        neural_model: Option<Arc<RnlmModel>>,
+    ) -> Result<Self, CorpusPackError> {
+        Self::from_reader_with_codecs(Cursor::new(bytes), external_dict, neural_model)
     }
 
     /// Opens an in-memory `.rpk` byte buffer resolving any external pinned codec via `registry`.
@@ -1323,6 +1506,7 @@ impl<R: Read + Seek> RpkReader<R> {
             trailer,
             index,
             dictionary,
+            fallback_dicts: HashMap::new(),
             neural_model: None,
             by_edition_id,
         })
@@ -1350,7 +1534,63 @@ impl<R: Read + Seek> RpkReader<R> {
             trailer,
             index,
             dictionary: None,
+            fallback_dicts: HashMap::new(),
             neural_model: Some(model),
+            by_edition_id,
+        })
+    }
+
+    pub fn from_reader_with_codecs(
+        mut reader: R,
+        external_dict: Option<Vec<u8>>,
+        neural_model: Option<Arc<RnlmModel>>,
+    ) -> Result<Self, CorpusPackError> {
+        let (trailer, index) = scan_rpk(&mut reader)?;
+        let inline_dict = read_rpk_dictionary(&mut reader)?.map(|(_, d)| d);
+        let mut dictionary = inline_dict.clone();
+        let mut fallback_dicts = HashMap::new();
+
+        if let Some(ext) = external_dict {
+            let ext_sha: [u8; 32] = Sha256::digest(&ext).into();
+            if inline_dict.is_none() && (trailer.flags & RPK_FLAG_EXTERNAL_NEURAL_MODEL) == 0 {
+                if let Some(ref expected) = index.dict_sha256 {
+                    let actual = hex::encode(ext_sha);
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return Err(CorpusPackError::IntegrityMismatch {
+                            expected: expected.to_ascii_lowercase(),
+                            actual,
+                        });
+                    }
+                }
+                dictionary = Some(ext.clone());
+            }
+            fallback_dicts.insert(ext_sha, ext);
+        }
+
+        if let Some(ref model) = neural_model {
+            if (trailer.flags & RPK_FLAG_EXTERNAL_NEURAL_MODEL) != 0 {
+                if let Some(ref expected) = index.dict_sha256 {
+                    if !model.sha256_hex.eq_ignore_ascii_case(expected) {
+                        return Err(CorpusPackError::IntegrityMismatch {
+                            expected: expected.to_ascii_lowercase(),
+                            actual: model.sha256_hex.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut by_edition_id = HashMap::with_capacity(index.books.len());
+        for (idx, b) in index.books.iter().enumerate() {
+            by_edition_id.insert(b.edition_id.clone(), idx);
+        }
+        Ok(Self {
+            reader,
+            trailer,
+            index,
+            dictionary,
+            fallback_dicts,
+            neural_model,
             by_edition_id,
         })
     }
@@ -1362,27 +1602,38 @@ impl<R: Read + Seek> RpkReader<R> {
         let (trailer, index) = scan_rpk(&mut reader)?;
         let inline_dict = read_rpk_dictionary(&mut reader)?.map(|(_, d)| d);
         let mut dictionary = None;
+        let mut fallback_dicts = HashMap::new();
         let mut neural_model = None;
+
+        let needs_neural = index
+            .frames
+            .iter()
+            .any(|f| f.compression_flag == CompressionFlag::NeuralAns.as_u8());
+        let needs_zdict = index
+            .frames
+            .iter()
+            .any(|f| f.compression_flag == CompressionFlag::ZstdDict.as_u8());
 
         if let Some(d) = inline_dict {
             dictionary = Some(d);
         } else if let Some(ref sha) = index.dict_sha256 {
             if (trailer.flags & RPK_FLAG_EXTERNAL_NEURAL_MODEL) != 0 {
-                let nc = registry.get_neural_by_sha256(sha).ok_or_else(|| {
-                    CorpusPackError::CodecNotInstalled {
+                if let Some(nc) = registry.get_neural_by_sha256(sha) {
+                    neural_model = Some(Arc::clone(&nc.model));
+                } else if needs_neural {
+                    return Err(CorpusPackError::CodecNotInstalled {
                         codec: index
                             .codec_id
                             .clone()
                             .unwrap_or_else(|| "neural_ans".into()),
                         artifact_sha256: sha.clone(),
-                    }
-                })?;
-                neural_model = Some(Arc::clone(&nc.model));
+                    });
+                }
             } else if let Some(dc) = registry.get_by_sha256(sha) {
                 dictionary = Some(dc.dict_bytes.clone());
             } else if let Some(nc) = registry.get_neural_by_sha256(sha) {
                 neural_model = Some(Arc::clone(&nc.model));
-            } else {
+            } else if needs_zdict || needs_neural {
                 return Err(CorpusPackError::CodecNotInstalled {
                     codec: index
                         .codec_id
@@ -1392,6 +1643,13 @@ impl<R: Read + Seek> RpkReader<R> {
                 });
             }
         }
+
+        if needs_zdict && dictionary.is_none() {
+            for (dict_sha, dict_bytes) in registry.zstd_dicts() {
+                fallback_dicts.insert(dict_sha, dict_bytes.to_vec());
+            }
+        }
+
         let mut by_edition_id = HashMap::with_capacity(index.books.len());
         for (idx, b) in index.books.iter().enumerate() {
             by_edition_id.insert(b.edition_id.clone(), idx);
@@ -1401,6 +1659,7 @@ impl<R: Read + Seek> RpkReader<R> {
             trailer,
             index,
             dictionary,
+            fallback_dicts,
             neural_model,
             by_edition_id,
         })
@@ -1443,10 +1702,23 @@ impl<R: Read + Seek> RpkReader<R> {
         let mut wire = vec![0u8; frame.wire_len as usize];
         self.reader.read_exact(&mut wire)?;
 
+        let frame_dict = if let Ok(hdr) = RpfFrameHeader::decode(&wire) {
+            if hdr.compression_flag == CompressionFlag::ZstdDict {
+                self.fallback_dicts
+                    .get(&hdr.dict_sha256)
+                    .map(Vec::as_slice)
+                    .or(self.dictionary.as_deref())
+            } else {
+                self.dictionary.as_deref()
+            }
+        } else {
+            self.dictionary.as_deref()
+        };
+
         let rbk_bytes = reconstruct_rbk_from_rpk_frame_with_codecs(
             &wire,
             entry.entry_index,
-            self.dictionary.as_deref(),
+            frame_dict,
             self.neural_model.as_deref(),
         )?;
 

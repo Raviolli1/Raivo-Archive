@@ -29,8 +29,9 @@ pub use dict::{
 };
 pub use error::CorpusPackError;
 pub use pack::{
-    build_rpk_bytes, build_rpk_file, reconstruct_rbk_from_rpk_frame,
-    reconstruct_rbk_from_rpk_frame_with_codecs, write_dictionary_file, ExternalCodecDict,
-    ExternalNeuralCodec, RpkBuildOptions, RpkBuildReport, RpkReader, DEFAULT_MAX_BOOKS_PER_FRAME,
+    build_rpk_bytes, build_rpk_bytes_with_policy, build_rpk_file, build_rpk_file_with_policy,
+    reconstruct_rbk_from_rpk_frame, reconstruct_rbk_from_rpk_frame_with_codecs,
+    write_dictionary_file, ExternalCodecDict, ExternalNeuralCodec, NeuralFallbackPolicy,
+    RpkBuildOptions, RpkBuildReport, RpkReader, DEFAULT_MAX_BOOKS_PER_FRAME,
     DEFAULT_MAX_DICT_BYTES, DEFAULT_RPK_PIECE_LENGTH,
 };

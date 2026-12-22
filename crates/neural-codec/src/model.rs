@@ -94,9 +94,9 @@ pub struct Int8RwkvLayer {
     pub ffn_v: QuantizedMatrix,
 }
 
-/// Complete immutable frozen Int8 RWKV model (`.rnlm`) with its canonical SHA-256 identity.
+/// Complete legacy `RNLM1` byte-level Int8 RWKV tensor payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RnlmModel {
+pub struct RnlmV1Model {
     pub config: RnlmConfig,
     pub embed_w: QuantizedMatrix,
     pub layers: Vec<Int8RwkvLayer>,
@@ -105,45 +105,10 @@ pub struct RnlmModel {
     pub head_b: Vec<i32>,
     /// Optional frozen 256x256 byte-bigram Q10 logit table (`prev_byte * 256 + next_byte`).
     pub bigram_prior_q10: Option<Vec<i16>>,
-    /// Canonical SHA-256 digest of the serialized `.rnlm` bytes (`model_sha256`).
-    pub sha256: [u8; 32],
-    pub sha256_hex: String,
-    pub byte_len: u64,
 }
 
-impl RnlmModel {
-    /// Finalizes a constructed model by serializing its canonical `.rnlm` binary and pinning `sha256`.
-    pub fn finalize(
-        config: RnlmConfig,
-        embed_w: QuantizedMatrix,
-        layers: Vec<Int8RwkvLayer>,
-        ln_out_gain: Vec<i16>,
-        head_w: QuantizedMatrix,
-        head_b: Vec<i32>,
-        bigram_prior_q10: Option<Vec<i16>>,
-    ) -> Result<(Self, Vec<u8>), NeuralCodecError> {
-        let mut model = Self {
-            config,
-            embed_w,
-            layers,
-            ln_out_gain,
-            head_w,
-            head_b,
-            bigram_prior_q10,
-            sha256: [0u8; 32],
-            sha256_hex: String::new(),
-            byte_len: 0,
-        };
-        let bytes = model.encode_bytes()?;
-        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
-        model.sha256 = sha256;
-        model.sha256_hex = hex::encode(sha256);
-        model.byte_len = bytes.len() as u64;
-        Ok((model, bytes))
-    }
-
-    /// Serializes this model into the canonical little-endian `RNLM1` binary format.
-    pub fn encode_bytes(&self) -> Result<Vec<u8>, NeuralCodecError> {
+impl RnlmV1Model {
+    fn encode_bytes(&self) -> Result<Vec<u8>, NeuralCodecError> {
         self.validate_shapes()?;
         let mut out = Vec::with_capacity(self.config.param_count() as usize + 4096);
 
@@ -186,23 +151,7 @@ impl RnlmModel {
         Ok(out)
     }
 
-    /// Loads a frozen `.rnlm` binary model and computes its canonical SHA-256 identity.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, NeuralCodecError> {
-        if bytes.len() < RNLM_HEADER_LEN {
-            return Err(NeuralCodecError::InvalidModel(format!(
-                ".rnlm buffer too small ({} < {RNLM_HEADER_LEN})",
-                bytes.len()
-            )));
-        }
-        if &bytes[0..4] != RNLM_MAGIC {
-            return Err(NeuralCodecError::InvalidModel("missing RNLM magic".into()));
-        }
-        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        if version != RNLM_VERSION {
-            return Err(NeuralCodecError::InvalidModel(format!(
-                "unsupported .rnlm version {version}"
-            )));
-        }
+    fn from_bytes(bytes: &[u8]) -> Result<Self, NeuralCodecError> {
         let arch = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if arch != RNLM_ARCH_INT8_RWKV_V1 {
             return Err(NeuralCodecError::InvalidModel(format!(
@@ -281,8 +230,6 @@ impl RnlmModel {
             )));
         }
 
-        let sha256: [u8; 32] = Sha256::digest(bytes).into();
-        let sha256_hex = hex::encode(sha256);
         let model = Self {
             config: RnlmConfig {
                 d_model,
@@ -298,32 +245,9 @@ impl RnlmModel {
             head_w,
             head_b,
             bigram_prior_q10,
-            sha256,
-            sha256_hex,
-            byte_len: bytes.len() as u64,
         };
         model.validate_shapes()?;
         Ok(model)
-    }
-
-    /// Loads a frozen `.rnlm` binary model while strictly enforcing `SHA-256(bytes) == expected_sha256`.
-    pub fn from_verified_bytes(
-        expected_sha256: &str,
-        bytes: &[u8],
-    ) -> Result<Self, NeuralCodecError> {
-        let actual_hex = hex::encode(Sha256::digest(bytes));
-        if !actual_hex.eq_ignore_ascii_case(expected_sha256) {
-            return Err(NeuralCodecError::IntegrityMismatch {
-                expected: expected_sha256.to_ascii_lowercase(),
-                actual: actual_hex,
-            });
-        }
-        Self::from_bytes(bytes)
-    }
-
-    /// Allocates a fresh zero-initialized recurrent inference state for one independent chunk.
-    pub fn new_state(&self) -> RnlmState {
-        RnlmState::new(&self.config)
     }
 
     fn validate_shapes(&self) -> Result<(), NeuralCodecError> {
@@ -366,6 +290,201 @@ impl RnlmModel {
             }
         }
         Ok(())
+    }
+}
+
+/// Discriminated model payload supporting both legacy `RNLM1` and `RWKV-7 x070` `RNLM2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RnlmVariant {
+    V1(Box<RnlmV1Model>),
+    V2(Box<crate::rwkv7::Rwkv7Model>),
+}
+
+/// Complete immutable frozen integer neural model (`.rnlm`, `RNLM1` or `RNLM2`) with canonical SHA-256 identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RnlmModel {
+    /// Summary dimensions populated for both `RNLM1` and `RNLM2` (preserving downstream compatibility).
+    pub config: RnlmConfig,
+    /// Underlying versioned architecture payload (`RNLM1` byte RWKV or `RNLM2` RWKV-7 `x070`).
+    pub variant: RnlmVariant,
+    /// Canonical SHA-256 digest of the serialized `.rnlm` bytes (`model_sha256`).
+    pub sha256: [u8; 32],
+    pub sha256_hex: String,
+    pub byte_len: u64,
+}
+
+impl RnlmModel {
+    /// Finalizes a legacy `RNLM1` model by serializing its canonical `.rnlm` binary and pinning `sha256`.
+    pub fn finalize(
+        config: RnlmConfig,
+        embed_w: QuantizedMatrix,
+        layers: Vec<Int8RwkvLayer>,
+        ln_out_gain: Vec<i16>,
+        head_w: QuantizedMatrix,
+        head_b: Vec<i32>,
+        bigram_prior_q10: Option<Vec<i16>>,
+    ) -> Result<(Self, Vec<u8>), NeuralCodecError> {
+        let v1 = RnlmV1Model {
+            config: config.clone(),
+            embed_w,
+            layers,
+            ln_out_gain,
+            head_w,
+            head_b,
+            bigram_prior_q10,
+        };
+        let bytes = v1.encode_bytes()?;
+        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        let sha256_hex = hex::encode(sha256);
+        let byte_len = bytes.len() as u64;
+        let model = Self {
+            config,
+            variant: RnlmVariant::V1(Box::new(v1)),
+            sha256,
+            sha256_hex,
+            byte_len,
+        };
+        Ok((model, bytes))
+    }
+
+    /// Finalizes an `RNLM2` (`RWKV-7 x070`) model by serializing its canonical `.rnlm` binary and pinning `sha256`.
+    pub fn from_rwkv7(
+        rwkv7: crate::rwkv7::Rwkv7Model,
+    ) -> Result<(Self, Vec<u8>), NeuralCodecError> {
+        let bytes = rwkv7.encode_bytes()?;
+        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        let sha256_hex = hex::encode(sha256);
+        let byte_len = bytes.len() as u64;
+        let summary_cfg = RnlmConfig {
+            d_model: rwkv7.config.n_embd,
+            d_ffn: rwkv7.config.d_ffn,
+            n_layers: rwkv7.config.n_layer,
+            adaptive_mix_q10: rwkv7.config.adaptive_mix_q10 as u32,
+            adaptive_ctx_order: rwkv7.config.adaptive_ctx_order as u32,
+            flags: rwkv7.config.flags,
+        };
+        let model = Self {
+            config: summary_cfg,
+            variant: RnlmVariant::V2(Box::new(rwkv7)),
+            sha256,
+            sha256_hex,
+            byte_len,
+        };
+        Ok((model, bytes))
+    }
+
+    /// Returns the `.rnlm` binary schema version (`1` for `RNLM1`, `2` for `RNLM2`).
+    #[inline]
+    pub fn version(&self) -> u32 {
+        match &self.variant {
+            RnlmVariant::V1(_) => RNLM_VERSION,
+            RnlmVariant::V2(_) => crate::rwkv7::RNLM_VERSION_2,
+        }
+    }
+
+    /// Returns the exact parameter count for either `RNLM1` or `RNLM2`.
+    #[inline]
+    pub fn param_count(&self) -> u64 {
+        match &self.variant {
+            RnlmVariant::V1(v1) => v1.config.param_count(),
+            RnlmVariant::V2(v2) => v2.config.param_count(),
+        }
+    }
+
+    #[inline]
+    pub fn as_v1(&self) -> Option<&RnlmV1Model> {
+        match &self.variant {
+            RnlmVariant::V1(v1) => Some(v1),
+            RnlmVariant::V2(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_v2(&self) -> Option<&crate::rwkv7::Rwkv7Model> {
+        match &self.variant {
+            RnlmVariant::V1(_) => None,
+            RnlmVariant::V2(v2) => Some(v2),
+        }
+    }
+
+    /// Serializes this model into its canonical little-endian `RNLM1` or `RNLM2` binary format.
+    pub fn encode_bytes(&self) -> Result<Vec<u8>, NeuralCodecError> {
+        match &self.variant {
+            RnlmVariant::V1(v1) => v1.encode_bytes(),
+            RnlmVariant::V2(v2) => v2.encode_bytes(),
+        }
+    }
+
+    /// Loads a frozen `.rnlm` binary model (`RNLM1` or `RNLM2`) and computes its canonical SHA-256 identity.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, NeuralCodecError> {
+        if bytes.len() < RNLM_HEADER_LEN {
+            return Err(NeuralCodecError::InvalidModel(format!(
+                ".rnlm buffer too small ({} < {RNLM_HEADER_LEN})",
+                bytes.len()
+            )));
+        }
+        if &bytes[0..4] != RNLM_MAGIC {
+            return Err(NeuralCodecError::InvalidModel("missing RNLM magic".into()));
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        let sha256_hex = hex::encode(sha256);
+        let byte_len = bytes.len() as u64;
+
+        match version {
+            RNLM_VERSION => {
+                let v1 = RnlmV1Model::from_bytes(bytes)?;
+                let config = v1.config.clone();
+                Ok(Self {
+                    config,
+                    variant: RnlmVariant::V1(Box::new(v1)),
+                    sha256,
+                    sha256_hex,
+                    byte_len,
+                })
+            }
+            crate::rwkv7::RNLM_VERSION_2 => {
+                let v2 = crate::rwkv7::Rwkv7Model::from_bytes(bytes)?;
+                let config = RnlmConfig {
+                    d_model: v2.config.n_embd,
+                    d_ffn: v2.config.d_ffn,
+                    n_layers: v2.config.n_layer,
+                    adaptive_mix_q10: v2.config.adaptive_mix_q10 as u32,
+                    adaptive_ctx_order: v2.config.adaptive_ctx_order as u32,
+                    flags: v2.config.flags,
+                };
+                Ok(Self {
+                    config,
+                    variant: RnlmVariant::V2(Box::new(v2)),
+                    sha256,
+                    sha256_hex,
+                    byte_len,
+                })
+            }
+            other => Err(NeuralCodecError::InvalidModel(format!(
+                "unsupported .rnlm version {other}"
+            ))),
+        }
+    }
+
+    /// Loads a frozen `.rnlm` binary model while strictly enforcing `SHA-256(bytes) == expected_sha256`.
+    pub fn from_verified_bytes(
+        expected_sha256: &str,
+        bytes: &[u8],
+    ) -> Result<Self, NeuralCodecError> {
+        let actual_hex = hex::encode(Sha256::digest(bytes));
+        if !actual_hex.eq_ignore_ascii_case(expected_sha256) {
+            return Err(NeuralCodecError::IntegrityMismatch {
+                expected: expected_sha256.to_ascii_lowercase(),
+                actual: actual_hex,
+            });
+        }
+        Self::from_bytes(bytes)
+    }
+
+    /// Allocates a fresh zero-initialized legacy `RNLM1` recurrent inference state for one chunk.
+    pub fn new_state(&self) -> RnlmState {
+        RnlmState::new(&self.config)
     }
 }
 
@@ -642,6 +761,13 @@ impl RnlmState {
 
     /// Initializes the logits buffer with the unconditioned prior (`head_b`) before any bytes are seen.
     pub fn init_prior(&mut self, model: &RnlmModel) {
+        let v1 = model
+            .as_v1()
+            .expect("RnlmState::init_prior requires an RNLM1 model");
+        self.init_prior_v1(v1);
+    }
+
+    pub fn init_prior_v1(&mut self, model: &RnlmV1Model) {
         self.reset();
         self.logits_buf.copy_from_slice(&model.head_b);
     }
@@ -649,9 +775,16 @@ impl RnlmState {
     /// Feeds a free conditioning metadata prefix (e.g. `[lang=en][year=1962][is_stem=true]...\n`)
     /// through the predictor before coding byte 0 of a chapter chunk.
     pub fn feed_prefix(&mut self, model: &RnlmModel, prefix: &[u8]) {
-        self.init_prior(model);
+        let v1 = model
+            .as_v1()
+            .expect("RnlmState::feed_prefix requires an RNLM1 model");
+        self.feed_prefix_v1(v1, prefix);
+    }
+
+    pub fn feed_prefix_v1(&mut self, model: &RnlmV1Model, prefix: &[u8]) {
+        self.init_prior_v1(model);
         for &b in prefix {
-            self.step_byte(model, b);
+            self.step_byte_v1(model, b);
         }
     }
 
@@ -663,6 +796,13 @@ impl RnlmState {
 
     /// Returns the bit-exact 12-bit rANS cumulative distribution for the next byte.
     pub fn predict_cdf(&self, model: &RnlmModel) -> [u16; 257] {
+        let v1 = model
+            .as_v1()
+            .expect("RnlmState::predict_cdf requires an RNLM1 model");
+        self.predict_cdf_v1(v1)
+    }
+
+    pub fn predict_cdf_v1(&self, model: &RnlmV1Model) -> [u16; 257] {
         let mut combined = self.logits_buf;
         if let (Some(prev), Some(ref bigram)) = (self.last_byte, &model.bigram_prior_q10) {
             let row = &bigram[(prev as usize) * 256..(prev as usize + 1) * 256];
@@ -680,6 +820,13 @@ impl RnlmState {
     /// Advances the bit-exact integer RWKV state and chunk-local cache by one observed `byte`.
     /// Strictly zero floating-point operations!
     pub fn step_byte(&mut self, model: &RnlmModel, byte: u8) {
+        let v1 = model
+            .as_v1()
+            .expect("RnlmState::step_byte requires an RNLM1 model");
+        self.step_byte_v1(v1, byte);
+    }
+
+    pub fn step_byte_v1(&mut self, model: &RnlmV1Model, byte: u8) {
         let d = self.d_model;
         model.embed_w.row_q10(byte as usize, &mut self.x_buf);
 

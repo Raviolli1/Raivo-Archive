@@ -509,3 +509,325 @@ fn stage_b_neural_ans_end_to_end_train_pin_distill_and_single_piece_live_p2p_sli
         report["benchmark"]["ratio_vs_source"],
     );
 }
+
+#[test]
+fn emit_rbk_corpus_streams_ndjson_and_books_dir_into_valid_rbkc_v1() {
+    let dir = tempdir().unwrap();
+    let ndjson_path = dir.path().join("corpus.ndjson");
+    let books_dir = dir.path().join("books");
+    let rbk_out = dir.path().join("rbk_out");
+    let out_rbkc = dir.path().join("corpus.rbkc");
+    fs::create_dir_all(&books_dir).unwrap();
+
+    let rec_prose = serde_json::json!({
+        "title": "The Quiet Observatory",
+        "author": "Alice Vance",
+        "language": "en",
+        "year": 1954,
+        "domain": "prose",
+        "text": "The observatory stood high above the harbor where every winter storm carried salt across the brass dome. \
+                 Astronomers kept careful logs of transit times and barometric pressure in bound ledgers."
+    });
+    let rec_stem = serde_json::json!({
+        "title": "Statistical Mechanics Notes",
+        "authors": ["Richard Feynman", "Albert Leighton"],
+        "language": "en",
+        "year": 1962,
+        "domain": "physics",
+        "text": "For a canonical ensemble in thermal equilibrium at inverse temperature beta, the partition function \
+                 Z equals the sum of Boltzmann weights exp(-beta * E_n) over all microscopic eigenstates of the Hamiltonian."
+    });
+    let rec_short = serde_json::json!({
+        "title": "Too Short",
+        "text": "tiny"
+    });
+    fs::write(
+        &ndjson_path,
+        format!("{rec_prose}\n{rec_stem}\n\n{rec_short}\n"),
+    )
+    .unwrap();
+
+    // Real book inside --books-dir (note: test without --input later ensures stdin never blocks)
+    fs::write(
+        books_dir.join("field_guide.md"),
+        "# Alpine Botany Field Guide\n\n\
+         High-elevation meadows above two thousand meters host cushion plants adapted to intense ultraviolet \
+         radiation, short growing seasons, and nightly frost cycles throughout late spring and autumn.\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_core-distiller");
+    let output = Command::new(bin)
+        .args([
+            "emit-rbk-corpus",
+            "--input",
+            ndjson_path.to_str().unwrap(),
+            "--books-dir",
+            books_dir.to_str().unwrap(),
+            "--output",
+            out_rbkc.to_str().unwrap(),
+            "--emit-rbk-dir",
+            rbk_out.to_str().unwrap(),
+            "--min-text-bytes",
+            "64",
+            "--default-language",
+            "en",
+            "--default-domain",
+            "prose",
+        ])
+        .output()
+        .expect("emit-rbk-corpus failed to spawn");
+    assert!(
+        output.status.success(),
+        "emit-rbk-corpus failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["format"], "RBKC");
+    assert_eq!(summary["version"], 1);
+    assert_eq!(summary["records_emitted"], 3);
+    assert_eq!(summary["records_skipped"], 1);
+
+    let stream = fs::read(&out_rbkc).unwrap();
+    assert_eq!(&stream[..4], b"RBKC");
+    assert_eq!(u32::from_le_bytes(stream[4..8].try_into().unwrap()), 1);
+
+    let mut cur = 8usize;
+    let mut prompts = Vec::new();
+    let mut titles = Vec::new();
+    while cur < stream.len() {
+        let p_len = u32::from_le_bytes(stream[cur..cur + 4].try_into().unwrap()) as usize;
+        cur += 4;
+        let prompt = String::from_utf8(stream[cur..cur + p_len].to_vec()).unwrap();
+        cur += p_len;
+
+        let r_len = u32::from_le_bytes(stream[cur..cur + 4].try_into().unwrap()) as usize;
+        cur += 4;
+        let rbk = &stream[cur..cur + r_len];
+        cur += r_len;
+
+        let book = decode_rbook(rbk).unwrap();
+        book.verify_edition_id().unwrap();
+        prompts.push(prompt);
+        titles.push(book.metadata.title);
+    }
+    assert_eq!(cur, stream.len());
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[0].contains("[lang=en]") && prompts[0].contains("[year=1954]") && prompts[0].contains("[domain=prose]"));
+    assert!(prompts[1].contains("[lang=en]") && prompts[1].contains("[year=1962]") && prompts[1].contains("[is_stem=true]") && prompts[1].contains("[domain=physics]"));
+    assert!(prompts[2].contains("[lang=en]") && prompts[2].contains("[domain=prose]"));
+    assert!(titles.iter().any(|t| t.contains("Quiet Observatory")));
+    assert!(titles.iter().any(|t| t.contains("Statistical Mechanics")));
+
+    let emitted_rbk_count = fs::read_dir(&rbk_out).unwrap().count();
+    assert_eq!(emitted_rbk_count, 3);
+
+    // Also verify stdin -> stdout binary streaming writes summary JSON to stderr (zero stdout pollution)
+    let mut child = Command::new(bin)
+        .args([
+            "emit-rbk-corpus",
+            "--input",
+            "-",
+            "--min-text-bytes",
+            "64",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{rec_prose}\n").as_bytes())
+        .unwrap();
+    let piped = child.wait_with_output().unwrap();
+    assert!(piped.status.success());
+    assert_eq!(&piped.stdout[..8], b"RBKC\x01\x00\x00\x00");
+    let stderr_summary: Value = serde_json::from_slice(&piped.stderr).unwrap();
+    assert_eq!(stderr_summary["records_emitted"], 1);
+    assert_eq!(stderr_summary["output_path"], "-");
+
+    // Verify --books-dir WITHOUT --input does not hang waiting on stdin
+    let dir_only = Command::new(bin)
+        .args([
+            "emit-rbk-corpus",
+            "--books-dir",
+            books_dir.to_str().unwrap(),
+            "--output",
+            dir.path().join("dir_only.rbkc").to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(dir_only.status.success());
+    let dir_only_sum: Value = serde_json::from_slice(&dir_only.stdout).unwrap();
+    assert_eq!(dir_only_sum["records_emitted"], 1);
+}
+
+#[test]
+fn package_neural_codec_and_distill_rpk_rnlm2_end_to_end() {
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let books_dir = dir.path().join("books");
+    let pkg_dir = dir.path().join("pkg");
+    let distill_never = dir.path().join("distill_never");
+    let distill_auto = dir.path().join("distill_auto");
+    fs::create_dir_all(&books_dir).unwrap();
+
+    // Build a fast synthetic RNLM2 artifact
+    let rwkv7 = neural_codec::Rwkv7Model::synthetic_for_test_sized(
+        neural_codec::Rwkv7QuantMode::Q8,
+        1,
+        16,
+        1,
+        32,
+        0,
+        77,
+    )
+    .unwrap();
+    let model_bytes = rwkv7.encode_bytes().unwrap();
+    let model = Arc::new(neural_codec::RnlmModel::from_bytes(&model_bytes).unwrap());
+    let raw_model_path = dir.path().join("raw_model.rnlm");
+    fs::write(&raw_model_path, &model_bytes).unwrap();
+
+    for i in 1..=3 {
+        let mut body = format!("# Synthetic Novel {i}\n\n");
+        for p in 1..=5 {
+            body.push_str(&format!(
+                "Paragraph {p} of volume {i}: Clara Vance surveyed the quiet northern observatory \
+                 while cataloguing astronomical plates and celestial coordinates for archival storage.\n\n"
+            ));
+        }
+        fs::write(books_dir.join(format!("novel_{i}.md")), body).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_core-distiller");
+    let pkg_out = Command::new(bin)
+        .args([
+            "package-neural-codec",
+            "--model",
+            raw_model_path.to_str().unwrap(),
+            "--expected-sha256",
+            &model.sha256_hex,
+            "--output-dir",
+            pkg_dir.to_str().unwrap(),
+            "--language",
+            "en",
+            "--domain",
+            "prose",
+            "--benchmark-dir",
+            books_dir.to_str().unwrap(),
+            "--mirror-url",
+            "https://mirror.example/codec.rnlm",
+        ])
+        .output()
+        .expect("package-neural-codec failed to spawn");
+    assert!(
+        pkg_out.status.success(),
+        "package-neural-codec failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pkg_out.stdout),
+        String::from_utf8_lossy(&pkg_out.stderr)
+    );
+
+    let report: Value = serde_json::from_slice(&pkg_out.stdout).unwrap();
+    let codec_id = report["codec_id"].as_str().unwrap();
+    assert_eq!(codec_id, "raivo-rwkv7-q8-en-prose-v1");
+    assert_eq!(report["rnlm_version"], 2);
+
+    let model_pkg_path = pkg_dir.join(format!("{codec_id}.rnlm"));
+    let torrent_path = pkg_dir.join(format!("{codec_id}.rnlm.torrent"));
+    let pin_path = pkg_dir.join(format!("{codec_id}.pin.json"));
+    let report_path = pkg_dir.join(format!("{codec_id}.report.json"));
+    assert!(model_pkg_path.is_file());
+    assert!(torrent_path.is_file());
+    assert!(pin_path.is_file());
+    assert!(report_path.is_file());
+
+    let pin: CodecArtifactPin = serde_json::from_slice(&fs::read(&pin_path).unwrap()).unwrap();
+    pin.validate().unwrap();
+    assert_eq!(pin.codec, CodecKind::NeuralAns);
+    assert_eq!(pin.artifact_sha256, model.sha256_hex);
+
+    let bench = &report["benchmark"];
+    assert_eq!(bench["lossless_verified"], true);
+    assert!(bench["zstd6_bpb"].as_f64().is_some());
+    assert!(bench["zstd19_bpb"].as_f64().is_some());
+    assert!(bench["neural_ans_bpb"].as_f64().is_some());
+    assert!(bench["decode_kb_per_sec"].as_f64().unwrap() > 0.0);
+    assert!(bench["ms_per_chunk"].as_f64().is_some());
+
+    // distill-rpk with --neural-fallback never forces RNS2 frames
+    let never_out = Command::new(bin)
+        .args([
+            "distill-rpk",
+            "--input-dir",
+            books_dir.to_str().unwrap(),
+            "--output-dir",
+            distill_never.to_str().unwrap(),
+            "--neural-model",
+            model_pkg_path.to_str().unwrap(),
+            "--neural-fallback",
+            "never",
+            "--piece-size",
+            "262144",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        never_out.status.success(),
+        "distill-rpk (never) failed: {}",
+        String::from_utf8_lossy(&never_out.stderr)
+    );
+    let sum_never: Value =
+        serde_json::from_slice(&fs::read(distill_never.join("rpk_distill_summary.json")).unwrap())
+            .unwrap();
+    assert!(sum_never["neural_frames_built"].as_u64().unwrap() >= 1);
+    assert_eq!(sum_never["neural_fallback_frames"].as_u64().unwrap(), 0);
+    let rpk_never_path = sum_never["shards"][0]["rpk_path"].as_str().unwrap();
+    let mut reader_never = RpkReader::open_with_neural_model(rpk_never_path, Arc::clone(&model)).unwrap();
+    assert_eq!(reader_never.index().books.len(), 3);
+    for i in 0..3 {
+        let b = reader_never.read_book_by_index(i).unwrap();
+        b.verify_edition_id().unwrap();
+    }
+
+    // distill-rpk with --neural-fallback auto falls back to Zstd (opens with empty CodecRegistry)
+    let auto_out = Command::new(bin)
+        .args([
+            "distill-rpk",
+            "--input-dir",
+            books_dir.to_str().unwrap(),
+            "--output-dir",
+            distill_auto.to_str().unwrap(),
+            "--neural-model",
+            model_pkg_path.to_str().unwrap(),
+            "--neural-fallback",
+            "auto",
+            "--piece-size",
+            "262144",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        auto_out.status.success(),
+        "distill-rpk (auto) failed: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let sum_auto: Value =
+        serde_json::from_slice(&fs::read(distill_auto.join("rpk_distill_summary.json")).unwrap())
+            .unwrap();
+    assert!(sum_auto["neural_fallback_frames"].as_u64().unwrap() >= 1);
+    let rpk_auto_path = sum_auto["shards"][0]["rpk_path"].as_str().unwrap();
+    let empty_reg = corpus_pack::CodecRegistry::new();
+    let mut reader_auto = RpkReader::open_with_registry(rpk_auto_path, &empty_reg).unwrap();
+    assert_eq!(reader_auto.index().books.len(), 3);
+    for i in 0..3 {
+        let b = reader_auto.read_book_by_index(i).unwrap();
+        b.verify_edition_id().unwrap();
+    }
+}

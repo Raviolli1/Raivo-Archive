@@ -12,14 +12,15 @@ use canonical_ir::{
     RBOOK_SCHEMA_VERSION,
 };
 use container_index::bencode::OwnedBencode;
-use container_index::rpk::{RpkHeader, RPK_FLAG_EXTERNAL_CODEC_DICT};
+use container_index::rpk::{RpfFrameHeader, RpkHeader, RPK_FLAG_EXTERNAL_CODEC_DICT, RPF_HEADER_LEN};
 use container_index::{
     index_torrent, parse_rpk_dictionary_from_piece0, IndexOptions, TorrentMeta,
 };
 use corpus_pack::{
-    build_rpk_file, canonical_dict_codec_id, reconstruct_rbk_from_rpk_frame,
-    train_immutable_domain_dictionary, CodecRegistry, ExternalCodecDict, GlobalAssetPool,
-    RpkBuildOptions, RpkReader, ZstdDictCodec,
+    build_rpk_bytes_with_policy, build_rpk_file, canonical_dict_codec_id,
+    reconstruct_rbk_from_rpk_frame, train_domain_dictionary, train_immutable_domain_dictionary,
+    CodecRegistry, ExternalCodecDict, ExternalNeuralCodec, GlobalAssetPool, NeuralAnsCodec,
+    NeuralFallbackPolicy, RpkBuildOptions, RpkReader, ZstdDictCodec,
 };
 use sha1::{Digest as _, Sha1};
 use tempfile::tempdir;
@@ -781,4 +782,274 @@ fn global_asset_pool_uses_two_level_sharding_sqlite_direct_reads_and_legacy_migr
     assert_eq!(migrated.stats().duplicate_hits, 4);
     let loaded = migrated.get_asset(&legacy_sha).unwrap().unwrap();
     assert_eq!(loaded.bytes, legacy_bytes);
+}
+
+#[test]
+fn stage_b_rnlm2_per_book_prompts_and_per_frame_zstd_fallback_roundtrip() {
+    use std::sync::Arc;
+
+    // Fast synthetic RNLM2 model (zero-float RWKV-7 x070, 1 layer, 16-dim, adaptive_mix=0).
+    let rwkv7 = neural_codec::Rwkv7Model::synthetic_for_test_sized(
+        neural_codec::Rwkv7QuantMode::Q8,
+        1,
+        16,
+        1,
+        32,
+        0,
+        99,
+    )
+    .unwrap();
+    let model_bytes = rwkv7.encode_bytes().unwrap();
+    let model = Arc::new(neural_codec::RnlmModel::from_bytes(&model_bytes).unwrap());
+    assert_eq!(model.version(), 2);
+
+    let mut book_a = synthetic_book(
+        "cluster-obs",
+        "The Northern Observatory",
+        "Alice Vance",
+        "en",
+        "prose",
+        "1st",
+        1,
+        4,
+        None,
+    );
+    book_a.metadata.year = Some(1962);
+    book_a.finalize_edition_id().unwrap();
+
+    let mut book_a2 = synthetic_book(
+        "cluster-obs",
+        "The Northern Observatory",
+        "Alice Vance",
+        "en",
+        "prose",
+        "2nd",
+        1,
+        4,
+        Some(1),
+    );
+    book_a2.metadata.year = Some(1968);
+    book_a2.finalize_edition_id().unwrap();
+
+    let mut book_b = synthetic_book(
+        "cluster-sea",
+        "Cartography of the Quiet Sea",
+        "Bruno Kepler",
+        "en",
+        "prose",
+        "1st",
+        1,
+        4,
+        None,
+    );
+    book_b.metadata.year = Some(1984);
+    book_b.finalize_edition_id().unwrap();
+
+    // Structured numeric table where Zstd easily beats untrained synthetic RWKV-7.
+    let mut table_blocks = Vec::new();
+    for row in 0..16 {
+        table_blocks.push(Block::Paragraph {
+            align: None,
+            c: vec![Inline::Text {
+                v: format!(
+                    "ROW {row:04} | 100.00 | 200.50 | 300.75 | 400.25 | 500.00 | 600.125 | 700.875"
+                ),
+            }],
+        });
+    }
+    let mut book_c = CanonicalBook {
+        schema_version: RBOOK_SCHEMA_VERSION,
+        work_cluster_id: "cluster-tbl".into(),
+        edition_id: String::new(),
+        metadata: BookMetadata {
+            title: "Dense Numeric Table".into(),
+            authors: vec!["Clara Turing".into()],
+            language: Some("en".into()),
+            year: Some(2021),
+            domain: Some("prose".into()),
+            ..Default::default()
+        },
+        style_preset: StylePreset::TradeNovel,
+        style_overrides: vec![],
+        provenance: ProvenanceRecord {
+            source_format: "epub".into(),
+            source_byte_len: 8_192,
+            overall_confidence: 100,
+            ..Default::default()
+        },
+        assets: vec![],
+        toc: vec![],
+        chapters: vec![CanonicalChapter {
+            id: "ch1".into(),
+            title: "Tables".into(),
+            blocks: table_blocks,
+        }],
+        footnotes: BTreeMap::new(),
+        facsimile_fallbacks: vec![],
+    };
+    book_c.finalize_edition_id().unwrap();
+
+    let books = vec![
+        book_a.clone(),
+        book_a2.clone(),
+        book_b.clone(),
+        book_c.clone(),
+    ];
+    let original_by_id: BTreeMap<String, CanonicalBook> = books
+        .iter()
+        .map(|b| (b.edition_id.clone(), b.clone()))
+        .collect();
+    let sample_rbks: Vec<Vec<u8>> = books.iter().map(|b| encode_rbook(b).unwrap()).collect();
+
+    let neural_codec = ExternalNeuralCodec {
+        codec_id: "raivo-rwkv7-q8-en-prose-v1".into(),
+        model: Arc::clone(&model),
+        chunk_size: 4 * 1024,
+    };
+
+    // 1. Sub-case 1: NeuralFallbackPolicy::Never forces RNS2 per-book prompts
+    let opts_never = RpkBuildOptions {
+        shard_name: "rnlm2-never".into(),
+        piece_length: 524_288,
+        target_frame_pieces: 1,
+        max_books_per_frame: 16,
+        zstd_level: 6,
+        use_zstd_dict: false,
+        max_dict_bytes: 0,
+        external_dict: None,
+        external_neural: Some(neural_codec.clone()),
+        enable_edition_deltas: true,
+    };
+    let (rpk_never, report_never) =
+        build_rpk_bytes_with_policy(books.clone(), &opts_never, NeuralFallbackPolicy::Never)
+            .unwrap();
+    assert!(report_never.index.stats.neural_frame_count >= 1);
+    assert_eq!(report_never.index.stats.neural_fallback_frame_count, 0);
+    assert!(report_never.index.stats.delta_book_count >= 1);
+
+    let f0 = &report_never.index.frames[0];
+    let f0_wire = &rpk_never[f0.file_offset as usize..(f0.file_offset + f0.wire_len) as usize];
+    let f0_hdr = RpfFrameHeader::decode(f0_wire).unwrap();
+    assert_eq!(f0_hdr.compression_flag, CompressionFlag::NeuralAns);
+    let rns2_payload = &f0_wire[RPF_HEADER_LEN..];
+    assert_eq!(&rns2_payload[..4], b"RNS2");
+    let rns2_hdr = neural_codec::inspect_rns2_header(rns2_payload).unwrap();
+    assert_ne!(
+        rns2_hdr.flags & neural_codec::RNS2_FLAG_PER_CHUNK_PROMPTS,
+        0,
+        "multi-book RNLM2 solid frame must emit RNS2_FLAG_PER_CHUNK_PROMPTS"
+    );
+    assert_eq!(
+        rns2_hdr.chunks[0].inline_prompt.as_deref(),
+        Some(&[][..]),
+        "chunk 0 (RPF1 binary directory header) must carry empty prompt"
+    );
+    let prompts: std::collections::BTreeSet<String> = rns2_hdr.chunks[1..]
+        .iter()
+        .filter_map(|c| c.inline_prompt.as_deref())
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    assert!(
+        prompts.len() >= 3,
+        "expected >= 3 distinct per-book prompts, got {prompts:?}"
+    );
+    assert!(prompts.iter().any(|p| p.contains("Alice Vance")));
+    assert!(prompts.iter().any(|p| p.contains("Bruno Kepler")));
+    assert!(prompts.iter().any(|p| p.contains("Clara Turing")));
+
+    let mut reader_never = RpkReader::from_bytes_with_neural_model(rpk_never, Arc::clone(&model))
+        .unwrap();
+    for (ed, expected) in &original_by_id {
+        let got = reader_never.read_book_by_edition_id(ed).unwrap();
+        assert_eq!(&got, expected);
+    }
+
+    // 2a. Sub-case 2: NeuralFallbackPolicy::Auto falls back to ZipZstd when untrained RNLM2 loses
+    let opts_auto = RpkBuildOptions {
+        shard_name: "rnlm2-auto-zipzstd".into(),
+        piece_length: 524_288,
+        target_frame_pieces: 1,
+        max_books_per_frame: 16,
+        zstd_level: 6,
+        use_zstd_dict: false,
+        max_dict_bytes: 0,
+        external_dict: None,
+        external_neural: Some(neural_codec.clone()),
+        enable_edition_deltas: true,
+    };
+    let (rpk_auto, report_auto) =
+        build_rpk_bytes_with_policy(books.clone(), &opts_auto, NeuralFallbackPolicy::Auto)
+            .unwrap();
+    assert!(
+        report_auto.index.stats.neural_fallback_frame_count >= 1,
+        "expected untrained synthetic RNLM2 to fall back to Zstd"
+    );
+    assert!(report_auto
+        .index
+        .frames
+        .iter()
+        .any(|f| f.compression_flag == CompressionFlag::ZipZstd.as_u8()));
+
+    // Check RpfFrameHeader flags match RpkFrameMeta flags
+    for frame in &report_auto.index.frames {
+        let f_wire =
+            &rpk_auto[frame.file_offset as usize..(frame.file_offset + frame.wire_len) as usize];
+        let hdr = RpfFrameHeader::decode(f_wire).unwrap();
+        assert_eq!(hdr.compression_flag.as_u8(), frame.compression_flag);
+    }
+
+    // 100%-fallback ZipZstd .rpk opens with an EMPTY CodecRegistry (no neural model needed!)
+    let empty_registry = CodecRegistry::new();
+    let mut reader_auto = RpkReader::from_bytes_with_registry(rpk_auto, &empty_registry).unwrap();
+    for (ed, expected) in &original_by_id {
+        let got = reader_auto.read_book_by_edition_id(ed).unwrap();
+        assert_eq!(&got, expected);
+    }
+
+    // 2b. Sub-case 3: NeuralFallbackPolicy::Auto WITH optional external ZstdDict fallback candidate
+    let dict_slices: Vec<&[u8]> = sample_rbks.iter().map(Vec::as_slice).collect();
+    let trained_dict = train_domain_dictionary(&dict_slices, 16 * 1024);
+    let ext_dict = trained_dict.as_ref().map(|d| ExternalCodecDict {
+        codec_id: "raivo-dict-en-prose-v1".into(),
+        dict_bytes: d.bytes.clone(),
+    });
+    let opts_both = RpkBuildOptions {
+        shard_name: "rnlm2-auto-zdict".into(),
+        piece_length: 524_288,
+        target_frame_pieces: 1,
+        max_books_per_frame: 16,
+        zstd_level: 6,
+        use_zstd_dict: false,
+        max_dict_bytes: 0,
+        external_dict: ext_dict.clone(),
+        external_neural: Some(neural_codec),
+        enable_edition_deltas: true,
+    };
+    let (rpk_both, report_both) =
+        build_rpk_bytes_with_policy(books, &opts_both, NeuralFallbackPolicy::Auto).unwrap();
+    assert!(report_both.index.stats.neural_fallback_frame_count >= 1);
+    assert_eq!(
+        report_both.index.dict_len, 0,
+        "Piece 0 must remain empty when external codecs are pinned"
+    );
+
+    let mut full_registry = CodecRegistry::new();
+    full_registry.register_neural_ans(NeuralAnsCodec::from_model(
+        "raivo-rwkv7-q8-en-prose-v1",
+        "en",
+        "prose",
+        Arc::clone(&model),
+        4 * 1024,
+    ));
+    if let Some(d) = ext_dict {
+        full_registry.register_zstd_dict(
+            ZstdDictCodec::from_bytes(&d.codec_id, "en", "prose", d.dict_bytes, 6).unwrap(),
+        );
+    }
+    let mut reader_both = RpkReader::from_bytes_with_registry(rpk_both, &full_registry).unwrap();
+    for (ed, expected) in &original_by_id {
+        let got = reader_both.read_book_by_edition_id(ed).unwrap();
+        assert_eq!(&got, expected);
+    }
 }

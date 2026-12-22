@@ -3,7 +3,11 @@ name = "neural-codec"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
-description = "Stage B pluggable lossless neural entropy codec: bit-exact integer-only Int8 RWKV predictor paired with 32-bit rANS coding and metadata-conditioned seekable chapter chunks."
+description = "Stage B pluggable lossless neural entropy codec: bit-exact integer-only Int8/Int4 RWKV-7 predictor paired with 24-bit rANS coding and metadata-conditioned seekable chapter chunks."
+
+[[bin]]
+name = "rnlm-verify"
+path = "src/bin/rnlm_verify.rs"
 
 [dependencies]
 archive-schema.workspace = true
@@ -15,6 +19,4 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
 zstd.workspace = true

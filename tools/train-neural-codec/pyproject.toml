@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "raivo-train-neural-codec"
+version = "0.1.0"
+description = "Zero-torrent 12 GB VRAM PyTorch QAT training, RNLM2 exporter, and 0-bit parity verification pipeline for Raivo-Archive Stage B RWKV-7 neural entropy codec."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MITNC-1.0" }
+dependencies = [
+    "torch>=2.4",
+    "numpy>=1.26",
+    "datasets>=3.0",
+    "huggingface-hub>=0.25",
+    "tqdm>=4.66",
+    "zstandard>=0.22",
+    "bitsandbytes>=0.43; platform_system != 'Darwin'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+fla = ["flash-linear-attention>=0.1"]
+
+[tool.setuptools]
+py-modules = [
+    "rwkv_vocab",
+    "int_exact",
+    "rwkv7_model",
+    "prepare_corpus",
+    "train_qat",
+    "export_rnlm2",
+    "benchmark_unseen",
+]

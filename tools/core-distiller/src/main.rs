@@ -13,6 +13,7 @@
 //! - `seed`: Seeds a directory of BitTorrent v2/hybrid `.torrent` collections or a
 //!   `CasStore` using `libtorrent-rasterbar` 2.0 (with optional I2P SAM routing).
 
+mod emit_corpus;
 mod manifest;
 mod rpk_distill;
 mod train_dict;
@@ -31,19 +32,22 @@ use clap::{Parser, Subcommand};
 use container_index::{
     extract_and_verify_from_stream, TorrentMeta, VirtualTorrentStream,
 };
-use corpus_pack::DEFAULT_IMMUTABLE_DICT_BYTES;
+use corpus_pack::{NeuralFallbackPolicy, DEFAULT_IMMUTABLE_DICT_BYTES};
 use libtorrent_bridge::{
     create_torrent, default_session_config, loopback_session_config, LibtorrentSession,
 };
 use neural_codec::DEFAULT_NEURAL_CHUNK_BYTES;
 use tracing::{info, warn};
 
+use crate::emit_corpus::{run_emit_rbk_corpus, EmitRbkCorpusArgs};
 use crate::manifest::{
     read_core_manifest_parquet, write_v2_manifest_parquet, CoreManifestRow, V2CollectionEntry,
 };
 use crate::rpk_distill::{run_distill_rpk, DistillRpkArgs};
 use crate::train_dict::{run_train_dict, TrainDictArgs};
-use crate::train_neural::{run_train_neural, TrainNeuralArgs};
+use crate::train_neural::{
+    run_package_neural, run_train_neural, PackageNeuralArgs, TrainNeuralArgs,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -180,6 +184,10 @@ enum Commands {
         /// Independent chapter-chunk size in bytes for Stage B `NeuralAns` (`1024..=131072`, default: 16 KiB).
         #[arg(long, default_value_t = DEFAULT_NEURAL_CHUNK_BYTES)]
         neural_chunk_size: usize,
+
+        /// Per-frame safety fallback policy when using Stage B `NeuralAns`: `auto` (fallback for RNLM2, disabled for RNLM1), `always`, or `never`.
+        #[arg(long, default_value = "auto")]
+        neural_fallback: String,
 
         /// Optional immutable codec ID paired with `--dict-file` or `--neural-model`.
         #[arg(long)]
@@ -324,6 +332,107 @@ enum Commands {
         skip_missing: bool,
     },
 
+    /// Validate an externally trained `.rnlm` (`RNLM2` or `RNLM1`) artifact, package it as a pure
+    /// `BEP 52` BitTorrent v2 `.torrent`, emit a validated `CodecArtifactPin` JSON, and optionally
+    /// run a strict lossless unseen-corpus benchmark against `zstd -6`, `zstd -19`, and `ZstdDict`.
+    PackageNeuralCodec {
+        /// Path to the externally trained `.rnlm` model file (`RNLM2` or `RNLM1`).
+        #[arg(long)]
+        model: PathBuf,
+
+        /// Optional expected 64-hex SHA-256 digest verified before packaging.
+        #[arg(long)]
+        expected_sha256: Option<String>,
+
+        /// Output directory for `<codec_id>.rnlm`, `<codec_id>.rnlm.torrent`, `<codec_id>.pin.json`, and `<codec_id>.report.json`.
+        #[arg(long)]
+        output_dir: PathBuf,
+
+        /// ISO 639-1 language tag (e.g. `en`, `multi`, or `*`).
+        #[arg(long, default_value = "multi")]
+        language: String,
+
+        /// Thematic domain tag (e.g. `prose`, `stem`, or `*`).
+        #[arg(long, default_value = "all")]
+        domain: String,
+
+        /// Immutable model version number (`1` -> `raivo-rwkv7-<quant>-<lang>-<domain>-v1`).
+        #[arg(long, default_value_t = 1)]
+        model_version: u32,
+
+        /// Optional explicit codec identifier overriding the auto-derived name.
+        #[arg(long)]
+        codec_id: Option<String>,
+
+        /// Optional directory of held-out `.rbk` or raw books to run a lossless benchmark against `zstd -6`, `zstd -19`, and `NeuralAns`.
+        #[arg(long)]
+        benchmark_dir: Option<PathBuf>,
+
+        /// Optional Stage A `.zdict` file to include in the unseen-corpus benchmark.
+        #[arg(long)]
+        zstd_dict: Option<PathBuf>,
+
+        /// Independent chapter-chunk size in bytes (`1024..=131072`, default: 16 KiB).
+        #[arg(long, default_value_t = DEFAULT_NEURAL_CHUNK_BYTES)]
+        chunk_size: usize,
+
+        /// Maximum books benchmarked from `--benchmark-dir` (`0` = all).
+        #[arg(long, default_value_t = 0)]
+        max_benchmark_books: usize,
+
+        /// Repeatable HTTPS/IPFS/Tor mirror URLs (attached as `BEP 19` WebSeeds & `CodecArtifactPin.mirror_urls`).
+        #[arg(long = "mirror-url")]
+        mirror_urls: Vec<String>,
+
+        /// Optional human-readable description recorded inside `<codec_id>.pin.json`.
+        #[arg(long)]
+        description: Option<String>,
+
+        /// Continue benchmarking remaining files if a source file is unreadable.
+        #[arg(long, default_value_t = false)]
+        skip_missing: bool,
+    },
+
+    /// Stream NDJSON records and/or real books (`.epub`, `.fb2`, `.pdf`, `.txt`, `.md`, `.rbk`)
+    /// through `canonical-ir` into a binary framed `RBKC` v1 stream of `(metadata_prompt, rbk_bytes)` pairs.
+    EmitRbkCorpus {
+        /// Optional NDJSON file path (`"-"` reads stdin; if both `--input` and `--books-dir` are omitted, reads stdin).
+        #[arg(long)]
+        input: Option<PathBuf>,
+
+        /// Optional directory of real `.epub`, `.fb2`, `.fb2.zip`, `.pdf`, `.txt`, `.md`, `.rbk` books.
+        #[arg(long)]
+        books_dir: Option<PathBuf>,
+
+        /// Optional output `.rbkc` file path (`"-"` or omitted writes binary stream to stdout and summary JSON to stderr).
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Optional directory to also write standalone `<seq:06>_<edition_prefix>.rbk` files.
+        #[arg(long)]
+        emit_rbk_dir: Option<PathBuf>,
+
+        /// Maximum total records emitted across all sources (`0` = unlimited).
+        #[arg(long, default_value_t = 0)]
+        max_records: usize,
+
+        /// Minimum NDJSON `text` byte length required to emit a record.
+        #[arg(long, default_value_t = 128)]
+        min_text_bytes: usize,
+
+        /// Fallback ISO 639-1 language tag applied when a record lacks `language`.
+        #[arg(long)]
+        default_language: Option<String>,
+
+        /// Fallback domain tag applied when a record lacks `domain`.
+        #[arg(long)]
+        default_domain: Option<String>,
+
+        /// Skip unreadable or malformed records instead of aborting.
+        #[arg(long, default_value_t = true)]
+        skip_invalid: bool,
+    },
+
     /// Fetch a single item from `core_manifest.parquet` via CAS -> Hot v2 -> Cold BEP 3 slice and promote to Hot Tier.
     Fetch {
         /// Path to Phase 1's `core_manifest.parquet`.
@@ -440,33 +549,47 @@ fn main() -> Result<()> {
             neural_model,
             neural_ans,
             neural_chunk_size,
+            neural_fallback,
             codec_id,
             no_edition_deltas,
             v2_only,
             skip_missing,
-        } => run_distill_rpk(&DistillRpkArgs {
-            manifest,
-            input_dir,
-            output_dir,
-            torrents_dir,
-            data_dir,
-            cold_peers,
-            enable_dht,
-            collection_max_bytes,
-            piece_size,
-            max_books_per_frame,
-            zstd_level,
-            use_zstd_dict: !no_zstd_dict,
-            dict_dir,
-            dict_file,
-            neural_model,
-            use_neural_ans: neural_ans,
-            neural_chunk_size,
-            codec_id,
-            enable_edition_deltas: !no_edition_deltas,
-            v2_only,
-            skip_missing,
-        }),
+        } => {
+            let neural_fallback = match neural_fallback.trim().to_ascii_lowercase().as_str() {
+                "auto" => NeuralFallbackPolicy::Auto,
+                "always" => NeuralFallbackPolicy::Always,
+                "never" => NeuralFallbackPolicy::Never,
+                other => {
+                    bail!(
+                        "invalid --neural-fallback '{other}': expected auto, always, or never"
+                    );
+                }
+            };
+            run_distill_rpk(&DistillRpkArgs {
+                manifest,
+                input_dir,
+                output_dir,
+                torrents_dir,
+                data_dir,
+                cold_peers,
+                enable_dht,
+                collection_max_bytes,
+                piece_size,
+                max_books_per_frame,
+                zstd_level,
+                use_zstd_dict: !no_zstd_dict,
+                dict_dir,
+                dict_file,
+                neural_model,
+                use_neural_ans: neural_ans,
+                neural_chunk_size,
+                neural_fallback,
+                codec_id,
+                enable_edition_deltas: !no_edition_deltas,
+                v2_only,
+                skip_missing,
+            })
+        }
 
         Commands::TrainDict {
             input_dir,
@@ -532,6 +655,60 @@ fn main() -> Result<()> {
             mirror_urls,
             description,
             skip_missing,
+        }),
+
+        Commands::PackageNeuralCodec {
+            model,
+            expected_sha256,
+            output_dir,
+            language,
+            domain,
+            model_version,
+            codec_id,
+            benchmark_dir,
+            zstd_dict,
+            chunk_size,
+            max_benchmark_books,
+            mirror_urls,
+            description,
+            skip_missing,
+        } => run_package_neural(&PackageNeuralArgs {
+            model_path: model,
+            expected_sha256,
+            output_dir,
+            language,
+            domain,
+            model_version,
+            codec_id,
+            benchmark_dir,
+            zstd_dict,
+            chunk_size,
+            max_benchmark_books,
+            mirror_urls,
+            description,
+            skip_missing,
+        }),
+
+        Commands::EmitRbkCorpus {
+            input,
+            books_dir,
+            output,
+            emit_rbk_dir,
+            max_records,
+            min_text_bytes,
+            default_language,
+            default_domain,
+            skip_invalid,
+        } => run_emit_rbk_corpus(&EmitRbkCorpusArgs {
+            input,
+            books_dir,
+            output,
+            emit_rbk_dir,
+            max_records,
+            min_text_bytes,
+            default_language,
+            default_domain,
+            skip_invalid,
         }),
 
         Commands::Fetch {

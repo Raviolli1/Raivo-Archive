@@ -1,33 +1,55 @@
 //! `neural-codec` — Stage B Pluggable Lossless Neural Entropy Codec (`CompressionFlag::NeuralAns`).
 //!
-//! Pairs a frozen, 100% bit-exact integer-quantized autoregressive Int8 RWKV predictor (`.rnlm`,
-//! zero floating-point drift across x86_64/ARM64/Apple Silicon/Android/iOS/WASM) with an exact
-//! 32-bit streaming rANS entropy coder over independent, parallel-decodable chapter-sized chunks
-//! (`8–32 KiB`) conditioned on free `CatalogDocument` metadata (`lang`, `year`, `is_stem`,
-//! `domain`, `author`, `title`).
+//! Supports two bit-exact, zero-floating-point archival schemas:
+//! - **`RNLM2` + `RNS2` (Current):** Integer-quantized `RWKV-7 "Goose" x070` (`Int8Row` / `Int4Group64`,
+//!   `Q12`/`Q15`), embedded 65,536-token RWKV World byte trie tokenizer, 64-bit 24-bit rANS entropy
+//!   coding, and lockstep batched CPU chunk decoding (`B = 16`).
+//! - **`RNLM1` + `RNS1` (Legacy Backwards Compatible):** Byte-level Int8 RWKV paired with 32-bit
+//!   12-bit rANS over metadata-conditioned seekable chunks.
 
 pub mod error;
 pub mod math;
 pub mod model;
 pub mod rans;
+pub mod rwkv7;
 pub mod stream;
+pub mod tokenizer;
 pub mod train;
 
 pub use error::NeuralCodecError;
 pub use math::{
-    int_exp2_neg_q12, int_exp_neg_q12, int_sigmoid_q10, isqrt_u64, logits_to_cdf_12bit,
-    rms_norm_q10, QuantizedMatrix, PROB_BITS, PROB_SCALE, Q_BITS, Q_SCALE,
+    group_norm_q12, int_exp2_neg_q12, int_exp_neg_q12, int_exp_neg_q20, int_rwkv7_decay_q15,
+    int_sigmoid_q10, int_sigmoid_q15, int_tanh_q12, isqrt_u64, l2_norm_per_head_q15,
+    layer_norm_q12, logits_to_cdf_12bit, logits_to_cdf_24bit, logits_to_cdf_24bit_into,
+    rms_norm_q10, Group64Int4Matrix, MatrixDtype, PerRowInt8Matrix, QuantizedMatrix, Rwkv7Matrix,
+    ACT_CLAMP_Q12, EPS_GN_Q24, EPS_LN_Q24, MAX_RNLM2_VOCAB_SIZE, PROB_BITS, PROB_BITS_24,
+    PROB_SCALE, PROB_SCALE_24, Q12_BITS, Q12_SCALE, Q15_BITS, Q15_SCALE, Q_BITS, Q_SCALE,
+    STATE_CLAMP_Q15,
 };
 pub use model::{
-    Int8RwkvLayer, RnlmConfig, RnlmModel, RnlmState, RNLM_ARCH_INT8_RWKV_V1,
-    RNLM_FLAG_HAS_BIGRAM_PRIOR, RNLM_HEADER_LEN, RNLM_MAGIC, RNLM_VERSION, RNLM_VOCAB_SIZE,
+    Int8RwkvLayer, RnlmConfig, RnlmModel, RnlmState, RnlmV1Model, RnlmVariant,
+    RNLM_ARCH_INT8_RWKV_V1, RNLM_FLAG_HAS_BIGRAM_PRIOR, RNLM_HEADER_LEN, RNLM_MAGIC, RNLM_VERSION,
+    RNLM_VOCAB_SIZE,
 };
-pub use rans::{encode_rans_symbols, RansDecoder, RansSymbol, RANS_L};
+pub use rans::{
+    encode_rans64_24bit, encode_rans_symbols, Cdf24Index, Rans64Decoder, Rans64Symbol, RansDecoder,
+    RansSymbol, RANS64_L, RANS_L,
+};
+pub use rwkv7::{
+    Rwkv7BatchState, Rwkv7Config, Rwkv7CoreState, Rwkv7Layer, Rwkv7Model, Rwkv7QuantMode,
+    Rwkv7State, Rwkv7ValueResidual, TokenCacheAdapter, RNLM2_FLAG_HAS_HEAD_BIAS,
+    RNLM_ARCH_RWKV7_X070_V1, RNLM_VERSION_2,
+};
 pub use stream::{
-    compress_chunked, decompress_chunked, decompress_single_chunk, inspect_rns1_header,
-    ConditioningMetadata, Rns1ChunkEntry, Rns1Header, DEFAULT_NEURAL_CHUNK_BYTES,
-    MAX_NEURAL_CHUNK_BYTES, MIN_NEURAL_CHUNK_BYTES, RNS1_FLAG_INLINE_PROMPT, RNS1_MAGIC,
-    RNS1_VERSION,
+    compress_chunked, compress_rns2_chunks_with_prompts, decompress_chunked,
+    decompress_rns2_with_batch_size, decompress_single_chunk, inspect_rns1_header,
+    inspect_rns2_header, ConditioningMetadata, Rns1ChunkEntry, Rns1Header, Rns2ChunkEntry,
+    Rns2Header, DEFAULT_LOCKSTEP_BATCH_SIZE, DEFAULT_NEURAL_CHUNK_BYTES, MAX_NEURAL_CHUNK_BYTES,
+    MIN_NEURAL_CHUNK_BYTES, RNS1_FLAG_INLINE_PROMPT, RNS1_MAGIC, RNS1_VERSION,
+    RNS2_FLAG_INLINE_PROMPT, RNS2_FLAG_PER_CHUNK_PROMPTS, RNS2_MAGIC, RNS2_VERSION,
+};
+pub use tokenizer::{
+    RwkvWorldTokenizer, MAX_TOKEN_BYTE_LEN, MAX_VOCAB_RAW_BYTES, RWKV7_BOS_TOKEN,
 };
 pub use train::{train_rnlm_from_corpus, TrainRnlmOptions};
 
@@ -102,6 +124,7 @@ mod tests {
         let (model_b, bytes_b) = train_rnlm_from_corpus(&[&novel], &opts).unwrap();
         assert_eq!(bytes_a, bytes_b, "training must be bit-for-bit reproducible");
         assert_eq!(model_a.sha256_hex, model_b.sha256_hex);
+        assert_eq!(model_a.version(), RNLM_VERSION);
 
         let reloaded = RnlmModel::from_verified_bytes(&model_a.sha256_hex, &bytes_a).unwrap();
         assert_eq!(reloaded, model_a);
@@ -178,5 +201,160 @@ mod tests {
             bpb_neural < 1.5,
             "expected NeuralAns to achieve < 1.5 bits/byte on prose (got {bpb_neural:.3} bpb)"
         );
+    }
+
+    #[test]
+    fn rnlm2_rns2_lockstep_batched_roundtrip_arbitrary_bytes_random_access_and_tamper() {
+        for mode in [Rwkv7QuantMode::Q8, Rwkv7QuantMode::Q4Mixed] {
+            let rwkv7 = Rwkv7Model::synthetic_for_test_sized(mode, 2, 32, 2, 64, 768, 1337).unwrap();
+            let (model, rnlm2_bytes) = RnlmModel::from_rwkv7(rwkv7).unwrap();
+            assert_eq!(model.version(), RNLM_VERSION_2);
+            assert!(model.param_count() > 0);
+
+            let reloaded = RnlmModel::from_verified_bytes(&model.sha256_hex, &rnlm2_bytes).unwrap();
+            assert_eq!(reloaded, model);
+
+            // Tampered RNLM2 bytes rejected strictly
+            let mut bad_model = rnlm2_bytes.clone();
+            bad_model[RNLM_HEADER_LEN + 5] ^= 0x01;
+            assert!(RnlmModel::from_verified_bytes(&model.sha256_hex, &bad_model).is_err());
+
+            // 1. Test standard `compress_chunked` (3 chunks, arbitrary binary, multilingual, LaTeX, NULs)
+            let mut payload = Vec::new();
+            for i in 0..3 {
+                payload.extend_from_slice(
+                    format!(
+                        "Chunk {i}: The Northern Observatory archival volume — 日本語 / Привет / العربية — $\\int_0^\\infty e^{{-x^2}} dx = \\frac{{\\sqrt{{\\pi}}}}{{2}}$\n"
+                    )
+                    .as_bytes(),
+                );
+                for b in 0u8..=255u8 {
+                    payload.push(b.wrapping_add(i as u8));
+                }
+                payload.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x00, 0x80, 0xC0, 0xAF]);
+                payload.extend_from_slice(&vec![b'a' + (i as u8 % 26); 450]);
+            }
+            assert!(payload.len() > 2 * MIN_NEURAL_CHUNK_BYTES);
+
+            let meta = ConditioningMetadata {
+                language: Some("multi".into()),
+                year: Some(2026),
+                is_stem: true,
+                domain: Some("physics".into()),
+                author: Some("Clara Vance".into()),
+                title: Some("Observatory Corpus".into()),
+            };
+
+            let chunk_size = MIN_NEURAL_CHUNK_BYTES; // 1 KiB -> 3 chunks
+            let stream = compress_chunked(&reloaded, &payload, chunk_size, Some(&meta), true).unwrap();
+            assert_eq!(&stream[0..4], RNS2_MAGIC);
+
+            let hdr = inspect_rns2_header(&stream).unwrap();
+            assert!(hdr.chunks.len() >= 3);
+
+            // Full lockstep batched decode
+            let restored = decompress_chunked(&reloaded, &stream, None, Some(payload.len())).unwrap();
+            assert_eq!(restored, payload);
+
+            // Exact bit-identity between `batch = 1` and lockstep decode
+            let restored_b1 = decompress_rns2_with_batch_size(
+                reloaded.as_v2().unwrap(),
+                &stream,
+                None,
+                Some(payload.len()),
+                1,
+            )
+            .unwrap();
+            assert_eq!(restored_b1, payload);
+
+            // Random-access single chunk decode (chunk #2)
+            let c2 = decompress_single_chunk(&reloaded, &stream, 2, None).unwrap();
+            assert_eq!(c2, &payload[2 * chunk_size..(3 * chunk_size).min(payload.len())]);
+
+            // External zero-overhead prompt mode (`embed_prompt = false`)
+            let ext_stream =
+                compress_chunked(&reloaded, &payload, chunk_size, Some(&meta), false).unwrap();
+            assert!(ext_stream.len() < stream.len());
+            let restored_ext =
+                decompress_chunked(&reloaded, &ext_stream, Some(&meta), Some(payload.len()))
+                    .unwrap();
+            assert_eq!(restored_ext, payload);
+
+            // 2. Test 18 chunks (> DEFAULT_LOCKSTEP_BATCH_SIZE=16) with heterogeneous per-chunk prompts!
+            let meta_a = ConditioningMetadata {
+                language: Some("en".into()),
+                year: Some(1962),
+                is_stem: false,
+                domain: Some("prose".into()),
+                author: Some("Author A".into()),
+                title: Some("Book Alpha".into()),
+            };
+            let meta_b = ConditioningMetadata {
+                language: Some("ja".into()),
+                year: Some(2025),
+                is_stem: true,
+                domain: Some("math".into()),
+                author: Some("Author B".into()),
+                title: Some("Book Beta".into()),
+            };
+            let owned_chunks: Vec<Vec<u8>> = (0..18)
+                .map(|i| {
+                    let mut v = format!("Item {i}: observatory 日本語 Привет العربية ").into_bytes();
+                    v.extend_from_slice(&[0x00, 0xFF, 0xFE, 0x80, (i as u8).wrapping_mul(17)]);
+                    v
+                })
+                .collect();
+            let multi_chunks: Vec<(&[u8], Option<&ConditioningMetadata>)> = owned_chunks
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let m = match i % 3 {
+                        0 => Some(&meta_a),
+                        1 => Some(&meta_b),
+                        _ => None,
+                    };
+                    (c.as_slice(), m)
+                })
+                .collect();
+            let expected_multi: Vec<u8> = owned_chunks.concat();
+            let multi_stream = compress_rns2_chunks_with_prompts(
+                reloaded.as_v2().unwrap(),
+                &multi_chunks,
+                true,
+            )
+            .unwrap();
+            let multi_hdr = inspect_rns2_header(&multi_stream).unwrap();
+            assert_eq!(multi_hdr.chunks.len(), 18);
+            assert_ne!(multi_hdr.flags & RNS2_FLAG_PER_CHUNK_PROMPTS, 0);
+            let multi_restored =
+                decompress_chunked(&reloaded, &multi_stream, None, Some(expected_multi.len()))
+                    .unwrap();
+            assert_eq!(multi_restored, expected_multi);
+            let multi_b1 = decompress_rns2_with_batch_size(
+                reloaded.as_v2().unwrap(),
+                &multi_stream,
+                None,
+                Some(expected_multi.len()),
+                1,
+            )
+            .unwrap();
+            assert_eq!(multi_b1, expected_multi);
+
+            // 3. Empty & 1-byte edge cases (including single NUL byte `0x00` and `0xFF`)
+            for edge in [b"".as_slice(), b"\x00", b"\xff"] {
+                let enc_e = compress_chunked(&reloaded, edge, chunk_size, Some(&meta), true).unwrap();
+                let dec_e = decompress_chunked(&reloaded, &enc_e, None, Some(edge.len())).unwrap();
+                assert_eq!(dec_e, edge);
+            }
+
+            // 4. Single bit-flip in RNS2 payload must be rejected strictly (or never silently match)
+            let mut tampered = stream.clone();
+            let flip_pos = hdr.chunks[1].payload_offset + (hdr.chunks[1].compressed_len as usize / 2);
+            tampered[flip_pos] ^= 0x01;
+            match decompress_chunked(&reloaded, &tampered, None, Some(payload.len())) {
+                Err(_) => {}
+                Ok(corrupted) => assert_ne!(corrupted, payload),
+            }
+        }
     }
 }
