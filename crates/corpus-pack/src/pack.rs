@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use archive_schema::{CompressionFlag, MultiHasher};
 use canonical_ir::{
-    apply_edition_delta, cluster_work_families, compute_edition_delta, decode_edition_delta,
-    decode_rbook, encode_edition_delta, encode_rbook, CanonicalBook, WorkFingerprint,
+    apply_edition_delta, cluster_work_families_with_fingerprints, compute_edition_delta,
+    decode_edition_delta, decode_rbook, encode_edition_delta, encode_rbook, CanonicalBook,
+    WorkFingerprint,
 };
 use container_index::rpk::{
     RPF_DIR_ENTRY_LEN, RPK_ENTRY_KIND_EDITION_DELTA, RPK_ENTRY_KIND_FULL_RBK,
@@ -20,7 +21,7 @@ use container_index::rpk::{
 use container_index::{
     decode_rpk_frame_entry_with_custom_codec, read_rpk_dictionary, scan_rpk, RpfFrameHeader,
     RpkBookEntry, RpkDecodedEntry, RpkError, RpkFooterIndex, RpkFrameMeta, RpkHeader,
-    RpkPackStats, RpkTrailer, RPF_HEADER_LEN, RPK_HEADER_LEN, RPK_TRAILER_LEN,
+    RpkPackStats, RpkTrailer, RPF_HEADER_LEN, RPK_HEADER_LEN,
 };
 use neural_codec::{
     compress_chunked, decompress_chunked, ConditioningMetadata, RnlmModel,
@@ -146,6 +147,7 @@ struct PendingFrameEntry {
     base_entry_idx: u16,
     base_edition_id: Option<String>,
     payload: Vec<u8>,
+    is_backfilled: bool,
 }
 
 /// Builds a piece-aligned seekable solid `.rpk` file on disk from a collection of [`CanonicalBook`]s.
@@ -196,13 +198,14 @@ pub fn build_rpk_bytes(
         }
     }
 
-    // 2. Cluster work families (combining explicit `work_cluster_id` + MinHash/SimHash near-duplicates)
+    // 2. Compute deterministic fingerprints once and cluster work families
+    let fps: Vec<WorkFingerprint> = books.iter().map(WorkFingerprint::from_book).collect();
     let mut family_by_idx: Vec<String> = books.iter().map(|b| b.work_cluster_id.clone()).collect();
     let mut is_base_by_idx: Vec<bool> = vec![true; books.len()];
 
     if opts.enable_edition_deltas {
-        // First link by MinHash/SimHash content similarity
-        let content_clusters = cluster_work_families(&books);
+        // First link by MinHash/SimHash content similarity reusing precomputed fingerprints
+        let content_clusters = cluster_work_families_with_fingerprints(&books, &fps);
         for cluster in content_clusters {
             let fam_key = books[cluster.base_index].work_cluster_id.clone();
             family_by_idx[cluster.base_index] = fam_key.clone();
@@ -224,7 +227,7 @@ pub fn build_rpk_bytes(
                     .provenance
                     .overall_confidence
                     .cmp(&books[a].provenance.overall_confidence)
-                    .then_with(|| books[b].word_count().cmp(&books[a].word_count()))
+                    .then_with(|| fps[b].word_count.cmp(&fps[a].word_count))
                     .then_with(|| books[a].edition_id.cmp(&books[b].edition_id))
             });
             is_base_by_idx[members[0]] = true;
@@ -243,7 +246,7 @@ pub fn build_rpk_bytes(
         let mut mh = MultiHasher::new();
         mh.update(&rbk_bytes);
         let digests = mh.finalize();
-        let fp = WorkFingerprint::from_book(&book);
+        let simhash = fps[idx].simhash;
 
         let mut edition_id_raw = [0u8; 32];
         if let Ok(decoded_id) = hex::decode(&book.edition_id) {
@@ -284,7 +287,7 @@ pub fn build_rpk_bytes(
             rbk_sha256: digests.sha256_hex(),
             rbk_md5: digests.md5_hex(),
             rbk_bt2_merkle_root: digests.bt2_merkle_root_hex(),
-            simhash: fp.simhash,
+            simhash,
             effective_family: family_by_idx[idx].clone(),
             is_family_base: is_base_by_idx[idx],
             sort_lang,
@@ -423,7 +426,18 @@ pub fn build_rpk_bytes(
         ..Default::default()
     };
 
-    // Precompute contiguous work-family run lengths so multi-edition families aren't split unnecessarily
+    // Precompute contiguous work-family run lengths and total family counts so multi-edition
+    // families are never split or reordered by lookahead backfill.
+    let mut family_total_count: HashMap<&str, usize> = HashMap::with_capacity(prepared.len());
+    for p in &prepared {
+        *family_total_count
+            .entry(p.effective_family.as_str())
+            .or_insert(0) += 1;
+    }
+    let is_standalone: Vec<bool> = prepared
+        .iter()
+        .map(|p| family_total_count.get(p.effective_family.as_str()).copied().unwrap_or(1) == 1)
+        .collect();
     let mut family_run_len = vec![1usize; prepared.len()];
     for i in (0..prepared.len()).rev() {
         if i + 1 < prepared.len() && prepared[i].effective_family == prepared[i + 1].effective_family
@@ -432,23 +446,228 @@ pub fn build_rpk_bytes(
         }
     }
 
+    // Reusable Zstd level-1 compressor for fast frame-fit probing plus an optional exact-level
+    // tie-breaker for borderline candidates (`budget < l1_wire <= 1.25 * budget`).
+    let mut probe_compressor: zstd::bulk::Compressor<'_> = match trained_dict.as_ref() {
+        Some(d) if external_neural.is_none() => zstd::bulk::Compressor::with_dictionary(1, &d.bytes)?,
+        _ => zstd::bulk::Compressor::new(1)?,
+    };
+    let exact_level = opts.zstd_level.clamp(1, 19);
+    let mut exact_compressor: Option<zstd::bulk::Compressor<'_>> =
+        if external_neural.is_none() && exact_level > 1 {
+            Some(match trained_dict.as_ref() {
+                Some(d) => zstd::bulk::Compressor::with_dictionary(exact_level, &d.bytes)?,
+                None => zstd::bulk::Compressor::new(exact_level)?,
+            })
+        } else {
+            None
+        };
+
+    let probe_frame_fit = |raw_solid: &[u8],
+                           budget: usize,
+                           probe_compressor: &mut zstd::bulk::Compressor<'_>,
+                           exact_compressor: &mut Option<zstd::bulk::Compressor<'_>>|
+     -> Result<(bool, usize), CorpusPackError> {
+        let l1_wire = RPF_HEADER_LEN + probe_compressor.compress(raw_solid)?.len();
+        if l1_wire <= budget {
+            return Ok((true, l1_wire));
+        }
+        if l1_wire > budget.saturating_add(budget / 4) {
+            return Ok((false, l1_wire));
+        }
+        if let Some(ref mut ec) = exact_compressor {
+            let exact_wire = RPF_HEADER_LEN + ec.compress(raw_solid)?.len();
+            return Ok((exact_wire <= budget, exact_wire));
+        }
+        Ok((false, l1_wire))
+    };
+
+    let estimate_cur_wire = |prepared: &[PreparedBook],
+                             cur_entries: &[PendingFrameEntry],
+                             probe_compressor: &mut zstd::bulk::Compressor<'_>,
+                             exact_compressor: &mut Option<zstd::bulk::Compressor<'_>>,
+                             target_frame_bytes: usize|
+     -> Result<usize, CorpusPackError> {
+        let cur_tuples: Vec<(u8, u16, usize, &[u8])> = cur_entries
+            .iter()
+            .map(|e| (e.entry_kind, e.base_entry_idx, e.book_idx, e.payload.as_slice()))
+            .collect();
+        let raw = assemble_solid_block(prepared, &cur_tuples);
+        let l1_wire = RPF_HEADER_LEN + probe_compressor.compress(&raw)?.len();
+        if l1_wire > target_frame_bytes {
+            if let Some(ref mut ec) = exact_compressor {
+                return Ok(RPF_HEADER_LEN + ec.compress(&raw)?.len());
+            }
+        }
+        Ok(l1_wire)
+    };
+
+    let compute_effective_target = |wire_len: usize| -> usize {
+        if opts.piece_length > 0 && wire_len > target_frame_bytes {
+            let pl = opts.piece_length as usize;
+            wire_len.div_ceil(pl).saturating_mul(pl)
+        } else {
+            target_frame_bytes
+        }
+    };
+
+    const LOOKAHEAD_WINDOW: usize = 64;
+    const MAX_BACKFILL_PROBES_PER_GAP: usize = 16;
+    const MIN_BACKFILL_GAP_BYTES: usize = 4_096;
+
     let mut cur_entries: Vec<PendingFrameEntry> = Vec::new();
     // `(entry_idx_in_frame, prepared_book_idx)` for every FullRbk currently inside `cur_entries`
     let mut cur_frame_fulls: Vec<(u16, usize)> = Vec::new();
+    let mut cur_est_wire_len = 0usize;
+    let mut packed = vec![false; prepared.len()];
+    let mut cursor = 0usize;
 
-    for book_idx in 0..prepared.len() {
+    let try_backfill = |prepared: &[PreparedBook],
+                        packed: &mut [bool],
+                        is_standalone: &[bool],
+                        cur_entries: &mut Vec<PendingFrameEntry>,
+                        probe_compressor: &mut zstd::bulk::Compressor<'_>,
+                        exact_compressor: &mut Option<zstd::bulk::Compressor<'_>>,
+                        cur_est_wire_len: &mut usize,
+                        start_idx: usize,
+                        max_books: usize,
+                        effective_target: usize|
+     -> Result<(), CorpusPackError> {
+        if cur_entries.is_empty() || cur_entries.len() >= max_books {
+            return Ok(());
+        }
+        let bucket_lang = prepared[cur_entries[0].book_idx].sort_lang.as_str();
+        let bucket_domain = prepared[cur_entries[0].book_idx].sort_domain.as_str();
+
+        while cur_entries.len() < max_books {
+            let remaining_gap = effective_target.saturating_sub(*cur_est_wire_len);
+            if remaining_gap <= MIN_BACKFILL_GAP_BYTES {
+                break;
+            }
+            let max_raw_estimate = remaining_gap.saturating_mul(8);
+            let mut candidates: Vec<(usize, usize)> = Vec::new();
+            let mut scanned = 0usize;
+            for j in (start_idx + 1)..prepared.len() {
+                // Strictly remain inside the same (lang, domain) locality bucket.
+                if prepared[j].sort_lang != bucket_lang || prepared[j].sort_domain != bucket_domain {
+                    break;
+                }
+                if packed[j] {
+                    continue;
+                }
+                scanned += 1;
+                if scanned > LOOKAHEAD_WINDOW {
+                    break;
+                }
+                if !is_standalone[j] {
+                    continue;
+                }
+                let raw_len = prepared[j].rbk_bytes.len();
+                if raw_len <= max_raw_estimate {
+                    candidates.push((raw_len, j));
+                }
+            }
+            if candidates.is_empty() {
+                break;
+            }
+            // Prefer larger standalone books that plausibly fit to minimize alignment padding quickly.
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+            let mut backfilled_one = false;
+            for (_, cand_idx) in candidates.into_iter().take(MAX_BACKFILL_PROBES_PER_GAP) {
+                let mut probe = Vec::with_capacity(cur_entries.len() + 1);
+                for e in cur_entries.iter() {
+                    probe.push((e.entry_kind, e.base_entry_idx, e.book_idx, e.payload.as_slice()));
+                }
+                probe.push((
+                    RPK_ENTRY_KIND_FULL_RBK,
+                    u16::MAX,
+                    cand_idx,
+                    prepared[cand_idx].rbk_bytes.as_slice(),
+                ));
+                let raw_solid = assemble_solid_block(prepared, &probe);
+                let (fits, est_wire) = probe_frame_fit(
+                    &raw_solid,
+                    effective_target,
+                    probe_compressor,
+                    exact_compressor,
+                )?;
+                if fits {
+                    cur_entries.push(PendingFrameEntry {
+                        book_idx: cand_idx,
+                        entry_kind: RPK_ENTRY_KIND_FULL_RBK,
+                        base_entry_idx: u16::MAX,
+                        base_edition_id: None,
+                        payload: prepared[cand_idx].rbk_bytes.clone(),
+                        is_backfilled: true,
+                    });
+                    packed[cand_idx] = true;
+                    *cur_est_wire_len = est_wire;
+                    backfilled_one = true;
+                    break;
+                }
+            }
+            if !backfilled_one {
+                break;
+            }
+        }
+        Ok(())
+    };
+
+    while cursor < prepared.len() {
+        if packed[cursor] {
+            cursor += 1;
+            continue;
+        }
+        let book_idx = cursor;
+
         // Family-aware flush: if starting a new multi-edition family that fits in one frame
-        // but would be split by remaining slots in the current frame, flush cleanly first.
-        let is_start_of_family = book_idx == 0
-            || prepared[book_idx].effective_family != prepared[book_idx - 1].effective_family;
+        // but would be split by remaining slots in the current frame, backfill same-bucket gaps
+        // and flush cleanly first.
+        let is_start_of_family = cur_entries
+            .last()
+            .map(|e| prepared[e.book_idx].effective_family != prepared[book_idx].effective_family)
+            .unwrap_or(true);
         let run_len = family_run_len[book_idx];
+        let same_bucket_as_frame = cur_entries
+            .first()
+            .map(|e| {
+                prepared[e.book_idx].sort_lang == prepared[book_idx].sort_lang
+                    && prepared[e.book_idx].sort_domain == prepared[book_idx].sort_domain
+            })
+            .unwrap_or(false);
+
         if !cur_entries.is_empty()
             && is_start_of_family
             && run_len > 1
             && run_len <= opts.max_books_per_frame
             && cur_entries.len() + run_len > opts.max_books_per_frame
         {
-            flush_solid_frame(
+            if cur_est_wire_len == 0 {
+                cur_est_wire_len = estimate_cur_wire(
+                    &prepared,
+                    &cur_entries,
+                    &mut probe_compressor,
+                    &mut exact_compressor,
+                    target_frame_bytes,
+                )?;
+            }
+            let effective_target = compute_effective_target(cur_est_wire_len);
+            if same_bucket_as_frame {
+                try_backfill(
+                    &prepared,
+                    &mut packed,
+                    &is_standalone,
+                    &mut cur_entries,
+                    &mut probe_compressor,
+                    &mut exact_compressor,
+                    &mut cur_est_wire_len,
+                    book_idx,
+                    opts.max_books_per_frame,
+                    effective_target,
+                )?;
+            }
+            let popped = flush_solid_frame(
                 &mut out,
                 &prepared,
                 &mut cur_entries,
@@ -456,10 +675,16 @@ pub fn build_rpk_bytes(
                 trained_dict.as_ref(),
                 external_neural,
                 opts.zstd_level,
+                effective_target,
                 &mut frames_meta,
                 &mut books_index,
                 &mut stats,
             )?;
+            for idx in popped {
+                packed[idx] = false;
+                cursor = cursor.min(idx);
+            }
+            cur_est_wire_len = 0;
             if opts.piece_length > 0 {
                 total_alignment_pad_bytes += pad_to_piece_boundary(&mut out, opts.piece_length);
             }
@@ -473,8 +698,18 @@ pub fn build_rpk_bytes(
         )?;
 
         if !cur_entries.is_empty() {
+            if cur_est_wire_len == 0 {
+                cur_est_wire_len = estimate_cur_wire(
+                    &prepared,
+                    &cur_entries,
+                    &mut probe_compressor,
+                    &mut exact_compressor,
+                    target_frame_bytes,
+                )?;
+            }
+            let effective_target = compute_effective_target(cur_est_wire_len);
             let over_count = cur_entries.len() >= opts.max_books_per_frame;
-            let over_piece_budget = if !over_count {
+            let (fits_budget, probe_wire_len) = if !over_count {
                 let mut probe = Vec::with_capacity(cur_entries.len() + 1);
                 for e in &cur_entries {
                     probe.push((
@@ -491,20 +726,32 @@ pub fn build_rpk_bytes(
                     candidate.payload.as_slice(),
                 ));
                 let raw_solid = assemble_solid_block(&prepared, &probe);
-                // For Stage B NeuralAns, use a conservative microsecond Zstd-level-1 upper-bound
-                // probe so we run neural encoding strictly ONCE per finalized solid frame!
-                let est_len = if external_neural.is_some() {
-                    zstd::bulk::compress(&raw_solid, 1)?.len()
-                } else {
-                    compress_solid_block(&raw_solid, trained_dict.as_ref(), opts.zstd_level)?.1
-                };
-                RPF_HEADER_LEN + est_len > target_frame_bytes
+                probe_frame_fit(
+                    &raw_solid,
+                    effective_target,
+                    &mut probe_compressor,
+                    &mut exact_compressor,
+                )?
             } else {
-                true
+                (false, cur_est_wire_len)
             };
 
-            if over_count || over_piece_budget {
-                flush_solid_frame(
+            if over_count || !fits_budget {
+                if !over_count && is_start_of_family && same_bucket_as_frame {
+                    try_backfill(
+                        &prepared,
+                        &mut packed,
+                        &is_standalone,
+                        &mut cur_entries,
+                        &mut probe_compressor,
+                        &mut exact_compressor,
+                        &mut cur_est_wire_len,
+                        book_idx,
+                        opts.max_books_per_frame,
+                        effective_target,
+                    )?;
+                }
+                let popped = flush_solid_frame(
                     &mut out,
                     &prepared,
                     &mut cur_entries,
@@ -512,18 +759,27 @@ pub fn build_rpk_bytes(
                     trained_dict.as_ref(),
                     external_neural,
                     opts.zstd_level,
+                    effective_target,
                     &mut frames_meta,
                     &mut books_index,
                     &mut stats,
                 )?;
+                for idx in popped {
+                    packed[idx] = false;
+                    cursor = cursor.min(idx);
+                }
+                cur_est_wire_len = 0;
                 if opts.piece_length > 0 {
                     total_alignment_pad_bytes += pad_to_piece_boundary(&mut out, opts.piece_length);
                 }
+            } else {
+                cur_est_wire_len = probe_wire_len;
             }
         }
 
         // Recompute candidate if we just started a fresh frame so it becomes a self-contained FullRbk base
         let final_entry = if cur_entries.is_empty() {
+            cur_est_wire_len = 0;
             build_candidate_entry(
                 &prepared,
                 book_idx,
@@ -538,10 +794,12 @@ pub fn build_rpk_bytes(
             cur_frame_fulls.push((entry_idx, book_idx));
         }
         cur_entries.push(final_entry);
+        packed[book_idx] = true;
+        cursor += 1;
     }
 
     if !cur_entries.is_empty() {
-        flush_solid_frame(
+        let mut spilled = flush_solid_frame(
             &mut out,
             &prepared,
             &mut cur_entries,
@@ -549,15 +807,48 @@ pub fn build_rpk_bytes(
             trained_dict.as_ref(),
             external_neural,
             opts.zstd_level,
+            target_frame_bytes,
             &mut frames_meta,
             &mut books_index,
             &mut stats,
         )?;
+        // Any popped backfilled entries get flushed in follow-up frame(s) so zero books are dropped.
+        while !spilled.is_empty() {
+            if opts.piece_length > 0 {
+                total_alignment_pad_bytes += pad_to_piece_boundary(&mut out, opts.piece_length);
+            }
+            for idx in spilled.drain(..) {
+                cur_entries.push(PendingFrameEntry {
+                    book_idx: idx,
+                    entry_kind: RPK_ENTRY_KIND_FULL_RBK,
+                    base_entry_idx: u16::MAX,
+                    base_edition_id: None,
+                    payload: prepared[idx].rbk_bytes.clone(),
+                    is_backfilled: false,
+                });
+            }
+            spilled = flush_solid_frame(
+                &mut out,
+                &prepared,
+                &mut cur_entries,
+                &mut cur_frame_fulls,
+                trained_dict.as_ref(),
+                external_neural,
+                opts.zstd_level,
+                target_frame_bytes,
+                &mut frames_meta,
+                &mut books_index,
+                &mut stats,
+            )?;
+        }
     }
 
-    // 7. Write compact Zstd-compressed Footer Index + fixed 48-byte EOF trailer
+    // 7. Write compact Zstd-compressed Footer Index (single pass) + fixed 48-byte EOF trailer.
+    //    `final_rpk_bytes` is stored as 0 inside the JSON payload and derived from the trailer
+    //    bounds on read by `scan_rpk`, avoiding a second full footer JSON compression pass.
     stats.frame_count = frames_meta.len() as u32;
     stats.total_alignment_pad_bytes = total_alignment_pad_bytes;
+    stats.final_rpk_bytes = 0;
 
     let footer_offset = out.len() as u64;
     let mut footer_index = RpkFooterIndex {
@@ -570,22 +861,12 @@ pub fn build_rpk_bytes(
         dict_len,
         frames: frames_meta,
         books: books_index,
-        stats: stats.clone(),
+        stats,
     };
-
-    // Estimate final_rpk_bytes after encoding footer + 48-byte trailer
-    let pre_json = serde_json::to_vec(&footer_index)?;
-    let pre_comp = zstd::bulk::compress(&pre_json, opts.zstd_level.clamp(1, 19))?;
-    footer_index.stats.final_rpk_bytes =
-        footer_offset + pre_comp.len() as u64 + RPK_TRAILER_LEN as u64;
 
     let footer_json = serde_json::to_vec(&footer_index)?;
     let footer_crc32 = crc32fast::hash(&footer_json);
     let footer_compressed = zstd::bulk::compress(&footer_json, opts.zstd_level.clamp(1, 19))?;
-    // Update exact final_rpk_bytes in returned report
-    footer_index.stats.final_rpk_bytes =
-        footer_offset + footer_compressed.len() as u64 + RPK_TRAILER_LEN as u64;
-
     out.extend_from_slice(&footer_compressed);
 
     let trailer = RpkTrailer {
@@ -599,6 +880,7 @@ pub fn build_rpk_bytes(
         flags,
     };
     out.extend_from_slice(&trailer.encode());
+    footer_index.stats.final_rpk_bytes = out.len() as u64;
 
     debug!(
         shard = %opts.shard_name,
@@ -656,6 +938,7 @@ fn build_candidate_entry(
                             base_entry_idx,
                             base_edition_id: Some(base_prep.book.edition_id.clone()),
                             payload: delta_bytes,
+                            is_backfilled: false,
                         });
                     }
                 }
@@ -672,9 +955,13 @@ fn build_candidate_entry(
         base_entry_idx: u16::MAX,
         base_edition_id: None,
         payload: target.rbk_bytes.clone(),
+        is_backfilled: false,
     })
 }
 
+/// Flushes `cur_entries` as one compressed `RPF1` solid frame, rolling back trailing backfilled
+/// entries if the final compressed wire length exceeds `target_frame_bytes`. Returns any popped
+/// `book_idx` values so the caller can repack them in a subsequent frame.
 #[allow(clippy::too_many_arguments)]
 fn flush_solid_frame(
     out: &mut Vec<u8>,
@@ -684,46 +971,66 @@ fn flush_solid_frame(
     dict: Option<&TrainedDictionary>,
     neural: Option<&ExternalNeuralCodec>,
     zstd_level: i32,
+    target_frame_bytes: usize,
     frames_meta: &mut Vec<RpkFrameMeta>,
     books_index: &mut Vec<RpkBookEntry>,
     stats: &mut RpkPackStats,
-) -> Result<(), CorpusPackError> {
-    let checked_entries: Vec<PendingFrameEntry> = std::mem::take(cur_entries);
+) -> Result<Vec<usize>, CorpusPackError> {
+    let mut checked_entries: Vec<PendingFrameEntry> = std::mem::take(cur_entries);
+    let mut popped_backfilled: Vec<usize> = Vec::new();
 
-    let tuples: Vec<(u8, u16, usize, &[u8])> = checked_entries
-        .iter()
-        .map(|e| {
-            (
-                e.entry_kind,
-                e.base_entry_idx,
-                e.book_idx,
-                e.payload.as_slice(),
-            )
-        })
-        .collect();
-    let solid_block = assemble_solid_block(prepared, &tuples);
-    let uncompressed_crc32 = crc32fast::hash(&solid_block);
+    let (solid_block, uncompressed_crc32, compressed, compression_flag, dict_sha256) = loop {
+        let tuples: Vec<(u8, u16, usize, &[u8])> = checked_entries
+            .iter()
+            .map(|e| {
+                (
+                    e.entry_kind,
+                    e.base_entry_idx,
+                    e.book_idx,
+                    e.payload.as_slice(),
+                )
+            })
+            .collect();
+        let solid_block = assemble_solid_block(prepared, &tuples);
+        let uncompressed_crc32 = crc32fast::hash(&solid_block);
 
-    let (compressed, compression_flag, dict_sha256) = if let Some(nc) = neural {
-        // Extract conditioning prompt from the frame's primary locality-sorted book metadata
-        let cond_meta = ConditioningMetadata::from_canonical_book(
-            &prepared[checked_entries[0].book_idx].book,
-        );
-        let c = compress_chunked(
-            &nc.model,
-            &solid_block,
-            nc.chunk_size,
-            Some(&cond_meta),
-            true,
-        )?;
-        (c, CompressionFlag::NeuralAns, nc.model.sha256)
-    } else {
-        let (c, _) = compress_solid_block(&solid_block, dict, zstd_level)?;
-        let (flag, sha) = match dict {
-            Some(d) => (CompressionFlag::ZstdDict, d.sha256),
-            None => (CompressionFlag::ZipZstd, [0u8; 32]),
+        let (compressed, compression_flag, dict_sha256) = if let Some(nc) = neural {
+            let cond_meta = ConditioningMetadata::from_canonical_book(
+                &prepared[checked_entries[0].book_idx].book,
+            );
+            let c = compress_chunked(
+                &nc.model,
+                &solid_block,
+                nc.chunk_size,
+                Some(&cond_meta),
+                true,
+            )?;
+            (c, CompressionFlag::NeuralAns, nc.model.sha256)
+        } else {
+            let (c, _) = compress_solid_block(&solid_block, dict, zstd_level)?;
+            let (flag, sha) = match dict {
+                Some(d) => (CompressionFlag::ZstdDict, d.sha256),
+                None => (CompressionFlag::ZipZstd, [0u8; 32]),
+            };
+            (c, flag, sha)
         };
-        (c, flag, sha)
+
+        let wire_len = RPF_HEADER_LEN + compressed.len();
+        if wire_len > target_frame_bytes
+            && checked_entries.len() > 1
+            && checked_entries.last().is_some_and(|e| e.is_backfilled)
+        {
+            let popped = checked_entries.pop().unwrap();
+            popped_backfilled.push(popped.book_idx);
+            continue;
+        }
+        break (
+            solid_block,
+            uncompressed_crc32,
+            compressed,
+            compression_flag,
+            dict_sha256,
+        );
     };
 
     let frame_index = frames_meta.len() as u32;
@@ -788,7 +1095,7 @@ fn flush_solid_frame(
     }
 
     cur_frame_fulls.clear();
-    Ok(())
+    Ok(popped_backfilled)
 }
 
 fn assemble_solid_block(

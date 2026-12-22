@@ -369,12 +369,16 @@ pub fn scan_rpk<R: Read + Seek>(reader: &mut R) -> Result<(RpkTrailer, RpkFooter
         });
     }
 
-    let index: RpkFooterIndex = serde_json::from_slice(&raw_footer)?;
+    let mut index: RpkFooterIndex = serde_json::from_slice(&raw_footer)?;
     if index.schema_version != RPK_SCHEMA_VERSION {
         return Err(RpkError::InvalidFormat(format!(
             "unsupported .rpk index version {}",
             index.schema_version
         )));
+    }
+    if index.stats.final_rpk_bytes == 0 {
+        index.stats.final_rpk_bytes =
+            trailer.footer_offset + trailer.footer_len + RPK_TRAILER_LEN as u64;
     }
     Ok((trailer, index))
 }

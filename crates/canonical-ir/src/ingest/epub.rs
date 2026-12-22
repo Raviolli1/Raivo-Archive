@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 use crate::error::CanonicalError;
 use crate::ingest::{
     build_extracted_asset, collapse_whitespace, compute_source_provenance, decode_xml_entities,
-    normalize_rel_path, read_zip_entry_map, resolve_rel_href, sniff_asset_mime,
+    normalize_rel_path, percent_decode_path, read_zip_entry_map, resolve_rel_href,
+    sniff_asset_mime,
 };
 use crate::model::{
     AssetKind, AssetRef, Block, BookMetadata, CanonicalBook, CanonicalChapter, ExtractedAsset,
@@ -25,14 +26,17 @@ pub fn ingest_epub_bytes(
 ) -> Result<IngestedCanonicalBook, CanonicalError> {
     let provenance = compute_source_provenance(bytes, "epub");
     let entries = read_zip_entry_map(bytes)?;
+    let lower_entry_keys: HashMap<String, String> = entries
+        .keys()
+        .map(|k| (k.to_ascii_lowercase(), k.clone()))
+        .collect();
     let mut warnings = Vec::new();
 
     // 1. Locate OPF package document
-    let opf_path = entries
-        .get("META-INF/container.xml")
+    let opf_path = lookup_zip_entry(&entries, &lower_entry_keys, "META-INF/container.xml")
         .and_then(|b| std::str::from_utf8(b).ok())
         .and_then(|xml| extract_xml_attr(xml, "rootfile", "full-path"))
-        .map(|p| normalize_rel_path(&p))
+        .map(|p| normalize_rel_path(&percent_decode_path(&decode_xml_entities(&p))))
         .or_else(|| {
             entries
                 .keys()
@@ -41,12 +45,11 @@ pub fn ingest_epub_bytes(
         })
         .ok_or_else(|| CanonicalError::Ingest("could not locate OPF package in EPUB".into()))?;
 
-    let opf_xml = entries
-        .get(&opf_path)
+    let opf_xml = lookup_zip_entry(&entries, &lower_entry_keys, &opf_path)
         .and_then(|b| std::str::from_utf8(b).ok())
         .ok_or_else(|| CanonicalError::Ingest(format!("OPF '{opf_path}' missing or non-UTF-8")))?;
 
-    // 2. Parse Dublin Core metadata
+    // 2. Parse Dublin Core metadata + EPUB 2 cover `<meta name="cover" content="id"/>`
     let title = extract_xml_tag_text(opf_xml, "dc:title")
         .or_else(|| extract_xml_tag_text(opf_xml, "title"))
         .map(|s| decode_xml_entities(s.trim()))
@@ -76,6 +79,7 @@ pub fn ingest_epub_bytes(
         .map(|s| decode_xml_entities(s.trim()))
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
+    let epub2_cover_id = extract_epub2_cover_id(opf_xml);
 
     // 3. Parse OPF manifest items & extract Tier 2 media/font assets (deduplicated by SHA-256)
     let manifest_items = parse_opf_manifest(opf_xml, &opf_path);
@@ -85,28 +89,29 @@ pub fn ingest_epub_bytes(
 
     for item in manifest_items.values() {
         let mime_low = item.media_type.to_ascii_lowercase();
+        let path_low = item.full_path.to_ascii_lowercase();
         let is_image = mime_low.starts_with("image/");
         let is_font = mime_low.starts_with("font/")
             || mime_low.contains("opentype")
             || mime_low.contains("truetype")
             || mime_low.contains("font-woff")
-            || item.full_path.to_ascii_lowercase().ends_with(".ttf")
-            || item.full_path.to_ascii_lowercase().ends_with(".otf")
-            || item.full_path.to_ascii_lowercase().ends_with(".woff")
-            || item.full_path.to_ascii_lowercase().ends_with(".woff2");
+            || path_low.ends_with(".ttf")
+            || path_low.ends_with(".otf")
+            || path_low.ends_with(".woff")
+            || path_low.ends_with(".woff2");
 
         if !is_image && !is_font {
             continue;
         }
-        let Some(raw) = entries.get(&item.full_path) else {
+        let Some(raw) = lookup_zip_entry(&entries, &lower_entry_keys, &item.full_path) else {
             continue;
         };
         let is_cover = item.properties.contains("cover-image")
+            || epub2_cover_id.as_deref() == Some(item.id.as_str())
             || item.id.to_ascii_lowercase().contains("cover");
         let kind = if is_font {
             AssetKind::FontSubset
-        } else if mime_low == "image/svg+xml" || item.full_path.to_ascii_lowercase().ends_with(".svg")
-        {
+        } else if mime_low == "image/svg+xml" || path_low.ends_with(".svg") {
             AssetKind::VectorDiagram
         } else if is_cover {
             AssetKind::CoverImage
@@ -125,10 +130,11 @@ pub fn ingest_epub_bytes(
             .map(ToOwned::to_owned);
         let asset = build_extracted_asset(raw.clone(), kind, mime, orig_name);
         let sha = asset.meta.sha256.clone();
-        if is_cover && cover_asset_sha256.is_none() {
+        if is_cover && (cover_asset_sha256.is_none() || epub2_cover_id.as_deref() == Some(item.id.as_str()) || item.properties.contains("cover-image")) {
             cover_asset_sha256 = Some(sha.clone());
         }
         asset_by_path.insert(item.full_path.clone(), sha.clone());
+        asset_by_path.insert(path_low, sha.clone());
         // If a standard font token was detected, record the AssetRef without keeping megabytes of redundant font bytes
         if asset.meta.font_family_token.is_some() {
             let mut token_only = asset;
@@ -149,7 +155,7 @@ pub fn ingest_epub_bytes(
         let Some(item) = manifest_items.get(idref) else {
             continue;
         };
-        let Some(raw_html) = entries.get(&item.full_path) else {
+        let Some(raw_html) = lookup_zip_entry(&entries, &lower_entry_keys, &item.full_path) else {
             warnings.push(format!("Missing EPUB spine item '{}'", item.full_path));
             continue;
         };
@@ -237,6 +243,53 @@ struct OpfManifestItem {
     properties: String,
 }
 
+fn lookup_zip_entry<'a>(
+    entries: &'a HashMap<String, Vec<u8>>,
+    lower_keys: &HashMap<String, String>,
+    path: &str,
+) -> Option<&'a Vec<u8>> {
+    if let Some(v) = entries.get(path) {
+        return Some(v);
+    }
+    let decoded = normalize_rel_path(&percent_decode_path(path));
+    if let Some(v) = entries.get(&decoded) {
+        return Some(v);
+    }
+    let key = lower_keys.get(&decoded.to_ascii_lowercase())?;
+    entries.get(key)
+}
+
+fn resolve_asset_sha<'a>(
+    asset_by_path: &'a HashMap<String, String>,
+    base_path: &str,
+    src: &str,
+) -> Option<&'a String> {
+    let decoded = percent_decode_path(&decode_xml_entities(src));
+    let resolved = resolve_rel_href(base_path, &decoded);
+    asset_by_path
+        .get(&resolved)
+        .or_else(|| asset_by_path.get(&resolved.to_ascii_lowercase()))
+}
+
+fn extract_epub2_cover_id(opf_xml: &str) -> Option<String> {
+    let mut rest = opf_xml;
+    while let Some(pos) = find_tag_start(rest, "meta") {
+        rest = &rest[pos..];
+        let Some(end) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..=end];
+        rest = &rest[end + 1..];
+        if let (Some(name), Some(content)) = (extract_attr(tag, "name"), extract_attr(tag, "content"))
+        {
+            if name.eq_ignore_ascii_case("cover") && !content.trim().is_empty() {
+                return Some(decode_xml_entities(content.trim()));
+            }
+        }
+    }
+    None
+}
+
 fn parse_opf_manifest(opf_xml: &str, opf_path: &str) -> HashMap<String, OpfManifestItem> {
     let mut map = HashMap::new();
     let mut rest = opf_xml;
@@ -248,7 +301,8 @@ fn parse_opf_manifest(opf_xml: &str, opf_path: &str) -> HashMap<String, OpfManif
         let tag = &rest[..=end];
         rest = &rest[end + 1..];
         if let (Some(id), Some(href)) = (extract_attr(tag, "id"), extract_attr(tag, "href")) {
-            let full_path = resolve_rel_href(opf_path, &decode_xml_entities(&href));
+            let decoded_href = percent_decode_path(&decode_xml_entities(&href));
+            let full_path = resolve_rel_href(opf_path, &decoded_href);
             let media_type = extract_attr(tag, "media-type").unwrap_or_default();
             let properties = extract_attr(tag, "properties").unwrap_or_default();
             map.insert(
@@ -301,7 +355,7 @@ fn tokenize_html(html: &str) -> Vec<HtmlTok> {
     let mut tokens = Vec::new();
     let mut i = 0usize;
     let bytes = body.as_bytes();
-    let mut skip_tag: Option<String> = None;
+    let mut skip_tag: Option<(String, usize)> = None;
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
@@ -309,6 +363,21 @@ fn tokenize_html(html: &str) -> Vec<HtmlTok> {
             if body[i..].starts_with("<!--") {
                 if let Some(end) = body[i + 4..].find("-->") {
                     i = i + 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            // Preserve XML `<![CDATA[...]]>` text chunks verbatim
+            if body[i..].starts_with("<![CDATA[") {
+                let cdata_start = i + 9;
+                if let Some(end) = body[cdata_start..].find("]]>") {
+                    if skip_tag.is_none() {
+                        let txt = &body[cdata_start..cdata_start + end];
+                        if !txt.is_empty() {
+                            tokens.push(HtmlTok::Text(txt.to_owned()));
+                        }
+                    }
+                    i = cdata_start + end + 3;
                     continue;
                 }
                 break;
@@ -328,9 +397,12 @@ fn tokenize_html(html: &str) -> Vec<HtmlTok> {
                     .next()
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if let Some(ref skipping) = skip_tag {
+                if let Some((ref skipping, ref mut depth)) = skip_tag {
                     if skipping == &name {
-                        skip_tag = None;
+                        *depth = depth.saturating_sub(1);
+                        if *depth == 0 {
+                            skip_tag = None;
+                        }
                     }
                     continue;
                 }
@@ -345,12 +417,15 @@ fn tokenize_html(html: &str) -> Vec<HtmlTok> {
                 None => (clean_tag, ""),
             };
             let name = name_raw.to_ascii_lowercase();
-            if skip_tag.is_some() {
+            if let Some((ref skipping, ref mut depth)) = skip_tag {
+                if !self_closing && skipping == &name {
+                    *depth += 1;
+                }
                 continue;
             }
             if matches!(name.as_str(), "script" | "style" | "head" | "nav" | "noscript") {
                 if !self_closing {
-                    skip_tag = Some(name);
+                    skip_tag = Some((name, 1));
                 }
                 continue;
             }
@@ -380,13 +455,42 @@ fn parse_xhtml_to_blocks(
     asset_by_path: &HashMap<String, String>,
 ) -> (Vec<Block>, BTreeMap<String, Vec<Block>>, Option<String>) {
     let tokens = tokenize_html(html);
-    let mut blocks: Vec<Block> = Vec::new();
     let mut footnotes: BTreeMap<String, Vec<Block>> = BTreeMap::new();
     let mut first_heading: Option<String> = None;
     let mut pos = 0usize;
+    let blocks = parse_block_tokens(
+        &tokens,
+        &mut pos,
+        None,
+        base_path,
+        asset_by_path,
+        &mut footnotes,
+        &mut first_heading,
+    );
+    (blocks, footnotes, first_heading)
+}
 
-    while pos < tokens.len() {
-        match &tokens[pos] {
+#[allow(clippy::too_many_arguments)]
+fn parse_block_tokens(
+    tokens: &[HtmlTok],
+    pos: &mut usize,
+    stop_tag: Option<&str>,
+    base_path: &str,
+    asset_by_path: &HashMap<String, String>,
+    footnotes: &mut BTreeMap<String, Vec<Block>>,
+    first_heading: &mut Option<String>,
+) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+
+    while *pos < tokens.len() {
+        match &tokens[*pos] {
+            HtmlTok::Close { name } => {
+                if stop_tag == Some(name.as_str()) {
+                    *pos += 1;
+                    break;
+                }
+                *pos += 1;
+            }
             HtmlTok::Open {
                 name,
                 attrs,
@@ -398,23 +502,23 @@ fn parse_xhtml_to_blocks(
                         .or_else(|| extract_attr(attrs, "aria-label"))
                         .unwrap_or_default();
                     let mut inner_text = String::new();
-                    if !self_closing {
-                        pos += 1;
-                        while pos < tokens.len() {
-                            match &tokens[pos] {
+                    if !*self_closing {
+                        *pos += 1;
+                        while *pos < tokens.len() {
+                            match &tokens[*pos] {
                                 HtmlTok::Close { name: cn } if cn == name => {
-                                    pos += 1;
+                                    *pos += 1;
                                     break;
                                 }
                                 HtmlTok::Text(t) => {
                                     inner_text.push_str(t);
-                                    pos += 1;
+                                    *pos += 1;
                                 }
-                                _ => pos += 1,
+                                _ => *pos += 1,
                             }
                         }
                     } else {
-                        pos += 1;
+                        *pos += 1;
                     }
                     let final_label = if !label.trim().is_empty() {
                         label.trim().to_owned()
@@ -433,32 +537,48 @@ fn parse_xhtml_to_blocks(
                 }
 
                 // EPUB 3 footnote `<aside epub:type="footnote" id="fn1">...</aside>`
-                if name == "aside" && attrs.to_ascii_lowercase().contains("footnote") {
+                let attrs_low = attrs.to_ascii_lowercase();
+                if name == "aside"
+                    && (attrs_low.contains("footnote")
+                        || attrs_low.contains("endnote")
+                        || attrs_low.contains("rearnote"))
+                {
+                    if *self_closing {
+                        *pos += 1;
+                        continue;
+                    }
                     let fn_id = extract_attr(attrs, "id")
                         .unwrap_or_else(|| format!("fn{}", footnotes.len() + 1));
-                    pos += 1;
-                    let inlines = collect_inlines_until(&tokens, &mut pos, "aside", base_path, asset_by_path);
-                    if !inlines.is_empty() {
-                        footnotes.insert(
-                            fn_id,
-                            vec![Block::Paragraph {
-                                c: inlines,
-                                align: None,
-                            }],
-                        );
+                    *pos += 1;
+                    let mut ignored_heading = None;
+                    let fn_blocks = parse_block_tokens(
+                        tokens,
+                        pos,
+                        Some("aside"),
+                        base_path,
+                        asset_by_path,
+                        footnotes,
+                        &mut ignored_heading,
+                    );
+                    if !fn_blocks.is_empty() {
+                        footnotes.insert(fn_id, fn_blocks);
                     }
                     continue;
                 }
 
                 match name.as_str() {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        if *self_closing {
+                            *pos += 1;
+                            continue;
+                        }
                         let level = name.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
                         let id = extract_attr(attrs, "id");
                         let tag_name = name.clone();
-                        pos += 1;
+                        *pos += 1;
                         let inlines = collect_inlines_until(
-                            &tokens,
-                            &mut pos,
+                            tokens,
+                            pos,
                             &tag_name,
                             base_path,
                             asset_by_path,
@@ -469,7 +589,7 @@ fn parse_xhtml_to_blocks(
                                 crate::model::append_inlines_plain_text(&inlines, &mut txt);
                                 let clean = txt.trim();
                                 if !clean.is_empty() {
-                                    first_heading = Some(clean.to_owned());
+                                    *first_heading = Some(clean.to_owned());
                                 }
                             }
                             blocks.push(Block::Heading {
@@ -480,9 +600,13 @@ fn parse_xhtml_to_blocks(
                         }
                     }
                     "p" => {
-                        pos += 1;
+                        if *self_closing {
+                            *pos += 1;
+                            continue;
+                        }
+                        *pos += 1;
                         let inlines =
-                            collect_inlines_until(&tokens, &mut pos, "p", base_path, asset_by_path);
+                            collect_inlines_until(tokens, pos, "p", base_path, asset_by_path);
                         if !inlines.is_empty() {
                             // Promote single-image paragraph into a semantic Figure block
                             if inlines.len() == 1 {
@@ -503,37 +627,110 @@ fn parse_xhtml_to_blocks(
                         }
                     }
                     "blockquote" => {
-                        pos += 1;
-                        let inlines = collect_inlines_until(
-                            &tokens,
-                            &mut pos,
-                            "blockquote",
+                        if *self_closing {
+                            *pos += 1;
+                            continue;
+                        }
+                        *pos += 1;
+                        let mut ignored_heading = None;
+                        let inner_blocks = parse_block_tokens(
+                            tokens,
+                            pos,
+                            Some("blockquote"),
                             base_path,
                             asset_by_path,
+                            footnotes,
+                            &mut ignored_heading,
                         );
-                        if !inlines.is_empty() {
+                        if !inner_blocks.is_empty() {
                             blocks.push(Block::BlockQuote {
-                                blocks: vec![Block::Paragraph {
-                                    c: inlines,
-                                    align: None,
-                                }],
+                                blocks: inner_blocks,
                             });
                         }
                     }
+                    "figure" => {
+                        if *self_closing {
+                            *pos += 1;
+                            continue;
+                        }
+                        *pos += 1;
+                        let mut fig_sha: Option<(String, String)> = None;
+                        let mut fig_caption: Option<Vec<Inline>> = None;
+                        while *pos < tokens.len() {
+                            match &tokens[*pos] {
+                                HtmlTok::Close { name: cn } if cn == "figure" => {
+                                    *pos += 1;
+                                    break;
+                                }
+                                HtmlTok::Open {
+                                    name: fn_tag,
+                                    self_closing: fn_sc,
+                                    ..
+                                } if fn_tag == "figcaption" => {
+                                    *pos += 1;
+                                    if !*fn_sc {
+                                        let cap = collect_inlines_until(
+                                            tokens,
+                                            pos,
+                                            "figcaption",
+                                            base_path,
+                                            asset_by_path,
+                                        );
+                                        if !cap.is_empty() {
+                                            fig_caption = Some(cap);
+                                        }
+                                    }
+                                }
+                                HtmlTok::Open {
+                                    name: im_tag,
+                                    attrs: im_attrs,
+                                    ..
+                                } if im_tag == "img" || im_tag == "image" => {
+                                    if let Some(src) = extract_attr(im_attrs, "src")
+                                        .or_else(|| extract_attr(im_attrs, "xlink:href"))
+                                        .or_else(|| extract_attr(im_attrs, "href"))
+                                    {
+                                        if let Some(sha) = resolve_asset_sha(asset_by_path, base_path, &src) {
+                                            let alt = extract_attr(im_attrs, "alt")
+                                                .map(|a| decode_xml_entities(&a))
+                                                .unwrap_or_default();
+                                            fig_sha = Some((sha.clone(), alt));
+                                        }
+                                    }
+                                    *pos += 1;
+                                }
+                                _ => *pos += 1,
+                            }
+                        }
+                        if let Some((asset_sha256, alt)) = fig_sha {
+                            blocks.push(Block::Figure {
+                                asset_sha256,
+                                alt,
+                                caption: fig_caption,
+                                width_pct: None,
+                            });
+                        } else if let Some(cap) = fig_caption {
+                            blocks.push(Block::Paragraph { c: cap, align: None });
+                        }
+                    }
                     "pre" => {
-                        pos += 1;
+                        if *self_closing {
+                            *pos += 1;
+                            continue;
+                        }
+                        *pos += 1;
                         let mut code = String::new();
-                        while pos < tokens.len() {
-                            match &tokens[pos] {
+                        while *pos < tokens.len() {
+                            match &tokens[*pos] {
                                 HtmlTok::Close { name: cn } if cn == "pre" => {
-                                    pos += 1;
+                                    *pos += 1;
                                     break;
                                 }
                                 HtmlTok::Text(t) => {
                                     code.push_str(t);
-                                    pos += 1;
+                                    *pos += 1;
                                 }
-                                _ => pos += 1,
+                                _ => *pos += 1,
                             }
                         }
                         if !code.trim().is_empty() {
@@ -544,21 +741,32 @@ fn parse_xhtml_to_blocks(
                         }
                     }
                     "ul" | "ol" => {
+                        if *self_closing {
+                            *pos += 1;
+                            continue;
+                        }
                         let ordered = name == "ol";
                         let list_tag = name.clone();
-                        pos += 1;
+                        *pos += 1;
                         let mut items: Vec<Vec<Block>> = Vec::new();
-                        while pos < tokens.len() {
-                            match &tokens[pos] {
+                        while *pos < tokens.len() {
+                            match &tokens[*pos] {
                                 HtmlTok::Close { name: cn } if cn == &list_tag => {
-                                    pos += 1;
+                                    *pos += 1;
                                     break;
                                 }
-                                HtmlTok::Open { name: on, .. } if on == "li" => {
-                                    pos += 1;
+                                HtmlTok::Open {
+                                    name: on,
+                                    self_closing: li_sc,
+                                    ..
+                                } if on == "li" => {
+                                    *pos += 1;
+                                    if *li_sc {
+                                        continue;
+                                    }
                                     let li_inlines = collect_inlines_until(
-                                        &tokens,
-                                        &mut pos,
+                                        tokens,
+                                        pos,
                                         "li",
                                         base_path,
                                         asset_by_path,
@@ -570,7 +778,7 @@ fn parse_xhtml_to_blocks(
                                         }]);
                                     }
                                 }
-                                _ => pos += 1,
+                                _ => *pos += 1,
                             }
                         }
                         if !items.is_empty() {
@@ -582,43 +790,60 @@ fn parse_xhtml_to_blocks(
                         }
                     }
                     "table" => {
-                        pos += 1;
+                        if *self_closing {
+                            *pos += 1;
+                            continue;
+                        }
+                        *pos += 1;
                         let mut headers: Vec<Vec<Vec<Inline>>> = Vec::new();
                         let mut rows: Vec<Vec<Vec<Inline>>> = Vec::new();
-                        while pos < tokens.len() {
-                            match &tokens[pos] {
+                        while *pos < tokens.len() {
+                            match &tokens[*pos] {
                                 HtmlTok::Close { name: cn } if cn == "table" => {
-                                    pos += 1;
+                                    *pos += 1;
                                     break;
                                 }
-                                HtmlTok::Open { name: on, .. } if on == "tr" => {
-                                    pos += 1;
+                                HtmlTok::Open {
+                                    name: on,
+                                    self_closing: tr_sc,
+                                    ..
+                                } if on == "tr" => {
+                                    *pos += 1;
+                                    if *tr_sc {
+                                        continue;
+                                    }
                                     let mut cells = Vec::new();
                                     let mut is_header_row = false;
-                                    while pos < tokens.len() {
-                                        match &tokens[pos] {
+                                    while *pos < tokens.len() {
+                                        match &tokens[*pos] {
                                             HtmlTok::Close { name: cn } if cn == "tr" => {
-                                                pos += 1;
+                                                *pos += 1;
                                                 break;
                                             }
-                                            HtmlTok::Open { name: cell_tag, .. }
-                                                if cell_tag == "th" || cell_tag == "td" =>
-                                            {
+                                            HtmlTok::Open {
+                                                name: cell_tag,
+                                                self_closing: cell_sc,
+                                                ..
+                                            } if cell_tag == "th" || cell_tag == "td" => {
                                                 if cell_tag == "th" {
                                                     is_header_row = true;
                                                 }
                                                 let ct = cell_tag.clone();
-                                                pos += 1;
+                                                *pos += 1;
+                                                if *cell_sc {
+                                                    cells.push(vec![]);
+                                                    continue;
+                                                }
                                                 let cell_inlines = collect_inlines_until(
-                                                    &tokens,
-                                                    &mut pos,
+                                                    tokens,
+                                                    pos,
                                                     &ct,
                                                     base_path,
                                                     asset_by_path,
                                                 );
                                                 cells.push(cell_inlines);
                                             }
-                                            _ => pos += 1,
+                                            _ => *pos += 1,
                                         }
                                     }
                                     if !cells.is_empty() {
@@ -629,7 +854,7 @@ fn parse_xhtml_to_blocks(
                                         }
                                     }
                                 }
-                                _ => pos += 1,
+                                _ => *pos += 1,
                             }
                         }
                         if !headers.is_empty() || !rows.is_empty() {
@@ -645,8 +870,7 @@ fn parse_xhtml_to_blocks(
                             .or_else(|| extract_attr(attrs, "xlink:href"))
                             .or_else(|| extract_attr(attrs, "href"))
                         {
-                            let resolved = resolve_rel_href(base_path, &decode_xml_entities(&src));
-                            if let Some(sha) = asset_by_path.get(&resolved) {
+                            if let Some(sha) = resolve_asset_sha(asset_by_path, base_path, &src) {
                                 let alt = extract_attr(attrs, "alt")
                                     .map(|a| decode_xml_entities(&a))
                                     .unwrap_or_default();
@@ -658,13 +882,14 @@ fn parse_xhtml_to_blocks(
                                 });
                             }
                         }
-                        pos += 1;
+                        *pos += 1;
                     }
                     "hr" => {
                         blocks.push(Block::ThematicBreak);
-                        pos += 1;
+                        *pos += 1;
                     }
-                    _ => pos += 1,
+                    "aside" | "figcaption" if *self_closing => *pos += 1,
+                    _ => *pos += 1,
                 }
             }
             HtmlTok::Text(t) => {
@@ -678,13 +903,12 @@ fn parse_xhtml_to_blocks(
                         align: None,
                     });
                 }
-                pos += 1;
+                *pos += 1;
             }
-            HtmlTok::Close { .. } => pos += 1,
         }
     }
 
-    (blocks, footnotes, first_heading)
+    blocks
 }
 
 fn collect_inlines_until(
@@ -798,8 +1022,7 @@ fn collect_inlines_until(
                         .or_else(|| extract_attr(attrs, "xlink:href"))
                         .or_else(|| extract_attr(attrs, "href"))
                     {
-                        let resolved = resolve_rel_href(base_path, &decode_xml_entities(&src));
-                        if let Some(sha) = asset_by_path.get(&resolved) {
+                        if let Some(sha) = resolve_asset_sha(asset_by_path, base_path, &src) {
                             let alt = extract_attr(attrs, "alt")
                                 .map(|a| decode_xml_entities(&a))
                                 .unwrap_or_default();

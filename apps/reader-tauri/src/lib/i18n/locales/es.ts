@@ -200,6 +200,7 @@ export const es: Messages = {
   'settings.cache_budget': 'Presupuesto de caché ({gb} GiB)',
   'settings.upload_limit': 'Límite de subida ({limit})',
   'settings.auto_seed_toggle': 'Sembrar automáticamente libros Hot v2 en segundo plano',
+  'settings.canonicalize_on_promote_toggle': 'Convertir descargas EPUB/FB2/TXT a .rbk compacto al promover a Hot v2',
   'settings.transport_label': 'Transporte de privacidad del enjambre',
   'settings.transport_clearnet': 'Clearnet directa (BitTorrent v2 + Mainline DHT)',
   'settings.transport_i2p': 'Puente I2P SAM v3 (anónimo; sin DHT clearnet)',

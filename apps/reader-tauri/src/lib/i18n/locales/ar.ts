@@ -197,6 +197,7 @@ export const ar: Messages = {
   'settings.cache_budget': 'ميزانية التخزين المؤقت ({gb} GiB)',
   'settings.upload_limit': 'حد سرعة الرفع ({limit})',
   'settings.auto_seed_toggle': 'بذر كتب Hot v2 المحفوظة تلقائياً في الخلفية',
+  'settings.canonicalize_on_promote_toggle': 'تحويل تنزيلات EPUB/FB2/TXT إلى صيغة .rbk المدمجة عند الترقية إلى Hot v2',
   'settings.transport_label': 'نقل الخصوصية للشبكة',
   'settings.transport_clearnet': 'اتصال مباشر (BitTorrent v2 + Mainline DHT)',
   'settings.transport_i2p': 'جسر I2P SAM v3 (مجهول؛ دون DHT مكشوف)',

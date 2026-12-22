@@ -15,7 +15,10 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::cbor::{from_canonical_cbor_bytes, to_canonical_cbor_bytes};
+use crate::cbor::{
+    decode_edition_delta_cbor, encode_block_cbor_into, encode_blocks_cbor_into,
+    encode_canonical_book_cbor_into, encode_edition_delta_cbor_into,
+};
 use crate::error::CanonicalError;
 use crate::model::{
     AssetRef, Block, BookMetadata, CanonicalBook, CanonicalChapter, FacsimilePageRef,
@@ -110,17 +113,18 @@ pub fn compute_edition_delta(
     let target_id = resolve_edition_id(target)?;
 
     // Precompute exact canonical CBOR SHA-256 digests for every base chapter and every base block
+    let mut scratch: Vec<u8> = Vec::with_capacity(4096);
     let mut base_chapter_exact: HashMap<[u8; 32], usize> = HashMap::new();
     let mut base_block_hashes: Vec<Vec<[u8; 32]>> = Vec::with_capacity(base.chapters.len());
     let mut block_to_chapters: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
 
     for (ch_idx, ch) in base.chapters.iter().enumerate() {
-        let ch_blocks_digest = hash_canonical(&ch.blocks)?;
+        let ch_blocks_digest = hash_blocks_with_scratch(&ch.blocks, &mut scratch)?;
         base_chapter_exact.entry(ch_blocks_digest).or_insert(ch_idx);
 
         let mut hashes = Vec::with_capacity(ch.blocks.len());
         for blk in &ch.blocks {
-            let bh = hash_canonical(blk)?;
+            let bh = hash_block_with_scratch(blk, &mut scratch)?;
             hashes.push(bh);
             let list = block_to_chapters.entry(bh).or_default();
             if list.last().copied() != Some(ch_idx) {
@@ -134,7 +138,7 @@ pub fn compute_edition_delta(
 
     for tgt_ch in &target.chapters {
         // 1. Exact whole-chapter reuse?
-        let tgt_blocks_digest = hash_canonical(&tgt_ch.blocks)?;
+        let tgt_blocks_digest = hash_blocks_with_scratch(&tgt_ch.blocks, &mut scratch)?;
         if let Some(&base_idx) = base_chapter_exact.get(&tgt_blocks_digest) {
             let base_ch = &base.chapters[base_idx];
             chapter_ops.push(ChapterDeltaOp::ReuseBaseChapter {
@@ -149,7 +153,7 @@ pub fn compute_edition_delta(
         let mut tgt_hashes = Vec::with_capacity(tgt_ch.blocks.len());
         let mut candidate_votes: HashMap<usize, usize> = HashMap::new();
         for blk in &tgt_ch.blocks {
-            let bh = hash_canonical(blk)?;
+            let bh = hash_block_with_scratch(blk, &mut scratch)?;
             tgt_hashes.push(bh);
             if let Some(ch_list) = block_to_chapters.get(&bh) {
                 for &ci in ch_list {
@@ -329,9 +333,15 @@ pub fn compute_delta_stats(
     target: &CanonicalBook,
     delta: &EditionDelta,
 ) -> Result<EditionDeltaStats, CanonicalError> {
-    let base_cbor_bytes = to_canonical_cbor_bytes(base)?.len();
-    let target_cbor_bytes = to_canonical_cbor_bytes(target)?.len();
-    let delta_cbor_bytes = to_canonical_cbor_bytes(delta)?.len();
+    let mut buf = Vec::with_capacity(4096);
+    encode_canonical_book_cbor_into(base, true, &mut buf)?;
+    let base_cbor_bytes = buf.len();
+    buf.clear();
+    encode_canonical_book_cbor_into(target, true, &mut buf)?;
+    let target_cbor_bytes = buf.len();
+    buf.clear();
+    encode_edition_delta_cbor_into(delta, &mut buf)?;
+    let delta_cbor_bytes = buf.len();
 
     let mut reused_chapters = 0usize;
     let mut patched_chapters = 0usize;
@@ -386,13 +396,13 @@ pub fn compute_delta_stats(
 
 /// Encodes an [`EditionDelta`] into an integrity-verified `.rdelta` frame (`"RBD1"`).
 pub fn encode_edition_delta(delta: &EditionDelta) -> Result<Vec<u8>, CanonicalError> {
-    let payload = to_canonical_cbor_bytes(delta)?;
-    let digest: [u8; 32] = Sha256::digest(&payload).into();
-    let mut frame = Vec::with_capacity(RDELTA_HEADER_LEN + payload.len());
+    let mut frame = Vec::with_capacity(RDELTA_HEADER_LEN + 1024);
     frame.extend_from_slice(RDELTA_MAGIC);
     frame.extend_from_slice(&delta.schema_version.to_le_bytes());
-    frame.extend_from_slice(&digest);
-    frame.extend_from_slice(&payload);
+    frame.extend_from_slice(&[0u8; 32]);
+    encode_edition_delta_cbor_into(delta, &mut frame)?;
+    let digest: [u8; 32] = Sha256::digest(&frame[RDELTA_HEADER_LEN..]).into();
+    frame[8..40].copy_from_slice(&digest);
     Ok(frame)
 }
 
@@ -424,7 +434,7 @@ pub fn decode_edition_delta(bytes: &[u8]) -> Result<EditionDelta, CanonicalError
             actual: actual_sha,
         });
     }
-    from_canonical_cbor_bytes(payload)
+    decode_edition_delta_cbor(payload)
 }
 
 /// Greedy-anchored block diff producing minimal coalesced `CopyBaseRange` & `InsertBlocks` ops.
@@ -510,15 +520,26 @@ fn diff_chapter_blocks(
     ops
 }
 
-fn hash_canonical<T: Serialize>(value: &T) -> Result<[u8; 32], CanonicalError> {
-    let bytes = to_canonical_cbor_bytes(value)?;
-    Ok(Sha256::digest(&bytes).into())
+fn hash_block_with_scratch(block: &Block, scratch: &mut Vec<u8>) -> Result<[u8; 32], CanonicalError> {
+    scratch.clear();
+    encode_block_cbor_into(block, scratch)?;
+    Ok(Sha256::digest(&*scratch).into())
+}
+
+fn hash_blocks_with_scratch(
+    blocks: &[Block],
+    scratch: &mut Vec<u8>,
+) -> Result<[u8; 32], CanonicalError> {
+    scratch.clear();
+    encode_blocks_cbor_into(blocks, scratch)?;
+    Ok(Sha256::digest(&*scratch).into())
 }
 
 fn resolve_edition_id(book: &CanonicalBook) -> Result<String, CanonicalError> {
     if !book.edition_id.trim().is_empty() {
         return Ok(book.edition_id.clone());
     }
-    let mut copy = book.clone();
-    copy.finalize_edition_id()
+    let mut buf = Vec::with_capacity(1024);
+    encode_canonical_book_cbor_into(book, false, &mut buf)?;
+    Ok(hex::encode(Sha256::digest(&buf)))
 }

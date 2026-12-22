@@ -980,3 +980,148 @@ fn tier3_facsimile_page_fetches_pinned_scan_image_and_p2p_cbz_and_pdf_containers
         minimal_pdf
     );
 }
+
+#[test]
+fn canonicalize_on_promote_transcodes_reflowable_epub_when_enabled_and_preserves_raw_by_default() {
+    let tmp = tempdir().unwrap();
+    let mirror_root = tmp.path().join("oa_mirror");
+    fs::create_dir_all(&mirror_root).unwrap();
+
+    // Build a valid minimal stored EPUB containing a PNG image asset
+    let png = TINY_PNG_A.to_vec();
+    let png_sha = hex::encode(Sha256::digest(&png));
+    let ab = &png_sha[0..2];
+    let cd = &png_sha[2..4];
+    let container = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+    let opf = br#"<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Promote Test</dc:title><dc:creator>Ada</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="img1" href="fig.png" media-type="image/png"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>"#;
+    let ch1 = br#"<html><body><h1>Chapter One</h1><p>Organic P2P canonicalization shrinks reflowable EPUB containers cleanly.</p><p><img src="fig.png" alt="Diagram"/></p></body></html>"#;
+
+    let crc32_ieee = |data: &[u8]| -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+            }
+        }
+        !crc
+    };
+
+    let build_zip = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let nb = name.as_bytes();
+            let offset = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&[0u8; 8]);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&[0u8; 8]);
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            central.extend_from_slice(&[0u8; 12]);
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(nb);
+        }
+        let cd_off = out.len() as u32;
+        let cd_len = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_len.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    };
+
+    let epub_bytes = build_zip(&[
+        ("META-INF/container.xml", container),
+        ("OEBPS/content.opf", opf),
+        ("OEBPS/fig.png", &png),
+        ("OEBPS/ch1.xhtml", ch1),
+    ]);
+    let epub_sha = hex::encode(Sha256::digest(&epub_bytes));
+    fs::write(mirror_root.join("sample.epub"), &epub_bytes).unwrap();
+    let server = TestHttpServer::start(mirror_root);
+
+    let make_req = |cluster: &str| DownloadRequest {
+        doc: CatalogDocument {
+            work_cluster_id: cluster.into(),
+            title: "Promote Test".into(),
+            author: Some("Ada".into()),
+            isbn13: None,
+            doi: None,
+            language: Some("en".into()),
+            format: "epub".into(),
+            year: Some(2026),
+            is_stem: false,
+            filesize: epub_bytes.len() as u64,
+            demand_score: 10.0,
+            file_sha256: Some(epub_sha.clone()),
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: None,
+            v2_infohash: None,
+            collection_name: None,
+            oa_pdf_url: Some(format!("{}/sample.epub", server.base_url())),
+            retrieval_json: None,
+        },
+        hot_v2_torrent_path: None,
+        hot_peers: vec![],
+        cold_peers: vec![],
+        cold_torrent_path: None,
+        fallback_sources: vec![],
+    };
+
+    // 1. Default (`canonicalize_on_promote = false`): retains exact original EPUB bytes
+    let app_raw = tmp.path().join("app_raw");
+    let engine_raw = ReaderEngine::open(&app_raw, true).unwrap();
+    let job_raw = engine_raw
+        .download_book_blocking(make_req("w:promote-raw"))
+        .unwrap();
+    assert_eq!(job_raw.completed_book.as_ref().unwrap().format, "epub");
+    let raw_cached_path = &job_raw.completed_book.as_ref().unwrap().file_path;
+    assert_eq!(fs::read(raw_cached_path).unwrap(), epub_bytes);
+
+    // 2. Opt-in (`canonicalize_on_promote = true`): promotes deterministic RBK1 + 2-level Tier 2 pool
+    let app_rbk = tmp.path().join("app_rbk");
+    let engine_rbk = ReaderEngine::open(&app_rbk, true).unwrap();
+    let mut s = engine_rbk.status_snapshot().settings;
+    s.canonicalize_on_promote = true;
+    engine_rbk.update_settings(s).unwrap();
+
+    let job_rbk = engine_rbk
+        .download_book_blocking(make_req("w:promote-rbk"))
+        .unwrap();
+    let promoted = job_rbk.completed_book.as_ref().unwrap();
+    assert_eq!(promoted.format, "rbk");
+    assert!(job_rbk.source_tier.as_deref().unwrap_or("").ends_with("-rbk"));
+    let promoted_bytes = fs::read(&promoted.file_path).unwrap();
+    assert_eq!(&promoted_bytes[..4], b"RBK1");
+    assert!(app_rbk
+        .join(format!("tier2_assets/assets/{ab}/{cd}/{png_sha}.png"))
+        .is_file());
+
+    let readable = engine_rbk.open_readable_book(&promoted.file_sha256).unwrap();
+    assert!(readable.chapters[0]
+        .body_html
+        .contains("Organic P2P canonicalization shrinks"));
+}

@@ -19,6 +19,8 @@ pub enum CorpusPackError {
     Rpk(#[from] RpkError),
     #[error("Stage B neural codec error: {0}")]
     Neural(#[from] NeuralCodecError),
+    #[error("SQLite asset index error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
     #[error("invalid pack build parameter: {0}")]
     InvalidConfig(String),
     #[error("book not found in .rpk pack: '{0}'")]

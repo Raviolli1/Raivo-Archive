@@ -263,6 +263,7 @@
   let cacheBudgetGb = $state<number>(10);
   let uploadLimitKbps = $state<number>(256);
   let backgroundSeeding = $state<boolean>(true);
+  let canonicalizeOnPromote = $state<boolean>(false);
   let privacyMode = $state<'clearnet' | 'i2p_sam' | 'socks5' | 'wire_guard_interface'>('clearnet');
   let i2pSamHost = $state<string>('127.0.0.1');
   let i2pSamPort = $state<number>(7656);
@@ -607,6 +608,7 @@
     cacheBudgetGb = Math.max(1, Math.round(s.rolling_cache_budget_bytes / (1024 * 1024 * 1024)));
     uploadLimitKbps = s.upload_rate_limit_kbps;
     backgroundSeeding = s.background_seeding_enabled;
+    canonicalizeOnPromote = Boolean(s.canonicalize_on_promote);
     privacyMode = s.privacy_transport.mode;
     if (s.privacy_transport.mode === 'i2p_sam') {
       i2pSamHost = s.privacy_transport.sam_host;
@@ -1419,6 +1421,7 @@
         rolling_cache_budget_bytes: Math.max(1, Math.round(cacheBudgetGb)) * 1024 * 1024 * 1024,
         upload_rate_limit_kbps: Math.max(0, Math.round(uploadLimitKbps)),
         background_seeding_enabled: backgroundSeeding,
+        canonicalize_on_promote: canonicalizeOnPromote,
         privacy_transport: transport,
         offline_sqlite_path: offlineSqlitePath.trim() || null,
         ui_locale: uiLocalePref,
@@ -3567,6 +3570,14 @@
               <label class="facet-toggle" style="cursor: pointer;">
                 <input id="set-seed-toggle" type="checkbox" bind:checked={backgroundSeeding} />
                 {t('settings.auto_seed_toggle')}
+              </label>
+              <label class="facet-toggle" style="cursor: pointer; margin-top: 8px;">
+                <input
+                  id="set-canon-promote-toggle"
+                  type="checkbox"
+                  bind:checked={canonicalizeOnPromote}
+                />
+                {t('settings.canonicalize_on_promote_toggle')}
               </label>
             </div>
           </div>

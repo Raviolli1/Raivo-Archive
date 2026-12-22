@@ -345,11 +345,12 @@ pub fn parse_inline_markdown(input: &str) -> Vec<Inline> {
             }
         }
 
-        // Inline LaTeX math: `$...$` (not `$$`)
+        // Inline LaTeX math: `$...$` (not `$$`, and skip currency prose like `$100 or $200`)
         if bytes[i] == b'$' && bytes.get(i + 1) != Some(&b'$') {
             if let Some(end) = input[i + 1..].find('$') {
                 let inner = &input[i + 1..i + 1 + end];
-                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                let trailing = bytes.get(i + 2 + end).copied();
+                if is_likely_inline_math_span(inner, trailing) {
                     flush_text(&mut buf, &mut out);
                     out.push(Inline::MathInline {
                         syntax: MathSyntax::Latex,
@@ -433,6 +434,38 @@ pub fn parse_inline_markdown(input: &str) -> Vec<Inline> {
         out.push(Inline::Text { v: String::new() });
     }
     out
+}
+
+fn is_likely_inline_math_span(inner: &str, trailing_byte: Option<u8>) -> bool {
+    if inner.is_empty()
+        || inner.starts_with(char::is_whitespace)
+        || inner.ends_with(char::is_whitespace)
+        || inner.contains('\n')
+    {
+        return false;
+    }
+    if inner.as_bytes()[0].is_ascii_digit() {
+        // Reject currency pairs like `$100 or $200` where closing `$` immediately precedes a digit.
+        if trailing_byte.is_some_and(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let has_explicit_math = inner
+            .bytes()
+            .any(|b| matches!(b, b'\\' | b'^' | b'_' | b'=' | b'<' | b'>' | b'+' | b'*' | b'/'));
+        if !has_explicit_math {
+            let after_num =
+                inner.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',' || c == '.');
+            if let Some(first) = after_num.chars().next() {
+                if first.is_whitespace() {
+                    let word_part = after_num.trim_start();
+                    if word_part.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Partitions a flat list of [`Block`] nodes into seekable [`CanonicalChapter`] units

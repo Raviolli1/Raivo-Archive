@@ -1906,16 +1906,67 @@ impl ReaderEngine {
                 self.record_job(&job);
 
                 let web_seeds: Vec<String> = req.doc.oa_pdf_url.clone().into_iter().collect();
+                let canonicalize_enabled = self.settings.lock().unwrap().canonicalize_on_promote;
+                let mut promote_bytes: Option<Vec<u8>> = None;
+                let mut promote_format = req.doc.format.clone();
+                let mut promote_tier = tier_label.clone();
+
+                let fmt_low = req.doc.format.trim().trim_start_matches('.').to_ascii_lowercase();
+                let is_deterministic_reflowable = matches!(
+                    fmt_low.as_str(),
+                    "epub" | "fb2" | "fb2.zip" | "txt" | "md" | "markdown"
+                );
+                if canonicalize_enabled && is_deterministic_reflowable {
+                    match canonical_ir::ingest_book_bytes(&bytes, &fmt_low, &req.doc.title) {
+                        Ok(mut ingested) if !ingested.book.provenance.needs_vlm_ocr => {
+                            ingested.book.work_cluster_id = req.doc.work_cluster_id.clone();
+                            let finalized = ingested
+                                .book
+                                .finalize_edition_id()
+                                .map_err(ReaderCoreError::from)
+                                .and_then(|_| {
+                                    canonical_ir::encode_rbook(&ingested.book)
+                                        .map_err(ReaderCoreError::from)
+                                });
+                            match finalized {
+                                Ok(rbk_bytes) => {
+                                    if !ingested.assets.is_empty() {
+                                        let pool_dir = self.data_dir.join("tier2_assets");
+                                        if let Ok(mut pool) = GlobalAssetPool::open(&pool_dir) {
+                                            if let Err(err) = pool.put_all(&ingested.assets) {
+                                                warn!(error = %err, "failed to store Tier 2 assets during canonical promote");
+                                            } else {
+                                                let _ = pool.flush();
+                                            }
+                                        }
+                                    }
+                                    promote_bytes = Some(rbk_bytes);
+                                    promote_format = "rbk".to_owned();
+                                    promote_tier = format!("{tier_label}-rbk");
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, format = %fmt_low, "canonical .rbk encoding failed on promote; keeping original bytes");
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err, format = %fmt_low, "canonical ingestion failed on promote; keeping original bytes");
+                        }
+                    }
+                }
+
+                let final_bytes = promote_bytes.as_deref().unwrap_or(&bytes);
                 let session = Arc::clone(&self.session.lock().unwrap());
                 let (entry, _) = self.cache.lock().unwrap().store_and_promote(
-                    &bytes,
+                    final_bytes,
                     Some(req.doc.work_cluster_id.clone()),
                     req.doc.title.clone(),
                     req.doc.author.clone(),
-                    req.doc.format.clone(),
+                    promote_format,
                     req.doc.language.clone(),
                     req.doc.year,
-                    tier_label.clone(),
+                    promote_tier.clone(),
                     web_seeds,
                     &session,
                 )?;
@@ -1923,7 +1974,7 @@ impl ReaderEngine {
 
                 job.state = DownloadState::Completed;
                 job.progress_percent = 100.0;
-                job.source_tier = Some(tier_label);
+                job.source_tier = Some(promote_tier);
                 job.target_sha256 = Some(entry.file_sha256.clone());
                 job.completed_book = Some(entry);
                 job.updated_at = now_unix_secs();
@@ -3590,28 +3641,28 @@ impl ReaderEngine {
             }
         }
         for (idx, pool_dir) in candidate_pools.iter().enumerate() {
-            if !pool_dir.join("asset_index.json").is_file() {
+            if !GlobalAssetPool::has_pool(pool_dir) {
                 continue;
             }
-            if let Ok(pool) = GlobalAssetPool::open(pool_dir) {
-                if let Ok(Some(blob)) = pool.get_asset(&norm_sha) {
-                    if idx > 0 {
-                        // Mirror adjacent hit into primary Tier 2 pool for permanent offline access.
-                        let _ = self.store_tier2_blob_in_primary_pool(
-                            &norm_sha,
-                            &blob.mime_type,
-                            fallback_kind.unwrap_or(AssetKind::FigureImage),
-                            &blob.bytes,
-                        );
-                    }
-                    return Ok(FetchedTier2Asset {
-                        sha256: norm_sha,
-                        mime_type: blob.mime_type,
-                        byte_len: blob.bytes.len() as u64,
-                        data_base64: base64::engine::general_purpose::STANDARD.encode(&blob.bytes),
-                        source_tier: "local-tier2-pool".to_owned(),
-                    });
+            if let Ok(Some(blob)) =
+                GlobalAssetPool::read_asset_direct(pool_dir, &norm_sha, fallback_mime)
+            {
+                if idx > 0 {
+                    // Mirror adjacent hit into primary Tier 2 pool for permanent offline access.
+                    let _ = self.store_tier2_blob_in_primary_pool(
+                        &norm_sha,
+                        &blob.mime_type,
+                        fallback_kind.unwrap_or(AssetKind::FigureImage),
+                        &blob.bytes,
+                    );
                 }
+                return Ok(FetchedTier2Asset {
+                    sha256: norm_sha,
+                    mime_type: blob.mime_type,
+                    byte_len: blob.bytes.len() as u64,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(&blob.bytes),
+                    source_tier: "local-tier2-pool".to_owned(),
+                });
             }
         }
 
@@ -3661,7 +3712,8 @@ impl ReaderEngine {
         if !mirror_roots.is_empty() || !extra_mirror_urls.is_empty() {
             match self.resolve_http_proxy_policy() {
                 Ok(socks5_proxy) => {
-                    let shard = &norm_sha[0..2];
+                    let ab = &norm_sha[0..2];
+                    let cd = &norm_sha[2..4];
                     let exts = ext_candidates_for_mime(fallback_mime);
                     let mut candidate_urls: Vec<String> = Vec::new();
 
@@ -3680,8 +3732,10 @@ impl ReaderEngine {
                         let base = root.trim_end_matches('/');
                         for ext in &exts {
                             for rel in [
-                                format!("tier2_assets/assets/{shard}/{norm_sha}.{ext}"),
-                                format!("assets/{shard}/{norm_sha}.{ext}"),
+                                format!("tier2_assets/assets/{ab}/{cd}/{norm_sha}.{ext}"),
+                                format!("assets/{ab}/{cd}/{norm_sha}.{ext}"),
+                                format!("tier2_assets/assets/{ab}/{norm_sha}.{ext}"),
+                                format!("assets/{ab}/{norm_sha}.{ext}"),
                                 format!("assets/{norm_sha}.{ext}"),
                                 format!("tier2_assets/{norm_sha}.{ext}"),
                             ] {
@@ -3910,14 +3964,17 @@ impl ReaderEngine {
             if !mirror_roots.is_empty() {
                 match self.resolve_http_proxy_policy() {
                     Ok(socks5_proxy) => {
-                        let shard = &page_sha[0..2];
+                        let ab = &page_sha[0..2];
+                        let cd = &page_sha[2..4];
                         let mut urls: Vec<String> = Vec::new();
                         for root in &mirror_roots {
                             let base = root.trim_end_matches('/');
                             for ext in ["png", "jpg", "webp", "pdf"] {
                                 for rel in [
-                                    format!("tier3_facsimiles/assets/{shard}/{page_sha}.{ext}"),
-                                    format!("tier3_facsimiles/{shard}/{page_sha}.{ext}"),
+                                    format!("tier3_facsimiles/assets/{ab}/{cd}/{page_sha}.{ext}"),
+                                    format!("tier3_facsimiles/{ab}/{cd}/{page_sha}.{ext}"),
+                                    format!("tier3_facsimiles/assets/{ab}/{page_sha}.{ext}"),
+                                    format!("tier3_facsimiles/{ab}/{page_sha}.{ext}"),
                                     format!("tier3_facsimiles/{page_sha}.{ext}"),
                                 ] {
                                     let url = format!("{base}/{rel}");

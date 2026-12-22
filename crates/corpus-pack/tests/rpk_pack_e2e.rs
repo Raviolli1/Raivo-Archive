@@ -548,3 +548,237 @@ fn stage_b_neural_ans_rpk_packs_with_metadata_conditioning_and_registry_decode()
         assert_eq!(&got, expected);
     }
 }
+
+#[test]
+fn rpk_same_bucket_backfill_cuts_padding_and_keeps_one_piece_slicing() {
+    let dir = tempdir().unwrap();
+
+    // Deterministic xorshift64 word-pool generator producing realistic incompressible prose
+    // alternating medium (~16-20 KiB compressed) and small (~4-9 KiB compressed) books in one bucket.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || -> u64 {
+        let mut x = state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        state = x;
+        x
+    };
+    let vocab: Vec<String> = (0..2_048)
+        .map(|i| format!("w{i}_{}", (i * 2_654_435_761usize) % 997))
+        .collect();
+
+    let mut books = Vec::new();
+    for i in 0..24 {
+        let word_target = match i % 4 {
+            0 => 2_200, // medium (~16-20 KiB compressed)
+            1 => 2_000, // medium
+            2 => 650,   // small (~5-7 KiB compressed)
+            _ => 850,   // small (~6-8 KiB compressed)
+        };
+        let mut words_written = 0usize;
+        let mut blocks = Vec::new();
+        while words_written < word_target {
+            let para_len = 50usize;
+            let mut para = String::with_capacity(para_len * 8);
+            for w in 0..para_len {
+                if w > 0 {
+                    para.push(' ');
+                }
+                let pick = (next_u64() as usize) % vocab.len();
+                para.push_str(&vocab[pick]);
+            }
+            blocks.push(Block::Paragraph {
+                c: vec![Inline::Text { v: para }],
+                align: None,
+            });
+            words_written += para_len;
+        }
+        let mut book = CanonicalBook {
+            schema_version: RBOOK_SCHEMA_VERSION,
+            work_cluster_id: format!("w:mix-{i}"),
+            edition_id: String::new(),
+            metadata: BookMetadata {
+                title: format!("Mixed Volume {i}"),
+                authors: vec![format!("Author {i:02}")],
+                language: Some("en".into()),
+                year: Some(2020 + (i as i64 % 5)),
+                domain: Some("prose".into()),
+                ..Default::default()
+            },
+            style_preset: StylePreset::TradeNovel,
+            style_overrides: vec![],
+            provenance: ProvenanceRecord {
+                source_format: "epub".into(),
+                source_byte_len: (word_target * 12) as u64,
+                overall_confidence: 100,
+                ..Default::default()
+            },
+            assets: vec![],
+            toc: vec![],
+            chapters: vec![CanonicalChapter {
+                id: "ch1".into(),
+                title: "Chapter 1".into(),
+                blocks,
+            }],
+            footnotes: BTreeMap::new(),
+            facsimile_fallbacks: vec![],
+        };
+        book.finalize_edition_id().unwrap();
+        books.push(book);
+    }
+    let original_by_id: BTreeMap<String, CanonicalBook> = books
+        .iter()
+        .map(|b| (b.edition_id.clone(), b.clone()))
+        .collect();
+
+    let piece_length = 32_768u32;
+    let rpk_path = dir.path().join("en-prose-backfill.rpk");
+    let opts = RpkBuildOptions {
+        shard_name: "en-prose-backfill".into(),
+        piece_length,
+        target_frame_pieces: 1,
+        max_books_per_frame: 16,
+        zstd_level: 6,
+        use_zstd_dict: false,
+        max_dict_bytes: 0,
+        external_dict: None,
+        external_neural: None,
+        enable_edition_deltas: true,
+    };
+
+    let report = build_rpk_file(&rpk_path, books, &opts).unwrap();
+    let idx = &report.index;
+    let rpk_bytes = fs::read(&rpk_path).unwrap();
+
+    assert_eq!(idx.books.len(), 24);
+    assert!(
+        idx.frames.len() >= 4,
+        "expected >= 4 frames to exercise backfill, got {}",
+        idx.frames.len()
+    );
+    assert_eq!(idx.stats.final_rpk_bytes, rpk_bytes.len() as u64);
+
+    // Confirm scan_rpk derives exact final_rpk_bytes when stored as 0 in footer JSON
+    let mut reader = RpkReader::open(&rpk_path).unwrap();
+    assert_eq!(reader.index().stats.final_rpk_bytes, rpk_bytes.len() as u64);
+
+    // Every frame aligned to piece boundary and fits in a single piece
+    for frame in &idx.frames {
+        assert_eq!(frame.file_offset % (piece_length as u64), 0);
+        assert!(frame.wire_len <= piece_length as u64);
+    }
+
+    // Measure inter-frame alignment padding across all non-final frames
+    let non_final = &idx.frames[..idx.frames.len() - 1];
+    let inter_pad: u64 = non_final
+        .iter()
+        .map(|f| (piece_length as u64).saturating_sub(f.wire_len))
+        .sum();
+    let non_final_cap = (non_final.len() as u64) * (piece_length as u64);
+    let pad_pct = (inter_pad as f64 * 100.0) / non_final_cap.max(1) as f64;
+    assert!(
+        pad_pct < 15.0,
+        "expected inter-frame alignment padding < 15%, got {pad_pct:.2}% (inter_pad={inter_pad}, cap={non_final_cap}, frames={})",
+        idx.frames.len()
+    );
+
+    // Every single book decodes bit-identically
+    for (ed, expected) in &original_by_id {
+        let got = reader.read_book_by_edition_id(ed).unwrap();
+        assert_eq!(&got, expected);
+    }
+}
+
+#[test]
+fn global_asset_pool_uses_two_level_sharding_sqlite_direct_reads_and_legacy_migration() {
+    let dir = tempdir().unwrap();
+    let pool_dir = dir.path().join("tier2_sqlite");
+    let png = b"\x89PNG\r\n\x1a\nTWO_LEVEL_SHARD_PAYLOAD_0123456789".to_vec();
+    let png_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&png));
+    let ab = &png_sha[0..2];
+    let cd = &png_sha[2..4];
+
+    // 1. Write via SQLite-backed GlobalAssetPool -> 2-level path, no asset_index.json
+    {
+        let mut pool = GlobalAssetPool::open(&pool_dir).unwrap();
+        let asset = ExtractedAsset {
+            meta: AssetRef {
+                sha256: png_sha.clone(),
+                kind: AssetKind::FigureImage,
+                mime_type: "image/png".into(),
+                byte_len: png.len() as u64,
+                width: Some(10),
+                height: Some(10),
+                original_name: Some("p.png".into()),
+                font_family_token: None,
+            },
+            bytes: png.clone(),
+        };
+        assert_eq!(pool.put_all(&[asset]).unwrap(), 1);
+        pool.flush().unwrap();
+    }
+    assert!(pool_dir.join("asset_index.sqlite").is_file());
+    assert!(!pool_dir.join("asset_index.json").exists());
+    assert!(pool_dir
+        .join(format!("assets/{ab}/{cd}/{png_sha}.png"))
+        .is_file());
+
+    // 2. Direct zero-index read works even after deleting asset_index.sqlite
+    fs::remove_file(pool_dir.join("asset_index.sqlite")).unwrap();
+    assert!(GlobalAssetPool::has_pool(&pool_dir));
+    let direct = GlobalAssetPool::read_asset_direct(&pool_dir, &png_sha, Some("image/png"))
+        .unwrap()
+        .expect("direct read must find 2-level blob without SQLite index");
+    assert_eq!(direct.mime_type, "image/png");
+    assert_eq!(direct.bytes, png);
+
+    // 3. Legacy 1-level shard + asset_index.json auto-migrates into SQLite on open
+    let legacy_dir = dir.path().join("legacy_pool");
+    let legacy_bytes = b"\xff\xd8\xff\xe0LEGACY_JPEG_PAYLOAD".to_vec();
+    let legacy_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&legacy_bytes));
+    let lab = &legacy_sha[0..2];
+    let legacy_rel = format!("assets/{lab}/{legacy_sha}.jpg");
+    fs::create_dir_all(legacy_dir.join(format!("assets/{lab}"))).unwrap();
+    fs::write(legacy_dir.join(&legacy_rel), &legacy_bytes).unwrap();
+    let legacy_json = serde_json::json!({
+        "schema_version": 1,
+        "stats": {
+            "unique_assets": 1,
+            "duplicate_hits": 4,
+            "unique_bytes": legacy_bytes.len(),
+            "dedup_bytes_saved": legacy_bytes.len() * 4
+        },
+        "entries": {
+            legacy_sha.clone(): {
+                "meta": {
+                    "sha256": legacy_sha.clone(),
+                    "kind": "cover_image",
+                    "mime_type": "image/jpeg",
+                    "byte_len": legacy_bytes.len(),
+                },
+                "rel_path": legacy_rel,
+                "ref_count": 5
+            }
+        }
+    });
+    fs::write(
+        legacy_dir.join("asset_index.json"),
+        serde_json::to_vec(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    // Direct read hits legacy 1-level fallback too
+    let direct_legacy = GlobalAssetPool::read_asset_direct(&legacy_dir, &legacy_sha, None)
+        .unwrap()
+        .expect("direct read must fall back to legacy 1-level layout");
+    assert_eq!(direct_legacy.mime_type, "image/jpeg");
+    assert_eq!(direct_legacy.bytes, legacy_bytes);
+
+    // Opening migrates legacy asset_index.json into SQLite
+    let migrated = GlobalAssetPool::open(&legacy_dir).unwrap();
+    assert_eq!(migrated.stats().unique_assets, 1);
+    assert_eq!(migrated.stats().duplicate_hits, 4);
+    let loaded = migrated.get_asset(&legacy_sha).unwrap().unwrap();
+    assert_eq!(loaded.bytes, legacy_bytes);
+}

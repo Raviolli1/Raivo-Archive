@@ -44,6 +44,10 @@ pub struct ReaderSettings {
     pub download_rate_limit_kbps: u32,
     /// Automatically promote acquired books to the Hot BitTorrent v2 swarm and seed gently.
     pub background_seeding_enabled: bool,
+    /// Opt-in: canonically transcode deterministic reflowable downloads (`EPUB`, `FB2`, `TXT`, `MD`)
+    /// into compact `.rbk` before promoting them into the Hot BitTorrent v2 swarm.
+    #[serde(default)]
+    pub canonicalize_on_promote: bool,
     /// Privacy transport mode (`Clearnet`, `I2pSam`, `Socks5`, or `WireGuardInterface`).
     pub privacy_transport: PrivacyTransport,
     /// Optional custom directory where downloaded books are stored (defaults to `<data_dir>/books`).
@@ -79,6 +83,7 @@ impl Default for ReaderSettings {
             upload_rate_limit_kbps: DEFAULT_UPLOAD_LIMIT_KBPS,
             download_rate_limit_kbps: 0,
             background_seeding_enabled: true,
+            canonicalize_on_promote: false,
             privacy_transport: PrivacyTransport::Clearnet {
                 listen_interfaces: "0.0.0.0:0".to_owned(),
                 enable_dht: true,

@@ -29,7 +29,10 @@ pub use diff::{
     RDELTA_MAGIC,
 };
 pub use error::CanonicalError;
-pub use fingerprint::{cluster_work_families, WorkFamilyCluster, WorkFingerprint};
+pub use fingerprint::{
+    cluster_work_families, cluster_work_families_with_fingerprints, WorkFamilyCluster,
+    WorkFingerprint,
+};
 pub use ingest::epub::ingest_epub_bytes;
 pub use ingest::fb2::ingest_fb2_bytes;
 pub use ingest::pdf::ingest_pdf_bytes;

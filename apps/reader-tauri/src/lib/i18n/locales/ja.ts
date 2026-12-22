@@ -197,6 +197,7 @@ export const ja: Messages = {
   'settings.cache_budget': 'キャッシュ上限 ({gb} GiB)',
   'settings.upload_limit': 'アップロード上限 ({limit})',
   'settings.auto_seed_toggle': 'キャッシュ済 Hot v2 書籍をバックグラウンドで自動シード',
+  'settings.canonicalize_on_promote_toggle': 'Hot v2 昇格時に EPUB/FB2/TXT ダウンロードを軽量な .rbk に変換',
   'settings.transport_label': 'プライバシー通信経路',
   'settings.transport_clearnet': '直接通信 (BitTorrent v2 + Mainline DHT)',
   'settings.transport_i2p': 'I2P SAM v3 ブリッジ（匿名・平文DHT無効）',

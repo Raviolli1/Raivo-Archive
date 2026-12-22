@@ -200,6 +200,7 @@ export const ru: Messages = {
   'settings.cache_budget': 'Лимит кэша ({gb} GiB)',
   'settings.upload_limit': 'Лимит отдачи ({limit})',
   'settings.auto_seed_toggle': 'Автоматически раздавать книги Hot v2 в фоне',
+  'settings.canonicalize_on_promote_toggle': 'Преобразовывать загрузки EPUB/FB2/TXT в компактный .rbk при продвижении в Hot v2',
   'settings.transport_label': 'Приватный транспорт P2P',
   'settings.transport_clearnet': 'Прямой интернет (BitTorrent v2 + Mainline DHT)',
   'settings.transport_i2p': 'Мост I2P SAM v3 (анонимно; без открытого DHT)',

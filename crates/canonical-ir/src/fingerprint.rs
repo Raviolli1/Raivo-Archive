@@ -158,6 +158,18 @@ pub fn cluster_work_families(books: &[CanonicalBook]) -> Vec<WorkFamilyCluster> 
         return vec![];
     }
     let fps: Vec<WorkFingerprint> = books.iter().map(WorkFingerprint::from_book).collect();
+    cluster_work_families_with_fingerprints(books, &fps)
+}
+
+/// Clusters [`CanonicalBook`]s into deduplicated work families reusing precomputed
+/// [`WorkFingerprint`]s so callers like `corpus-pack` avoid double fingerprinting.
+pub fn cluster_work_families_with_fingerprints(
+    books: &[CanonicalBook],
+    fps: &[WorkFingerprint],
+) -> Vec<WorkFamilyCluster> {
+    if books.is_empty() || fps.len() != books.len() {
+        return vec![];
+    }
 
     // LSH bucket map: (band_idx, sig) -> book indices
     let mut buckets: BTreeMap<(u8, u64), Vec<usize>> = BTreeMap::new();

@@ -244,6 +244,7 @@ export const en = {
   'settings.cache_budget': 'Rolling Cache Budget ({gb} GiB)',
   'settings.upload_limit': 'Upload Rate Limit ({limit})',
   'settings.auto_seed_toggle': 'Auto-seed cached Hot v2 books in background',
+  'settings.canonicalize_on_promote_toggle': 'Convert reflowable EPUB/FB2/TXT downloads to compact .rbk when promoting to Hot v2',
   'settings.transport_label': 'Swarm Privacy Transport',
   'settings.transport_clearnet': 'Direct Clearnet (BitTorrent v2 + Mainline DHT)',
   'settings.transport_i2p': 'I2P SAM v3 Bridge (Anonymous; no clearnet DHT)',

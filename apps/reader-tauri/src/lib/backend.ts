@@ -66,6 +66,7 @@ let previewSettings: ReaderSettings = {
   upload_rate_limit_kbps: 256,
   download_rate_limit_kbps: 0,
   background_seeding_enabled: true,
+  canonicalize_on_promote: false,
   privacy_transport: {
     mode: 'clearnet',
     listen_interfaces: '0.0.0.0:0',

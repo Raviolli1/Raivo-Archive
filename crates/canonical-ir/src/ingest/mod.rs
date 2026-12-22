@@ -195,25 +195,118 @@ pub(crate) fn build_extracted_asset(
     ExtractedAsset { meta, bytes }
 }
 
+/// Percent-decodes URL/EPUB path escapes (e.g. `Cover%20Page.jpg` -> `Cover Page.jpg`, UTF-8 sequences).
+pub(crate) fn percent_decode_path(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Maps ubiquitous embedded publisher font subsets to tiny standard open font tokens.
+/// Uses an explicit family allowlist and rejects specialized script, phonetic (IPA), music,
+/// or symbol fonts so rare glyph assets are never silently stripped.
 pub(crate) fn map_standard_font_token(name: &str) -> Option<String> {
-    let low = name.to_ascii_lowercase();
-    if low.contains("garamond") {
-        Some("serif:garamond".into())
-    } else if low.contains("times") || low.contains("liberationserif") || low.contains("tinos") {
-        Some("serif:times".into())
-    } else if low.contains("palatino") || low.contains("book") || low.contains("georgia") {
-        Some("serif:palatino".into())
-    } else if low.contains("computer") || low.contains("cmr") || low.contains("latinmodern") {
-        Some("serif:latin-modern".into())
-    } else if low.contains("stix") || low.contains("cambria") || low.contains("math") {
-        Some("math:stix".into())
-    } else if low.contains("mono") || low.contains("courier") || low.contains("consolas") || low.contains("dejavusansmono") {
-        Some("mono:dejavu".into())
-    } else if low.contains("noto") || low.contains("arial") || low.contains("helvetica") || low.contains("sans") {
-        Some("sans:noto".into())
-    } else {
-        None
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name);
+    let stem = base
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(base);
+    let low_raw = stem.to_ascii_lowercase();
+
+    // Never strip specialized scripts, phonetic fonts, music notation, emoji, or symbol fonts.
+    const PROTECTED_MARKERS: &[&str] = &[
+        "ipa", "phonetic", "doulos", "gentium", "charis", "bravura", "music", "petrucci",
+        "lily", "symbol", "wingding", "webding", "dingbat", "emoji", "cuneiform", "hieroglyph",
+        "runic", "gothic", "fraktur", "hebrew", "arabic", "coptic", "syriac", "tibetan",
+        "devanagari", "han", "cjk", "kanji", "hangul", "kana", "thai", "khmer", "braille",
+        "ogham", "custom", "ancient",
+    ];
+    if PROTECTED_MARKERS.iter().any(|m| low_raw.contains(m)) {
+        return None;
+    }
+
+    // Strip standard weight/style/variable suffixes and normalize separators + digits.
+    let mut normalized = low_raw;
+    loop {
+        let mut stripped = false;
+        for suffix in [
+            "-variable", "_variable", "-regular", "_regular", "-roman", "_roman",
+            "-semibold", "_semibold", "-demibold", "_demibold", "-extrabold", "_extrabold",
+            "-ultralight", "_ultralight", "-bolditalic", "_bolditalic", "-bold", "_bold",
+            "-italic", "_italic", "-oblique", "_oblique", "-medium", "_medium",
+            "-light", "_light", "-thin", "_thin", "-black", "_black",
+            "-condensed", "_condensed", "-expanded", "_expanded", "-text", "_text",
+            "-display", "_display", "-vf", "_vf", "-mt", "_mt", "-ps", "_ps",
+            "regular", "bolditalic", "semibold", "italic", "bold", "medium", "light",
+        ] {
+            if let Some(rest) = normalized.strip_suffix(suffix) {
+                if !rest.is_empty() {
+                    normalized = rest.to_owned();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let key: String = normalized
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .to_owned();
+
+    match key.as_str() {
+        "ebgaramond" | "garamond" | "adobegaramond" | "adobegaramondpro" | "agaramondpro"
+        | "cormorantgaramond" => Some("serif:garamond".into()),
+        "timesnewroman" | "times" | "liberationserif" | "tinos" => Some("serif:times".into()),
+        "palatino" | "palatinolinotype" | "texgyrepagella" | "georgia" | "bookantiqua"
+        | "bookerly" | "charter" | "crimson" | "crimsonpro" | "crimsontext" => {
+            Some("serif:palatino".into())
+        }
+        "computermodern" | "cmr" | "latinmodern" | "lmroman" => {
+            Some("serif:latin-modern".into())
+        }
+        "stix" | "stixtwo" | "stixtwomath" | "stixgeneral" | "cambriamath"
+        | "libertinusmath" | "asanamath" | "xitsmath" | "latinmodernmath" => {
+            Some("math:stix".into())
+        }
+        "courier" | "couriernew" | "consolas" | "dejavusansmono" | "liberationmono"
+        | "jetbrainsmono" | "firacode" | "notosansmono" => Some("mono:dejavu".into()),
+        "notosans" | "notoserif" | "arial" | "helvetica" | "helveticaneue"
+        | "liberationsans" | "arimo" | "dejavusans" | "opensans" | "roboto" | "inter" => {
+            Some("sans:noto".into())
+        }
+        _ => None,
     }
 }
 
@@ -320,7 +413,10 @@ pub(crate) fn decode_xml_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        if let Some(semi) = rest[..rest.len().min(16)].find(';') {
+        if let Some(semi) = rest.as_bytes()[..rest.len().min(16)]
+            .iter()
+            .position(|&b| b == b';')
+        {
             let ent = &rest[1..semi];
             let decoded = match ent {
                 "amp" => Some('&'),
@@ -339,6 +435,93 @@ pub(crate) fn decode_xml_entities(input: &str) -> String {
                 "laquo" => Some('«'),
                 "raquo" => Some('»'),
                 "copy" => Some('©'),
+                "times" => Some('×'),
+                "divide" => Some('÷'),
+                "plusmn" => Some('±'),
+                "minus" => Some('−'),
+                "deg" => Some('°'),
+                "sect" => Some('§'),
+                "para" => Some('¶'),
+                "dagger" => Some('†'),
+                "Dagger" => Some('‡'),
+                "bull" => Some('•'),
+                "trade" => Some('™'),
+                "reg" => Some('®'),
+                "pound" => Some('£'),
+                "euro" => Some('€'),
+                "frac12" => Some('½'),
+                "frac14" => Some('¼'),
+                "frac34" => Some('¾'),
+                "aelig" => Some('æ'),
+                "AElig" => Some('Æ'),
+                "oelig" => Some('œ'),
+                "OElig" => Some('Œ'),
+                "eacute" => Some('é'),
+                "egrave" => Some('è'),
+                "ecirc" => Some('ê'),
+                "agrave" => Some('à'),
+                "acirc" => Some('â'),
+                "ccedil" => Some('ç'),
+                "uuml" => Some('ü'),
+                "ouml" => Some('ö'),
+                "auml" => Some('ä'),
+                "szlig" => Some('ß'),
+                "ntilde" => Some('ñ'),
+                "alpha" => Some('α'),
+                "beta" => Some('β'),
+                "gamma" => Some('γ'),
+                "delta" => Some('δ'),
+                "epsilon" => Some('ε'),
+                "zeta" => Some('ζ'),
+                "eta" => Some('η'),
+                "theta" => Some('θ'),
+                "iota" => Some('ι'),
+                "kappa" => Some('κ'),
+                "lambda" => Some('λ'),
+                "mu" => Some('μ'),
+                "nu" => Some('ν'),
+                "xi" => Some('ξ'),
+                "omicron" => Some('ο'),
+                "pi" => Some('π'),
+                "rho" => Some('ρ'),
+                "sigma" => Some('σ'),
+                "tau" => Some('τ'),
+                "upsilon" => Some('υ'),
+                "phi" => Some('φ'),
+                "chi" => Some('χ'),
+                "psi" => Some('ψ'),
+                "omega" => Some('ω'),
+                "Alpha" => Some('Α'),
+                "Beta" => Some('Β'),
+                "Gamma" => Some('Γ'),
+                "Delta" => Some('Δ'),
+                "Epsilon" => Some('Ε'),
+                "Zeta" => Some('Ζ'),
+                "Eta" => Some('Η'),
+                "Theta" => Some('Θ'),
+                "Iota" => Some('Ι'),
+                "Kappa" => Some('Κ'),
+                "Lambda" => Some('Λ'),
+                "Mu" => Some('Μ'),
+                "Nu" => Some('Ν'),
+                "Xi" => Some('Ξ'),
+                "Omicron" => Some('Ο'),
+                "Pi" => Some('Π'),
+                "Rho" => Some('Ρ'),
+                "Sigma" => Some('Σ'),
+                "Tau" => Some('Τ'),
+                "Upsilon" => Some('Υ'),
+                "Phi" => Some('Φ'),
+                "Chi" => Some('Χ'),
+                "Psi" => Some('Ψ'),
+                "Omega" => Some('Ω'),
+                "le" => Some('≤'),
+                "ge" => Some('≥'),
+                "ne" => Some('≠'),
+                "infin" => Some('∞'),
+                "thinsp" => Some('\u{2009}'),
+                "ensp" => Some('\u{2002}'),
+                "emsp" => Some('\u{2003}'),
                 _ if ent.starts_with("#x") || ent.starts_with("#X") => {
                     u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
                 }
@@ -387,4 +570,41 @@ pub(crate) fn infer_format_from_path(path: &Path) -> String {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "txt".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_standard_font_token;
+
+    #[test]
+    fn font_allowlist_protects_specialized_fonts_and_maps_standard_families() {
+        assert_eq!(map_standard_font_token("fonts/BookmanCustomIPA.ttf"), None);
+        assert_eq!(map_standard_font_token("AncientMathSymbols.otf"), None);
+        assert_eq!(map_standard_font_token("BravuraMusicSans.woff2"), None);
+        assert_eq!(map_standard_font_token("DoulosSIL.ttf"), None);
+        assert_eq!(map_standard_font_token("NotoSansArabic-Regular.ttf"), None);
+        assert_eq!(map_standard_font_token("MyCustomMono-Regular.otf"), None);
+
+        assert_eq!(
+            map_standard_font_token("fonts/EBGaramond-Regular.woff2").as_deref(),
+            Some("serif:garamond")
+        );
+        assert_eq!(
+            map_standard_font_token("STIXTwoMath-Regular.otf").as_deref(),
+            Some("math:stix")
+        );
+        assert_eq!(
+            map_standard_font_token("TimesNewRoman-Bold.ttf").as_deref(),
+            Some("serif:times")
+        );
+    }
+
+    #[test]
+    fn decode_xml_entities_handles_multibyte_utf8_across_byte_16() {
+        let input = "AT&T says hello\u{201D} &mdash; &copy;";
+        assert_eq!(
+            super::decode_xml_entities(input),
+            "AT&T says hello\u{201D} — ©"
+        );
+    }
 }

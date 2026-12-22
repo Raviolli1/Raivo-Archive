@@ -338,25 +338,28 @@ pub struct CanonicalBook {
 
 impl CanonicalBook {
     /// Computes and writes the deterministic SHA-256 `edition_id` over the canonical CBOR AST
-    /// (with `edition_id` cleared during hashing so it is strictly self-consistent).
+    /// (with `edition_id` omitted during hashing so it is strictly self-consistent, zero clone).
     pub fn finalize_edition_id(&mut self) -> Result<String, crate::error::CanonicalError> {
         self.schema_version = RBOOK_SCHEMA_VERSION;
         self.edition_id.clear();
-        let bytes = crate::cbor::to_canonical_cbor_bytes(self)?;
-        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        let mut buf = Vec::with_capacity(1024);
+        crate::cbor::encode_canonical_book_cbor_into(self, false, &mut buf)?;
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&buf));
         self.edition_id = digest.clone();
         Ok(digest)
     }
 
-    /// Verifies that `self.edition_id` matches the deterministic SHA-256 of the AST content.
+    /// Verifies that `self.edition_id` matches the deterministic SHA-256 of the AST content
+    /// without cloning the book.
     pub fn verify_edition_id(&self) -> Result<(), crate::error::CanonicalError> {
-        let mut copy = self.clone();
-        let expected = self.edition_id.clone();
-        copy.edition_id.clear();
-        let bytes = crate::cbor::to_canonical_cbor_bytes(&copy)?;
-        let actual = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
-        if actual != expected {
-            return Err(crate::error::CanonicalError::IntegrityMismatch { expected, actual });
+        let mut buf = Vec::with_capacity(1024);
+        crate::cbor::encode_canonical_book_cbor_into(self, false, &mut buf)?;
+        let actual = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&buf));
+        if actual != self.edition_id {
+            return Err(crate::error::CanonicalError::IntegrityMismatch {
+                expected: self.edition_id.clone(),
+                actual,
+            });
         }
         Ok(())
     }

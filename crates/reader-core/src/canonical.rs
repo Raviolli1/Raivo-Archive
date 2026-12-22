@@ -315,7 +315,12 @@ pub fn load_tier2_assets_for_book(
         return out;
     }
 
-    let mut needed: Vec<String> = book.assets.iter().map(|a| a.sha256.clone()).collect();
+    let mut mime_hints: HashMap<&str, &str> = HashMap::with_capacity(book.assets.len());
+    let mut needed: Vec<String> = Vec::with_capacity(book.assets.len() + 1);
+    for asset in &book.assets {
+        mime_hints.insert(asset.sha256.as_str(), asset.mime_type.as_str());
+        needed.push(asset.sha256.clone());
+    }
     if let Some(ref cover) = book.metadata.cover_asset_sha256 {
         if !needed.iter().any(|s| s.eq_ignore_ascii_case(cover)) {
             needed.push(cover.clone());
@@ -323,18 +328,16 @@ pub fn load_tier2_assets_for_book(
     }
 
     for pool_dir in asset_pools {
-        // Avoid creating directories on disk when probing optional read-only pool locations.
-        if !pool_dir.join("asset_index.json").is_file() {
+        // Avoid creating directories or opening SQLite when probing optional read-only pool locations.
+        if !GlobalAssetPool::has_pool(pool_dir) {
             continue;
         }
-        let Ok(pool) = GlobalAssetPool::open(pool_dir) else {
-            continue;
-        };
         for sha in &needed {
             if out.contains_key(sha) {
                 continue;
             }
-            if let Ok(Some(blob)) = pool.get_asset(sha) {
+            let hint = mime_hints.get(sha.as_str()).copied();
+            if let Ok(Some(blob)) = GlobalAssetPool::read_asset_direct(pool_dir, sha, hint) {
                 out.insert(sha.clone(), blob);
             }
         }
@@ -357,7 +360,7 @@ pub fn discover_adjacent_asset_pools(file_path: &Path) -> Vec<PathBuf> {
                 .map(|p| p.join("tier2_assets"))
                 .unwrap_or_default(),
         ] {
-            if !cand.as_os_str().is_empty() && cand.join("asset_index.json").is_file() {
+            if !cand.as_os_str().is_empty() && GlobalAssetPool::has_pool(&cand) {
                 pools.push(cand);
             }
         }

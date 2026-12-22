@@ -188,6 +188,7 @@ export const zh: Messages = {
   'settings.cache_budget': '滚动缓存配额 ({gb} GiB)',
   'settings.upload_limit': '上传速度上限 ({limit})',
   'settings.auto_seed_toggle': '在后台自动为缓存的 Hot v2 书籍做种',
+  'settings.canonicalize_on_promote_toggle': '在提升至 Hot v2 做种时将 EPUB/FB2/TXT 下载转换为紧凑的 .rbk',
   'settings.transport_label': 'P2P 隐私传输方式',
   'settings.transport_clearnet': '直连明网（BitTorrent v2 + Mainline DHT）',
   'settings.transport_i2p': 'I2P SAM v3 桥接（匿名；禁用明网 DHT）',

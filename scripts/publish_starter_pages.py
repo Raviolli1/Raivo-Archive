@@ -316,7 +316,11 @@ def main() -> int:
                     shutil.copy2(t, packs_dst / t.name)
         tier2_src = args.rpk_dir / "tier2_assets"
         if tier2_src.is_dir():
-            shutil.copytree(tier2_src, out_catalog / "tier2_assets")
+            shutil.copytree(
+                tier2_src,
+                out_catalog / "tier2_assets",
+                ignore=shutil.ignore_patterns("*.sqlite-wal", "*.sqlite-shm", "*.sqlite-journal", "*.tmp"),
+            )
 
     if args.codecs_dir and args.codecs_dir.is_dir():
         codecs_dst = out_catalog / "codecs"

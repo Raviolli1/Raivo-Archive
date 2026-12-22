@@ -163,6 +163,7 @@ export interface ReaderSettings {
   upload_rate_limit_kbps: number;
   download_rate_limit_kbps: number;
   background_seeding_enabled: boolean;
+  canonicalize_on_promote?: boolean;
   privacy_transport: PrivacyTransport;
   books_storage_dir: string | null;
   offline_sqlite_path: string | null;
