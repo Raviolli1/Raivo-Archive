@@ -275,7 +275,7 @@ jobs:
       matrix:
         include:
           - name: Apple Silicon (arm64)
-            runs_on: macos-15
+            runs_on: macos-latest
             rust_target: aarch64-apple-darwin
             arch_label: aarch64
           - name: Intel (x86_64)
