@@ -28,7 +28,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-USER_AGENT = "raivo-archive-bench/0.13 (+https://github.com/Raviolli1/Raivo-Archive)"
+USER_AGENT = "raivo-archive-bench/0.14 (+https://github.com/Raviolli1/Raivo-Archive)"
 
 BENCHMARK_BOOKS: list[tuple[int, str]] = [
     (1342, "Pride and Prejudice"),

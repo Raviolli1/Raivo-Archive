@@ -9,7 +9,7 @@
 //!    feeding scanned/hybrid PDFs to `openai-vision` (vLLM/olmOCR/SGLang/Qwen2.5-VL/Ollama),
 //!    `mineru-api`, or `docling-api`, emitting:
 //!    - `<output_dir>/books/<source_sha256>.rbk`
-//!    - `<output_dir>/tier2_assets/` (`GlobalAssetPool`: `assets/<ab>/<sha>.<ext>` + `asset_index.json`)
+//!    - `<output_dir>/tier2_assets/` (`GlobalAssetPool`: `assets/<ab>/<cd>/<sha>.<ext>` + `asset_index.sqlite`)
 //!    - `<output_dir>/tier3_facsimiles/<ab>/<scan_sha256>.<ext>` (+ optional `.v2.torrent`)
 //!    - `<output_dir>/ocr_checkpoint.jsonl` & `<output_dir>/ocr_batch_report.json`
 //! 3. [`run_import_ocr`]: Offline batch converter turning pre-existing olmOCR `.jsonl`,
@@ -428,7 +428,7 @@ pub fn run_ocr_batch(opts: &RunOptions) -> Result<BatchReport> {
     // Flush Tier 2 asset index atomically.
     let pool_stats = {
         let pool_guard = asset_pool.lock().unwrap();
-        pool_guard.flush().context("flush Tier 2 asset_index.json")?;
+        pool_guard.flush().context("flush Tier 2 GlobalAssetPool")?;
         pool_guard.stats().clone()
     };
 

@@ -7,8 +7,8 @@ Pure-Rust, zero-Python turnkey batch worker that attacks the **~90% scanned-PDF 
 ├── books/
 │   └── <source_sha256>.rbk               # Tier 1 canonical AST (ready for `core-distiller distill-rpk`)
 ├── tier2_assets/
-│   ├── asset_index.json                  # Tier 2 GlobalAssetPool deduplicated figures & diagrams
-│   └── assets/<ab>/<asset_sha256>.<ext>
+│   ├── asset_index.sqlite                # Tier 2 GlobalAssetPool deduplicated figures & diagrams
+│   └── assets/<ab>/<cd>/<asset_sha256>.<ext>
 ├── tier3_facsimiles/
 │   ├── <ab>/<scan_sha256>.<ext>          # Tier 3 low-OCR page scans (1-click peek in ReaderModal)
 │   └── torrents/<source_sha256>.v2.torrent  # Optional BEP 52 v2 archival torrent (`--build-tier3-torrents`)
@@ -114,8 +114,7 @@ Feed `<output-dir>/books` straight into `core-distiller distill-rpk`. `core-dist
 cargo run --release -p core-distiller -- distill-rpk \
   --input-dir ./ocr_out/books \
   --output-dir ./distilled_rpk \
-  --piece-size 262144 \
-  --use-zstd-dict
+  --piece-size 262144
 ```
 
 Any static HTTP/Tor/IPFS/R2 server hosting `./ocr_out` serves `tier2_assets/assets/<ab>/<sha>.<ext>` and `tier3_facsimiles/<ab>/<scan_sha>.<ext>` at the exact paths probed by `ReaderEngine::fetch_tier2_asset` and `ReaderEngine::fetch_tier3_facsimile_page` for 1-click reader hydration.

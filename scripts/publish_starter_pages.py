@@ -243,7 +243,7 @@ def render_index_html(
     <section class="card">
       <h2>Volunteer Hoster Quickstart</h2>
       <p>Mirror and seed this catalog automatically without downloading any files manually:</p>
-      <pre>library-pin --curator {html.escape(pack_url)} --storage-budget 20G</pre>
+      <pre>library-pin --curator {html.escape(pack_url)} --disk-budget 20GB</pre>
     </section>
 
     <section class="card">

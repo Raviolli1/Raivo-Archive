@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to create or update (e.g. v0.13.0)"
+        description: "Release tag to create or update (e.g. v0.14.0)"
         required: true
-        default: "v0.13.0"
+        default: "v0.14.0"
         type: string
       publish_release:
         description: "Publish all platform installers and unified SHA256SUMS.txt to GitHub Releases"
@@ -548,6 +548,10 @@ jobs:
             \`\`\`
 
           ### Highlights
+          - **Compact CBOR \`.rbk\`, \`.rpk\` Backfill & Probing, SQLite Asset Pool, Hardened PDF/EPUB Ingest & Stage A Benchmarks (\`v0.14.0\`)**:
+            - **Compact Streaming CBOR \`.rbk\` Wire Format**: Replaced triple-DOM serialization with direct integer-keyed streaming CBOR (fast-path tagged prose arrays, raw 32-byte SHA-256 digests, and strict decode validation).
+            - **\`.rpk\` Packing & 2-Level Sharded SQLite \`GlobalAssetPool\`**: Added same-bucket lookahead backfill and fast level-1 Zstd fit probing during packing, migrated Tier 2 assets to 2-level \`assets/<ab>/<cd>/<sha256>.<ext>\` sharding with WAL-mode \`asset_index.sqlite\` + zero-index \`O(1)\` direct disk reads, and fixed adjacent-pool merging in Publisher Studio and \`core-distiller\`.
+            - **Hardened PDF/EPUB Ingest & Organic \`.rbk\` Promotion**: Added per-font \`/ToUnicode\` CMap tracking and PDF 1.5+ \`/Type /ObjStm\` decoding, tightened allowlisted font stripping, added opt-in \`canonicalize_on_promote\` Cold-to-Hot \`.rbk\` transcoding, and refreshed \`README.md\` with verified 30-book Project Gutenberg Stage A benchmark metrics (\`25.67×\` raw EPUB vs \`.rpk\` text core).
           - **Offline KaTeX Math, In-Book Search/Highlights/Annotations & Drag-and-Drop File Associations (\`v0.13.0\`)**:
             - **Offline KaTeX Math Typesetting**: Display and inline \`.rbook-math-block\` / \`.rbook-math-inline\` LaTeX and Typst STEM formulas render like typeset journals completely offline with WOFF2-only bundled KaTeX fonts (zero external CDN requests), 1-click \`TeX\` copy, RTL-safe \`dir="ltr"\` isolation, and sandboxed fallback for untrusted/invalid syntax.
             - **In-Book Full-Text Search, Highlights, Annotations & Library Progress Bars**: Search across every chapter of open \`.rbk\` / \`.epub\` / \`.fb2\` / \`.txt\` books via \`Ctrl/Cmd+F\` with Unicode diacritic-insensitive matching, Prev/Next hit navigation, and chapter-grouped snippets. Select any passage for a 4-color floating highlight & note popover (persisted atomically to \`annotations.json\`, context-disambiguated across DOM reloads), filter & edit notes in the tabbed reader sidebar, export notes as **Markdown (\`.md\`)** or **JSON (\`.json\`)**, and track reading completion right on **Library** cards (\`42% read · Ch. 3/7\`, \`Page 15/60\`, \`Finished\`, plus \`N notes\` badges).

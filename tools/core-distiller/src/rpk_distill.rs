@@ -639,7 +639,7 @@ fn merge_adjacent_tier2_assets(
         }
     }
     for pool_dir in candidate_dirs {
-        if !pool_dir.join("asset_index.json").is_file() {
+        if !GlobalAssetPool::has_pool(&pool_dir) {
             continue;
         }
         let Ok(src_pool) = GlobalAssetPool::open(&pool_dir) else {

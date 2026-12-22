@@ -46,11 +46,12 @@ Open [GitHub Releases](https://github.com/Raviolli1/Raivo-Archive/releases) and 
     ```bash
     sudo apt install ./Raivo.Archive_<version>_amd64.deb
     ```
-- **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.9.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—on Windows and macOS Raivo Archive downloads your architecture-matched installer, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the `.msi` or mounts the `.dmg` automatically (on Linux it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
+- **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.14.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—on Windows and macOS Raivo Archive downloads your architecture-matched installer, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the `.msi` or mounts the `.dmg` automatically (on Linux it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
 
 ### 2. Try It Right Away (Expanded Multi-Source Public-Domain & Open-Access Catalog)
 When you open Raivo Archive for the first time, click **Connect Public-Domain Starter Catalog** in the **Discover** tab:
-- This subscribes (opt-in, **1-click removable** anytime in **Sources**) to our cryptographically signed static shard hosted on GitHub Pages ([`https://raviolli1.github.io/Raivo-Archive/`](https://raviolli1.github.io/Raivo-Archive/)) indexing **105,500+ works** across five open ecosystems:
+- This subscribes (opt-in, **1-click removable** anytime in **Sources**) to our cryptographically signed static shard hosted on GitHub Pages ([`https://raviolli1.github.io/Raivo-Archive/`](https://raviolli1.github.io/Raivo-Archive/)) indexing **105,500+ works** across five open ecosystems plus a **real day-one canonical `.rpk` solid pack**:
+  - **Day-One Canonical `.rpk` Solid Pack** (30 classic public-domain novels packed with pinned Stage A `raivo-dict-en-prose-v1.zdict` for instant 1-piece `256 KiB` HTTP Range / BitTorrent v2 streaming and `.rbk` reading)
   - **Project Gutenberg** (~78,500 public-domain EPUBs)
   - **Internet Archive Public-Domain Swarms** (~14,000 most-downloaded non-Gutenberg works carrying **live BitTorrent `btih` infohashes** + WebSeed fallbacks)
   - **OAPEN Library** (~9,650 peer-reviewed open-access academic books with ISBNs, DOIs, and direct PDF/EPUB bitstreams)
@@ -79,16 +80,17 @@ Because Raivo Archive has **no central website to take down**, it unites **signe
 ### 4. Search, Inspect Editions, Download & Read Offline
 1. Open the **Discover** tab and type in the search bar (or press `/` anywhere in the app). Narrow and sort results by **Format**, **Language** (via dynamic native-script pills), **Years**, **Sort** (`Relevance`, `Newest Year`, `Oldest Year`, `Smallest File`, `Largest File`, `Most Popular`), **Source**, **STEM / Vector PDF**, or expand **More Filters** for exact **ISBN-13**, **DOI**, **File Size (MB)** bounds, and **P2P Swarms Only**, with removable active filter chips and full multi-page **Pagination** (`20` / `40` / `80` per page).
 2. Click any book title or **Details** to open the **Work Detail Drawer**, featuring a deterministic archival cover card, complete bibliographic metadata, live swarm / container-slice details, copyable cryptographic IDs (`ISBN-13`, `DOI`, `SHA-256`, `MD5`, `BT v2`, `BT v1`, and synthesized **BitTorrent Magnet URI**), and **all available editions & mirrors side-by-side** with individual 1-click downloads.
-3. Click **1-Click Download** (or pick any mirror) to cascade automatically across **Local Cache → Hot BT v2 → Cold Legacy v1 Slice → Legacy BT v1 Swarm → Open-Access / OPDS Mirrors**, promoting every downloaded book into your local rolling Hot v2 seeder.
-4. Read right inside the app across international formats:
-   - **Reflowable Books (`EPUB`, `FB2`, `FB2.ZIP` with legacy Windows-1251 Cyrillic support, `TXT`)**: Table-of-contents drawer, **Light Paper / Warm Sepia / Night Ink** themes, font scaling, inline illustrations, and persisted bookmarks.
+3. Click **1-Click Download** (or pick any mirror) to cascade automatically across **Local Cache → Hot BT v2 → Cold Legacy v1 Slice (including 1-piece `.rpk` Range / P2P streaming) → Legacy BT v1 Swarm → Open-Access / OPDS Mirrors**, auto-fetching pinned codecs when needed and promoting every downloaded book into your local rolling Hot v2 seeder.
+4. Read right inside the app across canonical and international formats—or **drag and drop** / **double-click** any `.rbk`, `.rpk`, `.epub`, `.pdf`, `.fb2`, `.cbz`, `.zdict`, or `.rnlm` file directly from your OS file manager to open, browse, or install it immediately:
+   - **Canonical Books & Solid Packs (`.rbk`/`.rbook`, `.rpk`)**: Instant local or 1-piece remote reading, **offline KaTeX typesetting** for LaTeX & Typst STEM formulas (zero network calls), 1-click **on-demand Tier 2 figure** and **Tier 3 low-OCR scan facsimile** hydration, and on-the-fly **EPUB 3.3 / HTML5** export.
+   - **Reflowable Books (`EPUB`, `FB2`, `FB2.ZIP` with legacy Windows-1251 Cyrillic support, `TXT`)**: Table-of-contents drawer, **Light Paper / Warm Sepia / Night Ink** themes, font scaling, inline illustrations, persisted bookmarks, **in-book full-text search (`Ctrl/Cmd+F`)** with diacritic-insensitive matching, and **4-color passage highlights & notes** exportable as **Markdown (`.md`)** or **JSON (`.json`)**.
    - **PDF (`PDF`)**: Bundled offline `pdfjs-dist` canvas renderer with zoom and saved page position.
    - **Comics, Manga & Scanned Archives (`CBZ`)**: Natural numeric page sorting, zoom/fit modes, page prefetching, and saved page bookmarks.
    - **External Formats (`DJVU`, `MOBI`, `AZW3`, `CBR`)**: 1-click **Open in System Reader** (SumatraPDF, Calibre, Okular, Evince, Preview) or direct **Send to KOReader / eReader** over Wi-Fi Sync with proper OPDS MIME types.
-5. Open the **Library** tab to browse your downloaded books:
+5. Open the **Library** tab to browse your downloaded books with live **reading-progress bars** and **note count badges**:
    - Click **Pin** on favorites so they are never evicted when your cache fills up.
    - Click **System Reader** on any book to launch it in your preferred OS viewer, or **Share NIP-35** on any Hot v2 book to announce it to your connected Nostr relays.
-   - Use **Import Local Book** to add your own DRM-free `.epub`, `.pdf`, `.fb2`, `.fb2.zip`, `.cbz`, `.djvu`, `.mobi`, `.azw3`, or `.txt` files to your shelf and serve them to your eReader.
+   - Use **Import Local Book** (or drag and drop onto the window) to add your own DRM-free `.rbk`, `.rpk`, `.epub`, `.pdf`, `.fb2`, `.fb2.zip`, `.cbz`, `.djvu`, `.mobi`, `.azw3`, or `.txt` files to your shelf and serve them to your eReader.
 
 ### 5. Send Books to Your eReader (KOReader, Kindle, Kobo, or Phone)
 No USB cables or cloud accounts needed—Raivo Archive includes a local Wi-Fi shelf that stays strictly inside your home network.
@@ -96,7 +98,7 @@ No USB cables or cloud accounts needed—Raivo Archive includes a local Wi-Fi sh
 1. Make sure your computer and your eReader/phone are on the **same Wi-Fi network**.
 2. Click **Send to eReader** in the top-right corner and start local Wi-Fi Sync.
 3. Connect from your device:
-   - **KOReader / Moon+ Reader / PocketBook**: Open **Search → OPDS catalog → Add catalog** on your eReader and enter the **OPDS Catalog URL** displayed in the window (along with the 6-digit PIN if enabled).
+   - **KOReader / Moon+ Reader / PocketBook**: Open **Search → OPDS catalog → Add catalog** on your eReader and enter the **OPDS Catalog URL** displayed in the window (along with the 6-digit PIN if enabled). Canonical `.rbk` books are synthesized **on the fly into EPUB 3.3 / HTML5** (with raw `.rbk` also available).
    - **Kindle / Kobo / Phone**: Scan the on-screen **QR code** or open the **Browser Shelf** URL in your eReader's web browser, then tap any book to download it straight onto your device.
 
 ### 6. Customize Storage, Updates & How You Contribute Back
@@ -106,6 +108,7 @@ Simply keeping Raivo Archive open helps keep popular books fast and available fo
   - **Choose where books are saved**: Under **Downloaded Books Storage Location**, click **Browse…** to pick any local folder, external drive, or synced directory, optionally check **Move existing downloaded books** to migrate your library and re-attach Hot v2 seeds automatically (including across drives), click **Open Folder** to view your books in Explorer/Finder, or **Reset to Default** anytime.
   - **Give more (or less) space**: Drag **Rolling Cache Budget** anywhere from `1 GiB` to `200 GiB`.
   - **Control bandwidth**: Set **Upload Rate Limit** (`0` = unlimited) or uncheck **Auto-seed cached Hot v2 books in background** when on a metered/mobile connection.
+  - **Shrink the swarm organically (opt-in)**: Enable **Canonicalize reflowable downloads to `.rbk` on promote** (`canonicalize_on_promote`) to transcode downloaded `EPUB`/`FB2`/`TXT`/`MD` books into compact `.rbk` files before seeding them to the Hot v2 swarm.
   - **Use a VPN, Tor, or I2P**: Under **Swarm Privacy Transport**, switch from Direct Clearnet to **I2P SAM v3 Bridge**, **SOCKS5 Proxy**, or **WireGuard / VPN Interface Bind**, then click **Apply Seeding & Privacy Policy**.
 - **Other non-technical ways to help**: Share `raivo://` invite links or exported Curator Packs with friends, seed your favorite public-domain or open-access books by importing and pinning them, or report bugs and usability issues on [GitHub Issues](https://github.com/Raviolli1/Raivo-Archive/issues).
 
@@ -231,11 +234,12 @@ You do **not** need a server, database, Python toolchain, or manual manifest scr
    - **Existing `.torrent` Folders** (extracts v1/v2 infohashes, trackers, and `BEP 19` WebSeeds).
    - **Your Local Raivo Library** (all cached books or pinned favorites only).
 4. Click **Preview Sources** to verify format/language counts and deduplication, then click **Build & Sign Curator Shard**.
-5. Raivo generates and persists your Ed25519 keypair, optionally promotes local folder books into live Hot BitTorrent v2 swarms, compiles a `128 KiB` `multilingual_v1` Tantivy shard + `shard.torrent`, signs & verifies `root_manifest.json` (auto-incrementing `sequence` on every update), subscribes locally in Discover, and assembles a zero-CDN static site (`index.html`, `.nojekyll`, `catalog/*`, `curator-pack.json`, and a 1-click `raivo://subscribe?...` invite). Drop the output folder onto **GitHub Pages**, **Cloudflare Pages**, **Netlify Drop**, **IPFS**, or a **Tor Onion** mirror!
+5. Raivo generates and persists your Ed25519 keypair, optionally promotes local folder books into live Hot BitTorrent v2 swarms, compiles a `128 KiB` `multilingual_v1` Tantivy shard + `shard.torrent`, signs & verifies `root_manifest.json` (auto-incrementing `sequence` on every update), subscribes locally in Discover, and assembles a zero-CDN static site (`index.html`, `.nojekyll`, `catalog/*`, `curator-pack.json`, and a 1-click `raivo://subscribe?...` invite). Enable the opt-in **Distill local books into `.rpk` Solid Pack** toggle to also emit piece-aligned `catalog/packs/*.rpk`, deduplicate Tier 2 assets into `catalog/tier2_assets/`, and train/pin Stage A `raivo-dict-*.zdict` dictionaries in `root_manifest.json`. Drop the output folder onto **GitHub Pages**, **Cloudflare Pages**, **Netlify Drop**, **IPFS**, or a **Tor Onion** mirror!
 
 ### 2. One-Command CLI (`curator-cli publish-shard`)
 ```bash
 # Auto-generates curator.key.json (0600) on first run and auto-increments sequence on repeat runs:
+# Add --distill-rpk (or configure [rpk] in curator.toml) to emit .rpk solid packs & pinned Stage A .zdict codecs.
 cargo run --release -p curator-cli -- publish-shard \
   --name "World Literature Collective" \
   --description "Multilingual public-domain classics" \
@@ -255,19 +259,47 @@ Click **Use this template** on **[`Raviolli1/raivo-curator-template`](https://gi
 ## Core Features
 
 ### Native Desktop & Mobile Reader (`apps/reader-tauri`)
-- **Turnkey In-App Curator Publishing ("Publish a Shard in 5 Minutes")**: Built-in **Publish a Shard** studio modal (accessible from **Sources** and **Library**) ingests Calibre libraries (`metadata.db`), local book folders, bibliographic CSV/TSV/JSON/NDJSON/Parquet files, magnet/swarm lists, `.torrent` folders, and the user's local Raivo Library—compiling a `128 KiB` `multilingual_v1` Tantivy shard + optional `shard.torrent` & offline SQLite FTS5 bundle, managing persistent Ed25519 curator identities with automatic monotonic `sequence` increments, optionally seeding local books as live Hot BitTorrent v2 swarms, and exporting a ready-to-deploy zero-CDN static site (`index.html`, `curator-pack.json`, `raivo://subscribe?...`) alongside `curator-cli publish-shard` and the `templates/curator-pages-starter/` GitHub Pages kit.
+- **Turnkey In-App Curator Publishing ("Publish a Shard in 5 Minutes")**: Built-in **Publish a Shard** studio modal (accessible from **Sources** and **Library**) ingests Calibre libraries (`metadata.db`), local book folders (including `.rbk`/`.rbook` outputs from `raivo-ocr-worker`), bibliographic CSV/TSV/JSON/NDJSON/Parquet files, magnet/swarm lists, `.torrent` folders, and the user's local Raivo Library—compiling a `128 KiB` `multilingual_v1` Tantivy shard + optional `shard.torrent`, offline SQLite FTS5 bundle, and opt-in **`.rpk` Solid Pack + pinned Stage A `.zdict`**, managing persistent Ed25519 curator identities with automatic monotonic `sequence` increments, optionally seeding local books as live Hot BitTorrent v2 swarms, and exporting a ready-to-deploy zero-CDN static site (`index.html`, `curator-pack.json`, `raivo://subscribe?...`) alongside `curator-cli publish-shard` and the `templates/curator-pages-starter/` GitHub Pages kit.
 - **Multilingual Search, Sorting, Pagination & Rich Filters**: Query across subscribed Raivo Curators, imported Swarm Tracker feeds, external OPDS 1.2/2.0 libraries, and Nostr NIP-35 torrent relays in parallel by full text, exact **ISBN-13** (auto-normalized), **DOI**, format, language, publication year range, **file size bounds (MB)**, **P2P Swarms Only**, source, and STEM/vector flag—with **6 sort modes** (`Relevance`, `Newest Year`, `Oldest Year`, `Smallest File`, `Largest File`, `Most Popular`), removable active filter chips, true multi-page **pagination** (`20`/`40`/`80` per page), the **`multilingual_v1`** analyzer (CJK bigrams, Latin diacritics, Arabic/Cyrillic/Greek normalization, and typo recovery), live disjunctive **Dynamic Language & Format Facets**, and 100% parity with air-gapped offline SQLite FTS5.
 - **Work Detail Drawer & Side-by-Side Editions**: Click any Discover or Library title (or **Details**) to open an RTL-safe slide-over drawer with a deterministic archival cover card, complete bibliographic metadata, swarm/container-slice snapshot, copyable cryptographic & bibliographic IDs (`ISBN-13`, `DOI`, `SHA-256`, `MD5`, `BT v2`, `BT v1`, and synthesized **Magnet URI**), and all merged mirrors side-by-side with individual 1-click download controls.
 - **Built-In UI Localization (`i18n`) & Arabic RTL Layout**: Switch instantly between **9 built-in interface languages** (**English**, **Español**, **简体中文**, **Français**, **Deutsch**, **Русский**, **Português**, **العربية** with full logical-CSS **RTL** layout mirroring, and **日本語**) or automatic OS locale detection from the topbar globe selector or **Settings → Interface Language & Localization** (persisted atomically in `reader_settings.json`), with native-script labels for 50+ ISO 639-1/639-2 catalog languages.
 - **Swarm Tracker & Magnet Feed Importer**: Paste any third-party swarm tracker URL or JSON/NDJSON/CSV/magnet export in **Sources → Import Swarm Tracker / Magnet Feed**, filter by seeder count or keyword, preview endangered swarms, compile into a local searchable Discover shard (carrying live `v1`/`v2` infohashes and announce trackers for 1-click download & Hot v2 promotion), or export a ready-to-run `library-pin --catalog` JSON.
 - **Nostr Community Directory (`NIP-78`) & NIP-35 Torrent Feeds (`kind: 2003`)**: Pure-Rust `wss://` / `ws://` (native TLS + `SOCKS5h` Tor proxy) Nostr client with strict **BIP-340 Schnorr** (`k256`) signature verification, NIP-11 capability probing, and NIP-50 search. Discover & publish signed Raivo Curators across decentralized relays with zero central directory, search live NIP-35 book torrents with tracker injection into `libtorrent-rasterbar`, and share local Hot v2 books back as signed NIP-35 events.
 - **OPDS 1.2 & OPDS 2.0 Client**: Connect open digital libraries (ManyBooks, Project Gutenberg Live OPDS, Open Library OPDS 2.0, Standard Ebooks Patrons) or any self-hosted Calibre-Web, Kavita, Komga, or Tor `.onion` OPDS catalog with OpenSearch / RFC 6570 auto-discovery, optional local Basic Auth credentials, 1-hop acquisition link resolution (EPUB, PDF, FB2, CBZ, DJVU, MOBI, AZW3, TXT), and automatic fallback downloads into Hot BitTorrent v2 seeding.
-- **1-Click Downloads & Gentle Background Seeding**: Automatically resolves books from local cache, fast per-file BitTorrent v2 swarms, institutional open-access `BEP 19` WebSeeds, or surgical legacy v1 container piece slices. Defaults to a polite **10 GiB rolling LRU cache** (user-pinned favorites are never evicted) and a **256 KiB/s background upload cap**.
+- **1-Click Downloads, 1-Piece `.rpk` Streaming & Gentle Background Seeding**: Automatically resolves books from local cache, fast per-file BitTorrent v2 swarms, institutional open-access `BEP 19` WebSeeds, HTTP `Range:` (`206 Partial Content`) 1-piece `.rpk` streaming, or surgical legacy v1 container piece slices—auto-fetching missing pinned codecs on demand. Defaults to a polite **10 GiB rolling LRU cache** (user-pinned favorites are never evicted), a **256 KiB/s background upload cap**, and opt-in `canonicalize_on_promote` `.rbk` transcoding.
 - **Configurable Books Storage Location**: Choose any custom local or external folder for downloaded books via a native OS folder picker (`Settings → Downloaded Books Storage Location`), with writability verification, one-click folder opening, Reset to Default, and optional safe cross-drive migration that detaches and re-attaches Hot v2 seeds cleanly.
 - **In-App GitHub Release Updater & Version Tooltip**: Topbar version badge with hover tooltip and update popover checks official GitHub Releases (respecting `SOCKS5h` and fail-closed `I2P SAM` privacy modes), selects the matching OS/CPU architecture asset, verifies downloaded Windows `.msi` and macOS `.dmg` installers against unified `SHA256SUMS.txt`, and launches or mounts updates cleanly.
-- **Built-In Multi-Format Offline Reader (`EPUB`, `FB2`/`FB2.ZIP`, `CBZ`, `TXT`, `PDF`) & System Viewer**: Pure-Rust parsers with zero external C/C++ codecs—supporting EPUB 2/3, **FictionBook 2.0 (`.fb2` / `.fb2.zip`, including legacy Windows-1251 Cyrillic & inline images)**, chapter-chunked **TXT**, natural-sorted **CBZ** comic/manga archives with page prefetching and zoom, bundled offline `pdfjs-dist` PDF canvas rendering, strict XSS-safe HTML sanitization, persisted reading bookmarks, and 1-click **Open in System Reader** for `.djvu`, `.mobi`, `.azw3`, and `.cbr`.
-- **Send to eReader / KOReader Wi-Fi Sync**: One-click embedded local LAN server exposing a standard **OPDS 1.2 Acquisition Feed** (`/opds` for KOReader, Moon+ Reader, PocketBook, and Calibre, serving standard MIME types for `EPUB`, `PDF`, `FB2`, `DJVU`, `CBZ`, `CBR`, `MOBI`, `AZW3`, and `TXT`), a zero-JS E-Ink browser shelf (`/`) for Kindle and Kobo, an offline-generated SVG QR code, and an optional 6-digit pairing PIN.
-- **Desktop & Mobile Ready**: Native Tauri v2 application with official GitHub Release installers for **Windows (`.msi`)**, **macOS (Apple Silicon & Intel `.dmg`)**, and **Linux (`.AppImage`, `.deb`, and `.flatpak`)**, plus Android (SDK ≥ 24) and iOS (≥ 15.0) mobile targets.
+- **Built-In Multi-Format Offline Reader (`RBK`, `RPK`, `EPUB`, `FB2`/`FB2.ZIP`, `CBZ`, `TXT`, `PDF`), Offline KaTeX & Annotations**: Pure-Rust parsers with zero external C/C++ codecs—supporting canonical **`.rbk`/`.rbook`** & **`.rpk`** packs (with on-the-fly **EPUB 3.3 / HTML5** export and 1-click **on-demand Tier 2 figure / Tier 3 low-OCR scan facsimile** hydration), **offline WOFF2-only KaTeX math typesetting** for LaTeX & Typst STEM formulas (zero CDN calls, 1-click `TeX` copy, RTL isolation), **in-book Unicode diacritic-insensitive search (`Ctrl/Cmd+F`)**, **4-color passage highlights & annotations** persisted atomically with **Markdown/JSON export**, **Library card reading-progress bars & note badges**, EPUB 2/3, **FictionBook 2.0 (`.fb2` / `.fb2.zip`, including legacy Windows-1251 Cyrillic & inline images)**, chapter-chunked **TXT**, natural-sorted **CBZ** comic/manga archives with page prefetching and zoom, bundled offline `pdfjs-dist` PDF canvas rendering, strict XSS-safe HTML sanitization, **full-window drag-and-drop & cross-platform OS file associations** (`.rbk`, `.rpk`, `.epub`, `.pdf`, `.fb2`, `.cbz`, `.zdict`, `.rnlm`), and 1-click **Open in System Reader** for `.djvu`, `.mobi`, `.azw3`, and `.cbr`.
+- **Send to eReader / KOReader Wi-Fi Sync**: One-click embedded local LAN server exposing a standard **OPDS 1.2 Acquisition Feed** (`/opds` for KOReader, Moon+ Reader, PocketBook, and Calibre, synthesizing **`.rbk` → EPUB 3.3 / HTML5 on the fly** and serving standard MIME types for `RBK`, `EPUB`, `PDF`, `FB2`, `DJVU`, `CBZ`, `CBR`, `MOBI`, `AZW3`, and `TXT`), a zero-JS E-Ink browser shelf (`/`) for Kindle and Kobo, an offline-generated SVG QR code, and an optional 6-digit pairing PIN.
+- **Desktop & Mobile Ready**: Native Tauri v2 application with official GitHub Release installers for **Windows (`.msi`)**, **macOS (Apple Silicon & Intel `.dmg`)**, and **Linux (`.AppImage`, `.deb`, and sandboxed `.flatpak`)**, plus Android (SDK ≥ 24) and iOS (≥ 15.0) mobile targets.
+
+### Canonical `.rbk` IR, Piece-Aligned `.rpk` Solid Packs, Stage A `ZstdDict` & GPU VLM-OCR (`canonical-ir`, `corpus-pack`, `tools/ocr-worker`)
+- **Compact Streaming CBOR `.rbk` IR (`crates/canonical-ir`)**: Deconstructs `EPUB`, `FB2`, `TXT`, `MD`, born-digital `PDF`, and VLM-OCR outputs into integer-keyed streaming canonical CBOR ASTs (tagged array fast-path for prose paragraphs, raw 32-byte SHA-256 digests, strict decode validation) with MinHash/SimHash work clustering, structural `EditionDelta` diffs, allowlisted font stripping, and hardened PDF ingestion tracking per-font `/ToUnicode` CMaps plus PDF 1.5+ `/Type /ObjStm` compressed object streams.
+- **Piece-Aligned `.rpk` Solid Packs & Stage A `ZstdDict` (`crates/corpus-pack`)**: Sorts books by `(language, domain, author, work_cluster_id, simhash)`, encodes sibling editions as intra-frame deltas, packs frames aligned to BitTorrent piece boundaries using **same-bucket lookahead backfill** and fast **level-1 fit probing** before flushing at full compression level, and supports content-addressed pinned Stage A `.zdict` dictionaries (plus extensible codec slots for future Stage B entropy coders).
+- **2-Level Sharded SQLite `GlobalAssetPool`**: Deduplicates Tier 2 figures, diagrams, and covers under `assets/<ab>/<cd>/<sha256>.<ext>` backed by WAL-mode `asset_index.sqlite` with zero-index `O(1)` direct disk reads (and automatic legacy 1-level `asset_index.json` migration).
+- **Turnkey GPU VLM-OCR Batch Worker (`tools/ocr-worker`)**: Pure-Rust, crash-safe resumable worker with parallel CPU triage (`scan` → `ocr_queue.jsonl`), GPU batching (`run` against local `vLLM`/`olmOCR`/`Qwen2.5-VL`/`SGLang`/`Ollama`, `MinerU`, or `Docling Serve` with token `logprobs` confidence calibration and hybrid born-digital page skipping), and offline OCR dump import (`import-ocr`)—emitting `books/<sha>.rbk`, `tier2_assets/`, and `tier3_facsimiles/` + optional v2 torrents.
+
+#### Real-Corpus Project Gutenberg Benchmark (Stage A `ZstdDict`)
+Measured via `python3 scripts/benchmark_rpk_corpus.py` across 30 real public-domain Project Gutenberg EPUBs (`256 KiB` piece size, Zstd level 6, `max_books_per_frame = 12`):
+
+| Metric | Value |
+| :--- | :--- |
+| Books distilled (skipped) | 30 (0) |
+| Raw EPUB total | 197.5 MiB (207,141,866 B) |
+| Compact `.rbk` CBOR total | 19.8 MiB (20,788,443 B) |
+| Stage A dictionary (`zdict`) | 112.0 KiB (114,688 B) |
+| Solid compressed frames | 6.9 MiB (18 frames: 8×1p, 10×multi) |
+| Frame alignment pad (excl. Piece 0) | 584.6 KiB (7.61% of frame pieces) |
+| Piece 0 shard header pad | 255.9 KiB |
+| Final `.rpk` text core | 7.7 MiB (8,068,550 B) |
+| Tier 2 deduplicated assets | 188.3 MiB (1,152 unique blobs) |
+| Ratio: `.rbk` / solid compressed | **2.86×** |
+| Ratio: raw EPUB / solid compressed | **28.51×** |
+| Ratio: raw EPUB / `.rpk` text core | **25.67×** |
+| Ratio: raw EPUB / (`.rpk` + Tier 2) | **1.01×** |
+| Dict training / distill + pack time | 9.60s / 16.22s (541 ms/book) |
+
+> **Why `.rpk` text core is `25.67×` smaller while `.rpk + Tier 2` is `1.01×`:** Project Gutenberg's illustrated EPUBs are ~95% embedded raster plates (`188.3 MiB` of images in those 30 editions, notably *The Count of Monte Cristo* at 80.7 MiB and *Treasure Island* at 47.2 MiB). Separating prose/structure into Tier 1 (`.rpk`, **7.7 MiB**) and deduplicated media into Tier 2 lets readers stream and mirror the complete textual core at **~26× lower storage** while hydrating images strictly on demand.
 
 ### Zero-Backend Static Sharded Search (`crates/tantivy-p2p-vfs`, `crates/index-compiler`)
 - Compiles multi-million-item catalogs into single-segment immutable Tantivy shards using the script-aware **`multilingual_v1`** Unicode/CJK/diacritic analyzer (backward-compatible with legacy `en_stem` shards) partitioned into content-addressed `128 KiB` SHA-256 chunks packaged in piece-aligned BitTorrent v2 / hybrid torrents.
@@ -353,28 +385,36 @@ Raivo-Archive/
 ├── packaging/
 │   └── flatpak/                           # Flatpak manifest (org.gnome.Platform//49), .desktop handler, and AppStream metadata
 ├── scripts/
+│   ├── benchmark_rpk_corpus.py            # Repeatable 30-book Project Gutenberg .rbk/.rpk Stage A benchmark
 │   ├── build-linux-flatpak.sh             # Single-file .flatpak bundler with in-runtime ldd verification
+│   ├── build_starter_rpk_shard.py         # Starter Catalog .rpk solid pack & Stage A ZstdDict builder
 │   ├── package-macos-dmg.sh               # Self-contained macOS .app dylib bundler, ad-hoc signer, and UDZO .dmg packager
 │   └── publish_starter_pages.py           # Static GitHub Pages bundle & landing page assembler
+├── templates/
+│   └── curator-pages-starter/             # 1-click GitHub Pages curator template (5-minute publishing kit)
 ├── apps/
-│   └── reader-tauri/                      # Native Desktop & Mobile reader (Tauri v2 + Svelte 5 + pdfjs-dist)
-│       ├── src/                           # Faceted search UI, built-in EPUB/PDF/FB2/CBZ/TXT reader, KOReader QR Wi-Fi Sync
-│       └── src-tauri/                     # Desktop/mobile Rust shell, MSI/DMG/deb/AppImage config, typed IPC commands
+│   └── reader-tauri/                      # Native Desktop & Mobile reader (Tauri v2 + Svelte 5 + pdfjs-dist + KaTeX)
+│       ├── src/                           # Faceted search UI, built-in RBK/RPK/EPUB/PDF/FB2/CBZ/TXT reader, notes & Wi-Fi Sync
+│       └── src-tauri/                     # Desktop/mobile Rust shell, MSI/DMG/deb/AppImage config, file associations & IPC
 ├── crates/
 │   ├── archive-schema/                    # Canonical ContainerOffsetRecord, MultiHasher, streaming O(log N) BEP 52 Merkle roots
+│   ├── canonical-ir/                      # Compact streaming CBOR .rbk IR, MinHash/SimHash clustering, EditionDelta, hardened PDF/EPUB ingest
 │   ├── container-index/                   # Zero-copy bencode, BitTorrent v1/v2/hybrid parser, TAR & ZIP/ZIP64 scanners, Parquet I/O
+│   ├── corpus-pack/                       # Piece-aligned .rpk solid packs, backfill/probing, Stage A ZstdDict, 2-level SQLite GlobalAssetPool
+│   ├── neural-codec/                      # Versioned pluggable entropy codec interface (Stage B placeholder / future work)
 │   ├── libtorrent-bridge/                 # Safe cxx C++17/Rust FFI over libtorrent-rasterbar 2.0 (Unix pkg-config & Windows MSVC/vcpkg)
 │   ├── bt-slicer/                         # Crash-consistent CasStore, zero-metadata BEP 3 wire piece slicer, Cold-to-Hot client
 │   ├── tantivy-p2p-vfs/                   # 128 KiB chunked Tantivy VFS Directory (LRU + disk cache), HTTPS/Tor/P2P fetchers, SQLite FTS5
 │   ├── index-compiler/                    # Parquet -> chunked Tantivy base/delta compiler + trained zstd dictionary SQLite FTS5 builder
 │   ├── manifest/                          # Ed25519 & M-of-N manifests, PKARR z-base-32, BEP 44 DHT, Nostr WS, Tor SOCKS5h, federated search
 │   ├── pin-daemon/                        # Library@Home auto-pinning engine, BEP 33 estimator, weighted balancer, I2P SAM/SOCKS5/WG kill-switch
-│   └── reader-core/                       # Pure-native application backend, remote curator sync, 5-tier download, 10 GiB seeder, EPUB/FB2/CBZ/OPDS
+│   └── reader-core/                       # Pure-native application backend, remote curator sync, .rpk Range streaming, annotations, EPUB/FB2/CBZ/OPDS
 ├── tools/
 │   ├── container-indexer/                 # Legacy archive offset scanner & remote BEP 9 / ZIP-tail harvester (`index`, `harvest`, `inspect-torrent`, `verify-slice`)
-│   ├── core-distiller/                    # Rolling BitTorrent v2 core packager & Cold-to-Hot CLI (`distill-v2`, `fetch`, `seed`)
+│   ├── core-distiller/                    # Rolling BT v2 & .rpk packager (`distill-v2`, `distill-rpk`, `train-dict`, `fetch`, `seed`)
+│   ├── ocr-worker/                        # Resumable GPU VLM-OCR batch worker (`scan`, `run`, `import-ocr`) -> .rbk + Tier 2/3
 │   ├── search-index/                      # Search shard compiler & query CLI (`compile`, `compile-delta`, `build-offline-sqlite`, `query`)
-│   ├── curator-cli/                       # Governance & publishing CLI (`keygen`, `init-policy`, `init-manifest`, `co-sign`, `invite`, `export-pack`, `publish`, `resolve`)
+│   ├── curator-cli/                       # Governance & publishing CLI (`keygen`, `init-policy`, `init-manifest`, `publish-shard`, `co-sign`, `invite`, `export-pack`, `publish`, `resolve`)
 │   └── library-pin/                       # Headless volunteer auto-pinning CLI (`library-pin --disk-budget 500GB --transport i2p --curator ... --swarm-tracker ...`)
 ├── deploy/
 │   ├── Dockerfile.library-pin             # Multi-stage non-root container image for `library-pin`
@@ -405,7 +445,7 @@ $env:VCPKG_DEFAULT_TRIPLET = "x64-windows-static-md-rel"
 cd apps\reader-tauri
 npm ci
 npx @tauri-apps/cli@2 build --bundles msi
-# Output: target\release\bundle\msi\Raivo Archive_0.9.0_x64_en-US.msi
+# Output: target\release\bundle\msi\Raivo Archive_0.14.0_x64_en-US.msi
 ```
 
 ### macOS (Apple Silicon & Intel `.dmg` via Homebrew)
@@ -419,7 +459,7 @@ npm --prefix apps/reader-tauri ci
 # Bundle Homebrew dylibs into Contents/Frameworks, ad-hoc sign, and build a self-contained .dmg
 scripts/package-macos-dmg.sh \
   "target/release/bundle/macos/Raivo Archive.app" \
-  "Raivo.Archive_0.9.0_$(uname -m).dmg"
+  "Raivo.Archive_0.14.0_$(uname -m).dmg"
 ```
 
 ### Linux (Ubuntu 24.04 / Debian — `.deb`, `.AppImage` & `.flatpak`)
@@ -438,7 +478,7 @@ make test
 (cd apps/reader-tauri && APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true npx @tauri-apps/cli@2 build --bundles deb,appimage)
 
 # Build a sandboxed single-file .flatpak (requires Flathub org.gnome.Platform//49 & org.gnome.Sdk//49)
-scripts/build-linux-flatpak.sh target/release/reader-tauri Raivo.Archive_0.9.0_x86_64.flatpak
+scripts/build-linux-flatpak.sh target/release/reader-tauri Raivo.Archive_0.14.0_x86_64.flatpak
 
 # Or launch directly without packaging
 cargo run --release -p reader-tauri
@@ -575,6 +615,29 @@ cargo run --release -p library-pin -- \
 cargo run --release -p library-pin -- \
   --disk-budget 500GB --transport i2p --i2p-sam 127.0.0.1:7656 \
   --catalog /data/root_manifest_v1.json --storage-dir /var/lib/library-pin
+```
+
+### 5. Distill `.rpk` Solid Packs, Run GPU VLM-OCR & Benchmark Stage A
+```bash
+# Train an immutable Stage A Zstandard dictionary over canonical .rbk ASTs
+cargo run --release -p core-distiller -- train-dict \
+  --input-dir ./books --output-dir ./codecs \
+  --language en --domain prose --dict-version 1 --codec-id raivo-dict-en-prose-v1
+
+# Distill EPUB/PDF/FB2/TXT/MD/.rbk books into piece-aligned .rpk solid packs + 2-level SQLite Tier 2 pool
+cargo run --release -p core-distiller -- distill-rpk \
+  --input-dir ./books --output-dir ./rpk_out \
+  --piece-size 262144 --dict-dir ./codecs
+
+# Triage scanned vs born-digital PDFs and run resumable GPU VLM-OCR (see tools/ocr-worker/README.md)
+cargo run --release -p ocr-worker -- scan --input-dir ./raw_pdfs --output-dir ./ocr_out --emit-born-digital
+cargo run --release -p ocr-worker -- run --queue ./ocr_out/ocr_queue.jsonl --output-dir ./ocr_out \
+  --backend openai-vision --endpoint http://127.0.0.1:8000/v1 --model allenai/olmOCR-7B-0225-preview
+# Or convert existing olmOCR/MinerU/Docling dumps offline:
+cargo run --release -p ocr-worker -- import-ocr --input-dir ./ocr_dumps --pdf-dir ./raw_pdfs --output-dir ./ocr_out
+
+# Reproduce the 30-book Project Gutenberg Stage A benchmark table
+python3 scripts/benchmark_rpk_corpus.py
 ```
 
 ---

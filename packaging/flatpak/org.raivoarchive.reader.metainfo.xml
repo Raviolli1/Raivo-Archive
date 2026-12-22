@@ -31,6 +31,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.14.0" date="2026-12-22">
+      <description>
+        <p>Compact streaming integer-keyed CBOR .rbk encoding, .rpk same-bucket lookahead backfill &amp; fast level-1 compression probing, 2-level sharded SQLite GlobalAssetPool (with adjacent-pool merge fix), hardened per-font CMap &amp; /ObjStm PDF/EPUB ingestion, opt-in Cold-to-Hot .rbk canonical promotion, refreshed README documentation, and verified 30-book Project Gutenberg Stage A benchmarks.</p>
+      </description>
+    </release>
     <release version="0.13.0" date="2026-12-21">
       <description>
         <p>Offline KaTeX math typesetting for LaTeX &amp; Typst STEM formulas in ReaderModal (zero network calls, WOFF2-only bundled fonts), in-book Unicode diacritic-insensitive full-text search (Ctrl/Cmd+F), 4-color passage highlights &amp; annotations with Markdown/JSON export, Library card reading-progress bars &amp; note badges, and full-window drag-and-drop plus cross-platform OS file associations for .rbk, .rpk, .epub, .pdf, .fb2, .cbz, .zdict, and .rnlm.</p>

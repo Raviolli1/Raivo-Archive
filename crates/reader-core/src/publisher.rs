@@ -773,7 +773,7 @@ pub fn distill_ingested_books_to_rpk(
     }
 
     asset_pool.flush().map_err(|e| {
-        ReaderCoreError::InvalidRequest(format!("flush Tier 2 asset_index.json failed: {e}"))
+        ReaderCoreError::InvalidRequest(format!("flush Tier 2 GlobalAssetPool failed: {e}"))
     })?;
 
     // Group canonical books by `(language, domain)` for high-locality solid packing.
@@ -1073,7 +1073,7 @@ fn merge_adjacent_publisher_tier2_assets(
         }
     }
     for pool_dir in candidate_dirs {
-        if !pool_dir.join("asset_index.json").is_file() {
+        if !GlobalAssetPool::has_pool(&pool_dir) {
             continue;
         }
         let Ok(src_pool) = GlobalAssetPool::open(&pool_dir) else {
@@ -1108,6 +1108,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ReaderCoreError> {
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target)?;
         } else if entry.file_type().is_file() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.ends_with(".sqlite-wal")
+                    || name.ends_with(".sqlite-shm")
+                    || name.ends_with(".sqlite-journal")
+                    || name.ends_with(".tmp")
+                {
+                    continue;
+                }
+            }
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -3621,5 +3630,64 @@ mod tests {
         // Re-running resolve_next_sequence automatically advances to sequence #2!
         let seq2 = resolve_next_sequence(None, 0, &site_dir, None, None);
         assert_eq!(seq2, 2);
+    }
+
+    #[test]
+    fn merge_adjacent_publisher_tier2_assets_reads_sqlite_pool_without_legacy_json() {
+        use canonical_ir::{ingest_text_bytes, AssetKind, AssetRef};
+        use sha2::{Digest, Sha256};
+
+        let tmp = tempdir().unwrap();
+        let books_dir = tmp.path().join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        let book_path = books_dir.join("sample.rbk");
+        let src_pool_dir = tmp.path().join("tier2_assets");
+        let dest_pool_dir = tmp.path().join("dest_tier2_assets");
+
+        let png = b"\x89PNG\r\n\x1a\nSQLITE_MERGE_REGRESSION_TEST_0123456789".to_vec();
+        let png_sha = hex::encode(Sha256::digest(&png));
+        let asset_meta = AssetRef {
+            sha256: png_sha.clone(),
+            kind: AssetKind::FigureImage,
+            mime_type: "image/png".to_owned(),
+            byte_len: png.len() as u64,
+            width: Some(8),
+            height: Some(8),
+            original_name: Some("fig.png".to_owned()),
+            font_family_token: None,
+        };
+
+        // Populate a SQLite-only sibling Tier 2 pool (no legacy asset_index.json).
+        {
+            let mut src_pool = GlobalAssetPool::open(&src_pool_dir).unwrap();
+            src_pool
+                .put_asset(&ExtractedAsset {
+                    meta: asset_meta.clone(),
+                    bytes: png.clone(),
+                })
+                .unwrap();
+            src_pool.flush().unwrap();
+        }
+        assert!(src_pool_dir.join("asset_index.sqlite").is_file());
+        assert!(!src_pool_dir.join("asset_index.json").exists());
+
+        let mut ingested = ingest_text_bytes(
+            b"# Regression Sample\n\nBody text for SQLite Tier 2 merge test.\n",
+            "md",
+            "Regression Sample",
+        )
+        .unwrap();
+        ingested.book.assets.push(asset_meta);
+
+        let mut dest_pool = GlobalAssetPool::open(&dest_pool_dir).unwrap();
+        merge_adjacent_publisher_tier2_assets(&book_path, &ingested.book, &mut dest_pool);
+        dest_pool.flush().unwrap();
+
+        let copied = dest_pool
+            .get_asset(&png_sha)
+            .unwrap()
+            .expect("SQLite-only sibling pool blob must be merged into destination pool");
+        assert_eq!(copied.bytes, png);
+        assert_eq!(copied.mime_type, "image/png");
     }
 }
