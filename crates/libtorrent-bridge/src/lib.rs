@@ -192,6 +192,14 @@ impl LibtorrentSession {
         Ok(self.inner.remove_torrent(handle_id, delete_files)?)
     }
 
+    pub fn pause_torrent(&self, handle_id: i64) -> Result<(), BridgeError> {
+        Ok(self.inner.pause_torrent(handle_id)?)
+    }
+
+    pub fn resume_torrent(&self, handle_id: i64) -> Result<(), BridgeError> {
+        Ok(self.inner.resume_torrent(handle_id)?)
+    }
+
     pub fn set_all_piece_priorities(
         &self,
         handle_id: i64,
@@ -428,6 +436,33 @@ mod tests {
     fn linked_libtorrent_is_2_x() {
         let v = version();
         assert!(v.starts_with("2."), "expected libtorrent 2.x, got {v}");
+    }
+
+    #[test]
+    fn pause_and_resume_torrent_updates_status_flag() {
+        let dir = tempdir().unwrap();
+        let sample = dir.path().join("pause_test.bin");
+        fs::write(&sample, vec![0x42u8; 32_768]).unwrap();
+        let created = create_torrent(&sample, 16_384, true, vec![], "pause-test").unwrap();
+
+        let session = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        let hid = session
+            .add_torrent_bytes(&created.torrent_bytes, dir.path(), true, false, false)
+            .unwrap();
+
+        session.pause_torrent(hid).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            session.status(hid).unwrap().is_paused,
+            "pause_torrent must set status.is_paused"
+        );
+
+        session.resume_torrent(hid).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !session.status(hid).unwrap().is_paused,
+            "resume_torrent must clear status.is_paused"
+        );
     }
 
     /// Mathematically verifies that our Phase 1 streaming Rust `Bep52Hasher`

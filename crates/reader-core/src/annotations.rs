@@ -43,8 +43,38 @@ impl HighlightColor {
     }
 }
 
-/// Single highlighted passage and optional reader note anchored inside a book chapter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Normalized bounding rectangle (`0.0..=1.0`) relative to a rendered PDF page viewport,
+/// keeping page-anchored highlights accurate across every zoom level.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PdfHighlightRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl PdfHighlightRect {
+    fn clamped(self) -> Option<Self> {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+        {
+            return None;
+        }
+        let x = self.x.clamp(0.0, 1.0);
+        let y = self.y.clamp(0.0, 1.0);
+        let width = self.width.clamp(0.0, 1.0 - x);
+        let height = self.height.clamp(0.0, 1.0 - y);
+        if width < 0.0005 || height < 0.0005 {
+            return None;
+        }
+        Some(Self { x, y, width, height })
+    }
+}
+
+/// Single highlighted passage and optional reader note anchored inside a book chapter or PDF page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BookAnnotation {
     pub id: String,
     pub file_sha256: String,
@@ -62,6 +92,12 @@ pub struct BookAnnotation {
     pub color: HighlightColor,
     #[serde(default)]
     pub note: String,
+    /// Optional 1-indexed PDF page number for page-anchored highlights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_number: Option<u32>,
+    /// Optional zoom-invariant normalized PDF highlight rectangles (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pdf_rects: Vec<PdfHighlightRect>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -84,6 +120,10 @@ pub struct SaveAnnotationRequest {
     pub color: HighlightColor,
     #[serde(default)]
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pdf_rects: Vec<PdfHighlightRect>,
 }
 
 /// Result returned when exporting a book's highlights and notes to Markdown or JSON.
@@ -150,6 +190,49 @@ impl AnnotationsStore {
             .collect()
     }
 
+    pub fn all_annotations(&self) -> HashMap<String, Vec<BookAnnotation>> {
+        self.by_book.clone()
+    }
+
+    /// Merges incoming annotations by `(file_sha256, id)` using last-writer-wins (`updated_at`).
+    pub fn merge_from(
+        &mut self,
+        incoming: &HashMap<String, Vec<BookAnnotation>>,
+    ) -> Result<usize, ReaderCoreError> {
+        let mut merged = 0usize;
+        for (sha, items) in incoming {
+            let key = sha.trim().to_ascii_lowercase();
+            if key.is_empty() || items.is_empty() {
+                continue;
+            }
+            let list = self.by_book.entry(key.clone()).or_default();
+            for inc in items {
+                let id = inc.id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let mut clean = inc.clone();
+                clean.file_sha256 = key.clone();
+                clean.id = id.to_owned();
+                clean.pdf_rects = clamp_pdf_rects(&clean.pdf_rects);
+                if let Some(existing) = list.iter_mut().find(|a| a.id == id) {
+                    if clean.updated_at > existing.updated_at {
+                        *existing = clean;
+                        merged += 1;
+                    }
+                } else {
+                    list.push(clean);
+                    merged += 1;
+                }
+            }
+            sort_annotations(list);
+        }
+        if merged > 0 {
+            self.save_atomic()?;
+        }
+        Ok(merged)
+    }
+
     pub fn upsert(&mut self, req: SaveAnnotationRequest) -> Result<BookAnnotation, ReaderCoreError> {
         let key = req.file_sha256.trim().to_ascii_lowercase();
         if key.is_empty() {
@@ -169,6 +252,8 @@ impl AnnotationsStore {
         let chapter_title = truncate_chars(req.chapter_title.trim(), 240);
         let prefix_context = truncate_tail_chars(&req.prefix_context, MAX_CONTEXT_CHARS);
         let suffix_context = truncate_chars(&req.suffix_context, MAX_CONTEXT_CHARS);
+        let page_number = req.page_number.filter(|&p| p >= 1);
+        let pdf_rects = clamp_pdf_rects(&req.pdf_rects);
         let now = now_unix_secs();
 
         let list = self.by_book.entry(key.clone()).or_default();
@@ -178,6 +263,12 @@ impl AnnotationsStore {
                 found.note = note;
                 if !chapter_title.is_empty() {
                     found.chapter_title = chapter_title;
+                }
+                if page_number.is_some() {
+                    found.page_number = page_number;
+                }
+                if !pdf_rects.is_empty() {
+                    found.pdf_rects = pdf_rects;
                 }
                 found.updated_at = now;
                 found.clone()
@@ -192,6 +283,8 @@ impl AnnotationsStore {
                     suffix_context,
                     color: req.color,
                     note,
+                    page_number,
+                    pdf_rects,
                     created_at: now,
                     updated_at: now,
                 };
@@ -210,6 +303,8 @@ impl AnnotationsStore {
                 suffix_context,
                 color: req.color,
                 note,
+                page_number,
+                pdf_rects,
                 created_at: now,
                 updated_at: now,
             };
@@ -255,7 +350,7 @@ impl AnnotationsStore {
     }
 }
 
-/// Renders a book's highlights & notes as clean, portable Markdown grouped by chapter.
+/// Renders a book's highlights & notes as clean, portable Markdown grouped by chapter or PDF page.
 pub fn format_annotations_markdown(
     file_sha256: &str,
     title: &str,
@@ -280,16 +375,19 @@ pub fn format_annotations_markdown(
         return out;
     }
 
-    let mut current_chapter: Option<usize> = None;
+    let mut current_section: Option<(Option<u32>, usize)> = None;
     for ann in annotations {
-        if current_chapter != Some(ann.chapter_index) {
-            current_chapter = Some(ann.chapter_index);
-            let ch_heading = if ann.chapter_title.trim().is_empty() {
-                format!("Chapter {}", ann.chapter_index + 1)
-            } else {
+        let section_key = (ann.page_number, ann.chapter_index);
+        if current_section != Some(section_key) {
+            current_section = Some(section_key);
+            let heading = if !ann.chapter_title.trim().is_empty() {
                 ann.chapter_title.trim().to_owned()
+            } else if let Some(p) = ann.page_number {
+                format!("Page {p}")
+            } else {
+                format!("Chapter {}", ann.chapter_index + 1)
             };
-            out.push_str(&format!("## {ch_heading}\n\n"));
+            out.push_str(&format!("## {heading}\n\n"));
         }
 
         for line in ann.quote.lines() {
@@ -375,10 +473,16 @@ pub fn write_annotations_export_file(
     })
 }
 
+fn clamp_pdf_rects(rects: &[PdfHighlightRect]) -> Vec<PdfHighlightRect> {
+    rects.iter().take(64).filter_map(|r| r.clamped()).collect()
+}
+
 fn sort_annotations(items: &mut [BookAnnotation]) {
     items.sort_by(|a, b| {
-        a.chapter_index
-            .cmp(&b.chapter_index)
+        a.page_number
+            .unwrap_or(0)
+            .cmp(&b.page_number.unwrap_or(0))
+            .then_with(|| a.chapter_index.cmp(&b.chapter_index))
             .then_with(|| a.created_at.cmp(&b.created_at))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -440,6 +544,8 @@ mod tests {
                 suffix_context: " This defined the bit.".into(),
                 color: HighlightColor::Yellow,
                 note: "Core thesis".into(),
+                page_number: None,
+                pdf_rects: vec![],
             })
             .unwrap();
         let a2 = store
@@ -453,6 +559,8 @@ mod tests {
                 suffix_context: String::new(),
                 color: HighlightColor::Green,
                 note: String::new(),
+                page_number: None,
+                pdf_rects: vec![],
             })
             .unwrap();
 
@@ -468,6 +576,8 @@ mod tests {
                 suffix_context: a1.suffix_context.clone(),
                 color: HighlightColor::Blue,
                 note: "Updated theorem note".into(),
+                page_number: None,
+                pdf_rects: vec![],
             })
             .unwrap();
         assert_eq!(updated.id, a1.id);
@@ -520,5 +630,67 @@ mod tests {
         // Delete one and verify persistence
         assert!(reloaded.delete(&sha, &a2.id).unwrap());
         assert_eq!(reloaded.list_for_book(&sha).len(), 1);
+    }
+
+    #[test]
+    fn pdf_page_annotations_clamp_export_and_lww_merge() {
+        let dir = tempdir().unwrap();
+        let sha = "b".repeat(64);
+        let mut store = AnnotationsStore::open(dir.path().join("annotations.json")).unwrap();
+
+        let saved = store
+            .upsert(SaveAnnotationRequest {
+                id: Some("pdf-1".into()),
+                file_sha256: sha.clone(),
+                chapter_index: 4,
+                chapter_title: String::new(),
+                quote: "Theorem 1: Shannon limit".into(),
+                prefix_context: String::new(),
+                suffix_context: String::new(),
+                color: HighlightColor::Pink,
+                note: "Key bound".into(),
+                page_number: Some(5),
+                pdf_rects: vec![
+                    PdfHighlightRect {
+                        x: -0.1,
+                        y: 0.25,
+                        width: 1.5,
+                        height: 0.04,
+                    },
+                    PdfHighlightRect {
+                        x: 0.5,
+                        y: 0.5,
+                        width: 0.0,
+                        height: 0.04,
+                    },
+                ],
+            })
+            .unwrap();
+        assert_eq!(saved.page_number, Some(5));
+        assert_eq!(saved.pdf_rects.len(), 1);
+        assert_eq!(saved.pdf_rects[0].x, 0.0);
+        assert_eq!(saved.pdf_rects[0].width, 1.0);
+
+        let md = format_annotations_markdown(&sha, "Paper", None, &store.list_for_book(&sha));
+        assert!(md.contains("## Page 5"));
+        assert!(md.contains("> Theorem 1: Shannon limit"));
+
+        // LWW merge updates newer note and ignores older duplicate
+        let mut incoming = HashMap::new();
+        let mut newer = saved.clone();
+        newer.note = "Synced newer note".into();
+        newer.updated_at = saved.updated_at + 100;
+        let mut second = saved.clone();
+        second.id = "pdf-2".into();
+        second.page_number = Some(2);
+        second.note = "Earlier page".into();
+        incoming.insert(sha.clone(), vec![newer, second]);
+
+        let merged = store.merge_from(&incoming).unwrap();
+        assert_eq!(merged, 2);
+        let list = store.list_for_book(&sha);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].page_number, Some(2));
+        assert_eq!(list[1].note, "Synced newer note");
     }
 }

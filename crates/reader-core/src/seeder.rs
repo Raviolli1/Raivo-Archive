@@ -17,6 +17,79 @@ use tracing::{info, warn};
 
 use crate::error::ReaderCoreError;
 
+/// Reading workflow state tracked per book in the user's personal library.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingStatus {
+    #[default]
+    Unread,
+    WantToRead,
+    Reading,
+    Finished,
+}
+
+/// Portable user-curated metadata for a book keyed by `file_sha256` (used for pending
+/// metadata on not-yet-downloaded books and cross-device Reading State Backup / Sync).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BookLibraryMetadata {
+    pub file_sha256: String,
+    #[serde(default)]
+    pub pinned_by_user: bool,
+    #[serde(default)]
+    pub reading_status: ReadingStatus,
+    #[serde(default)]
+    pub shelves: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_index: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isbn13: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doi: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Patch request for editing a local book's bibliographic and personal-library metadata.
+///
+/// For optional string fields (`author`, `language`, `series_name`, `isbn13`, `doi`):
+/// - `None` leaves the existing value unchanged.
+/// - `Some("")` (empty/whitespace) clears the value to `None`.
+/// - `Some("...")` sets the trimmed value.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateBookMetadataRequest {
+    pub file_sha256: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub year: Option<i64>,
+    #[serde(default)]
+    pub clear_year: bool,
+    #[serde(default)]
+    pub reading_status: Option<ReadingStatus>,
+    #[serde(default)]
+    pub shelves: Option<Vec<String>>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub series_name: Option<String>,
+    #[serde(default)]
+    pub series_index: Option<f32>,
+    #[serde(default)]
+    pub clear_series_index: bool,
+    #[serde(default)]
+    pub isbn13: Option<String>,
+    #[serde(default)]
+    pub doi: Option<String>,
+}
+
 /// Metadata & Hot-tier seeding record for a book stored in the user's local library cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedBookEntry {
@@ -39,6 +112,22 @@ pub struct CachedBookEntry {
     pub seeding_active: bool,
     pub bytes_uploaded: u64,
     pub source_tier: String,
+    #[serde(default)]
+    pub reading_status: ReadingStatus,
+    #[serde(default)]
+    pub shelves: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_index: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isbn13: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doi: Option<String>,
+    #[serde(default)]
+    pub metadata_updated_at: u64,
 }
 
 /// Persisted reading bookmark for a local EPUB, RBK, FB2, CBZ, or PDF book.
@@ -62,6 +151,10 @@ pub struct ReadingProgress {
 struct CacheIndexFile {
     schema_version: u32,
     books: Vec<CachedBookEntry>,
+    #[serde(default)]
+    custom_shelves: Vec<String>,
+    #[serde(default)]
+    pending_metadata: HashMap<String, BookLibraryMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +182,8 @@ pub struct RollingCacheManager {
     index_path: PathBuf,
     progress_path: PathBuf,
     books: HashMap<String, CachedBookEntry>,
+    custom_shelves: Vec<String>,
+    pending_metadata: HashMap<String, BookLibraryMetadata>,
     progress: HashMap<String, ReadingProgress>,
     seed_handles: HashMap<String, i64>,
     budget_bytes: u64,
@@ -122,12 +217,23 @@ impl RollingCacheManager {
         let progress_path = data_dir.join("reading_progress.json");
 
         let mut books = HashMap::new();
+        let mut custom_shelves = Vec::new();
+        let mut pending_metadata = HashMap::new();
         if index_path.exists() {
             let parsed: CacheIndexFile = serde_json::from_slice(&fs::read(&index_path)?)?;
             for mut b in parsed.books {
                 if b.file_path.exists() {
                     b.seeding_active = false;
+                    b.shelves = normalize_label_list(b.shelves);
+                    b.tags = normalize_label_list(b.tags);
                     books.insert(b.file_sha256.to_ascii_lowercase(), b);
+                }
+            }
+            custom_shelves = normalize_label_list(parsed.custom_shelves);
+            for (sha, meta) in parsed.pending_metadata {
+                let key = sha.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    pending_metadata.insert(key, meta);
                 }
             }
         }
@@ -145,6 +251,8 @@ impl RollingCacheManager {
             index_path,
             progress_path,
             books,
+            custom_shelves,
+            pending_metadata,
             progress,
             seed_handles: HashMap::new(),
             budget_bytes,
@@ -349,11 +457,49 @@ impl RollingCacheManager {
         }
 
         let now = now_unix_secs();
-        let prev_pinned = self
-            .books
-            .get(&file_sha256)
-            .map(|b| b.pinned_by_user)
-            .unwrap_or(false);
+        let prev = self.books.get(&file_sha256);
+        let pending = if prev.is_none() {
+            self.pending_metadata.remove(&file_sha256)
+        } else {
+            None
+        };
+        let (
+            prev_pinned,
+            reading_status,
+            shelves,
+            tags,
+            series_name,
+            series_index,
+            isbn13,
+            doi,
+            metadata_updated_at,
+        ) = if let Some(b) = prev {
+            (
+                b.pinned_by_user,
+                b.reading_status,
+                b.shelves.clone(),
+                b.tags.clone(),
+                b.series_name.clone(),
+                b.series_index,
+                b.isbn13.clone(),
+                b.doi.clone(),
+                b.metadata_updated_at,
+            )
+        } else if let Some(p) = pending {
+            (
+                p.pinned_by_user,
+                p.reading_status,
+                normalize_label_list(p.shelves),
+                normalize_label_list(p.tags),
+                p.series_name,
+                p.series_index,
+                p.isbn13,
+                p.doi,
+                p.updated_at,
+            )
+        } else {
+            (false, ReadingStatus::Unread, Vec::new(), Vec::new(), None, None, None, None, 0)
+        };
         let entry = CachedBookEntry {
             file_sha256: file_sha256.clone(),
             work_cluster_id,
@@ -373,6 +519,14 @@ impl RollingCacheManager {
             seeding_active,
             bytes_uploaded: 0,
             source_tier,
+            reading_status,
+            shelves,
+            tags,
+            series_name,
+            series_index,
+            isbn13,
+            doi,
+            metadata_updated_at,
         };
         self.books.insert(file_sha256.clone(), entry.clone());
 
@@ -459,9 +613,345 @@ impl RollingCacheManager {
             .get_mut(&key)
             .ok_or_else(|| ReaderCoreError::BookNotFound(file_sha256.to_owned()))?;
         entry.pinned_by_user = pinned;
+        entry.metadata_updated_at = now_unix_secs();
         let cloned = entry.clone();
         self.save_index()?;
         Ok(cloned)
+    }
+
+    /// Updates bibliographic and personal-library metadata on a locally cached book.
+    pub fn update_book_metadata(
+        &mut self,
+        req: UpdateBookMetadataRequest,
+    ) -> Result<CachedBookEntry, ReaderCoreError> {
+        let key = req.file_sha256.trim().to_ascii_lowercase();
+        let now = now_unix_secs();
+        let mut new_custom_shelves = Vec::new();
+        let cloned = {
+            let entry = self
+                .books
+                .get_mut(&key)
+                .ok_or_else(|| ReaderCoreError::BookNotFound(req.file_sha256.clone()))?;
+
+            if let Some(title) = req.title {
+                let t = title.trim();
+                if !t.is_empty() {
+                    entry.title = t.to_owned();
+                }
+            }
+            if let Some(author) = req.author {
+                let a = author.trim();
+                entry.author = if a.is_empty() { None } else { Some(a.to_owned()) };
+            }
+            if let Some(lang) = req.language {
+                let l = lang.trim().to_ascii_lowercase();
+                entry.language = if l.is_empty() { None } else { Some(l) };
+            }
+            if req.clear_year {
+                entry.year = None;
+            } else if let Some(y) = req.year {
+                entry.year = Some(y);
+            }
+            if let Some(status) = req.reading_status {
+                entry.reading_status = status;
+            }
+            if let Some(shelves) = req.shelves {
+                let norm = normalize_label_list(shelves);
+                new_custom_shelves = norm.clone();
+                entry.shelves = norm;
+            }
+            if let Some(tags) = req.tags {
+                entry.tags = normalize_label_list(tags);
+            }
+            if let Some(series) = req.series_name {
+                let s = series.trim();
+                entry.series_name = if s.is_empty() { None } else { Some(s.to_owned()) };
+            }
+            if req.clear_series_index {
+                entry.series_index = None;
+            } else if let Some(idx) = req.series_index {
+                if idx.is_finite() && idx >= 0.0 {
+                    entry.series_index = Some(idx);
+                }
+            }
+            if let Some(isbn) = req.isbn13 {
+                let s = isbn.trim();
+                entry.isbn13 = if s.is_empty() { None } else { Some(s.to_owned()) };
+            }
+            if let Some(doi) = req.doi {
+                let s = doi.trim();
+                entry.doi = if s.is_empty() { None } else { Some(s.to_owned()) };
+            }
+            entry.metadata_updated_at = now;
+            entry.clone()
+        };
+
+        for shelf in new_custom_shelves {
+            if !self.custom_shelves.iter().any(|s| s.eq_ignore_ascii_case(&shelf)) {
+                self.custom_shelves.push(shelf);
+            }
+        }
+        self.custom_shelves = normalize_label_list(std::mem::take(&mut self.custom_shelves));
+        self.save_index()?;
+        Ok(cloned)
+    }
+
+    pub fn list_shelves(&self) -> Vec<String> {
+        let mut all = self.custom_shelves.clone();
+        for b in self.books.values() {
+            all.extend(b.shelves.iter().cloned());
+        }
+        normalize_label_list(all)
+    }
+
+    pub fn create_shelf(&mut self, name: &str) -> Result<Vec<String>, ReaderCoreError> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest("shelf name cannot be empty".into()));
+        }
+        if !self.custom_shelves.iter().any(|s| s.eq_ignore_ascii_case(clean)) {
+            self.custom_shelves.push(clean.to_owned());
+            self.custom_shelves = normalize_label_list(std::mem::take(&mut self.custom_shelves));
+            self.save_index()?;
+        }
+        Ok(self.list_shelves())
+    }
+
+    pub fn rename_shelf(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<Vec<String>, ReaderCoreError> {
+        let old_clean = old_name.trim();
+        let new_clean = new_name.trim();
+        if old_clean.is_empty() || new_clean.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest("shelf name cannot be empty".into()));
+        }
+        let now = now_unix_secs();
+        let mut changed = false;
+        for s in &mut self.custom_shelves {
+            if s.eq_ignore_ascii_case(old_clean) {
+                *s = new_clean.to_owned();
+                changed = true;
+            }
+        }
+        self.custom_shelves = normalize_label_list(std::mem::take(&mut self.custom_shelves));
+        for b in self.books.values_mut() {
+            let mut touched = false;
+            for s in &mut b.shelves {
+                if s.eq_ignore_ascii_case(old_clean) {
+                    *s = new_clean.to_owned();
+                    touched = true;
+                }
+            }
+            if touched {
+                b.shelves = normalize_label_list(std::mem::take(&mut b.shelves));
+                b.metadata_updated_at = now;
+                changed = true;
+            }
+        }
+        for p in self.pending_metadata.values_mut() {
+            let mut touched = false;
+            for s in &mut p.shelves {
+                if s.eq_ignore_ascii_case(old_clean) {
+                    *s = new_clean.to_owned();
+                    touched = true;
+                }
+            }
+            if touched {
+                p.shelves = normalize_label_list(std::mem::take(&mut p.shelves));
+                p.updated_at = now;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_index()?;
+        }
+        Ok(self.list_shelves())
+    }
+
+    pub fn delete_shelf(&mut self, name: &str) -> Result<Vec<String>, ReaderCoreError> {
+        let target = name.trim();
+        if target.is_empty() {
+            return Ok(self.list_shelves());
+        }
+        let now = now_unix_secs();
+        let before = self.custom_shelves.len();
+        self.custom_shelves.retain(|s| !s.eq_ignore_ascii_case(target));
+        let mut changed = self.custom_shelves.len() != before;
+        for b in self.books.values_mut() {
+            let blen = b.shelves.len();
+            b.shelves.retain(|s| !s.eq_ignore_ascii_case(target));
+            if b.shelves.len() != blen {
+                b.metadata_updated_at = now;
+                changed = true;
+            }
+        }
+        for p in self.pending_metadata.values_mut() {
+            let plen = p.shelves.len();
+            p.shelves.retain(|s| !s.eq_ignore_ascii_case(target));
+            if p.shelves.len() != plen {
+                p.updated_at = now;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_index()?;
+        }
+        Ok(self.list_shelves())
+    }
+
+    pub fn batch_assign_shelf(
+        &mut self,
+        file_sha256s: &[String],
+        shelf: &str,
+        add: bool,
+    ) -> Result<usize, ReaderCoreError> {
+        let clean = shelf.trim();
+        if clean.is_empty() {
+            return Err(ReaderCoreError::InvalidRequest("shelf name cannot be empty".into()));
+        }
+        let now = now_unix_secs();
+        let mut updated = 0usize;
+        if add && !self.custom_shelves.iter().any(|s| s.eq_ignore_ascii_case(clean)) {
+            self.custom_shelves.push(clean.to_owned());
+            self.custom_shelves = normalize_label_list(std::mem::take(&mut self.custom_shelves));
+        }
+        for raw_sha in file_sha256s {
+            let key = raw_sha.trim().to_ascii_lowercase();
+            if let Some(book) = self.books.get_mut(&key) {
+                if add {
+                    if !book.shelves.iter().any(|s| s.eq_ignore_ascii_case(clean)) {
+                        book.shelves.push(clean.to_owned());
+                        book.shelves = normalize_label_list(std::mem::take(&mut book.shelves));
+                        book.metadata_updated_at = now;
+                        updated += 1;
+                    }
+                } else {
+                    let prev_len = book.shelves.len();
+                    book.shelves.retain(|s| !s.eq_ignore_ascii_case(clean));
+                    if book.shelves.len() != prev_len {
+                        book.metadata_updated_at = now;
+                        updated += 1;
+                    }
+                }
+            }
+        }
+        if updated > 0 || add {
+            self.save_index()?;
+        }
+        Ok(updated)
+    }
+
+    /// Exports portable per-book metadata (both cached and pending) plus custom shelf names.
+    pub fn export_metadata_map(&self) -> (HashMap<String, BookLibraryMetadata>, Vec<String>) {
+        let mut map = self.pending_metadata.clone();
+        for (sha, b) in &self.books {
+            let has_user_data = b.pinned_by_user
+                || b.reading_status != ReadingStatus::Unread
+                || !b.shelves.is_empty()
+                || !b.tags.is_empty()
+                || b.series_name.is_some()
+                || b.series_index.is_some()
+                || b.isbn13.is_some()
+                || b.doi.is_some()
+                || b.metadata_updated_at > 0;
+            if has_user_data {
+                map.insert(
+                    sha.clone(),
+                    BookLibraryMetadata {
+                        file_sha256: sha.clone(),
+                        pinned_by_user: b.pinned_by_user,
+                        reading_status: b.reading_status,
+                        shelves: b.shelves.clone(),
+                        tags: b.tags.clone(),
+                        series_name: b.series_name.clone(),
+                        series_index: b.series_index,
+                        isbn13: b.isbn13.clone(),
+                        doi: b.doi.clone(),
+                        updated_at: b.metadata_updated_at,
+                    },
+                );
+            }
+        }
+        (map, self.list_shelves())
+    }
+
+    /// Merges incoming reading progress (LWW by `updated_at`), custom shelves (set union),
+    /// and per-book metadata (LWW by `updated_at`; stores offline records in `pending_metadata`).
+    pub fn merge_metadata_and_progress(
+        &mut self,
+        incoming_progress: &HashMap<String, ReadingProgress>,
+        incoming_metadata: &HashMap<String, BookLibraryMetadata>,
+        incoming_shelves: &[String],
+    ) -> Result<(usize, usize), ReaderCoreError> {
+        let mut progress_merged = 0usize;
+        for (sha, inc) in incoming_progress {
+            let key = sha.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            let replace = match self.progress.get(&key) {
+                Some(cur) => inc.updated_at > cur.updated_at,
+                None => true,
+            };
+            if replace {
+                let mut cloned = inc.clone();
+                cloned.file_sha256 = key.clone();
+                self.progress.insert(key, cloned);
+                progress_merged += 1;
+            }
+        }
+        if progress_merged > 0 {
+            self.save_progress_file()?;
+        }
+
+        let mut meta_merged = 0usize;
+        let prev_shelves_len = self.custom_shelves.len();
+        let mut combined_shelves = self.custom_shelves.clone();
+        combined_shelves.extend(incoming_shelves.iter().cloned());
+        self.custom_shelves = normalize_label_list(combined_shelves);
+        let mut index_dirty = self.custom_shelves.len() != prev_shelves_len;
+
+        for (sha, inc) in incoming_metadata {
+            let key = sha.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(book) = self.books.get_mut(&key) {
+                if inc.updated_at >= book.metadata_updated_at && inc.updated_at > 0 {
+                    book.pinned_by_user = inc.pinned_by_user || book.pinned_by_user;
+                    book.reading_status = inc.reading_status;
+                    book.shelves = normalize_label_list(inc.shelves.clone());
+                    book.tags = normalize_label_list(inc.tags.clone());
+                    book.series_name = inc.series_name.clone();
+                    book.series_index = inc.series_index;
+                    book.isbn13 = inc.isbn13.clone();
+                    book.doi = inc.doi.clone();
+                    book.metadata_updated_at = inc.updated_at;
+                    meta_merged += 1;
+                    index_dirty = true;
+                }
+            } else {
+                let replace = match self.pending_metadata.get(&key) {
+                    Some(cur) => inc.updated_at > cur.updated_at,
+                    None => true,
+                };
+                if replace {
+                    let mut p = inc.clone();
+                    p.file_sha256 = key.clone();
+                    p.shelves = normalize_label_list(p.shelves);
+                    p.tags = normalize_label_list(p.tags);
+                    self.pending_metadata.insert(key, p);
+                    meta_merged += 1;
+                    index_dirty = true;
+                }
+            }
+        }
+        if index_dirty {
+            self.save_index()?;
+        }
+        Ok((progress_merged, meta_merged))
     }
 
     pub fn delete_book(
@@ -525,13 +1015,31 @@ impl RollingCacheManager {
         }
         p.updated_at = now_unix_secs();
         self.progress.insert(p.file_sha256.clone(), p.clone());
-        let file = ProgressIndexFile {
-            schema_version: 1,
-            progress: self.progress.clone(),
-        };
-        let tmp = self.progress_path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&file)?)?;
-        fs::rename(&tmp, &self.progress_path)?;
+        self.save_progress_file()?;
+
+        // Auto-advance reading status based on real reading completion.
+        if let Some(pct) = p.progress_percent {
+            let mut status_changed = false;
+            if let Some(book) = self.books.get_mut(&p.file_sha256) {
+                if pct >= 98.0 && book.reading_status != ReadingStatus::Finished {
+                    book.reading_status = ReadingStatus::Finished;
+                    book.metadata_updated_at = p.updated_at;
+                    status_changed = true;
+                } else if pct > 0.0
+                    && matches!(
+                        book.reading_status,
+                        ReadingStatus::Unread | ReadingStatus::WantToRead
+                    )
+                {
+                    book.reading_status = ReadingStatus::Reading;
+                    book.metadata_updated_at = p.updated_at;
+                    status_changed = true;
+                }
+            }
+            if status_changed {
+                let _ = self.save_index();
+            }
+        }
         Ok(p)
     }
 
@@ -543,6 +1051,17 @@ impl RollingCacheManager {
         self.progress.clone()
     }
 
+    fn save_progress_file(&self) -> Result<(), ReaderCoreError> {
+        let file = ProgressIndexFile {
+            schema_version: 1,
+            progress: self.progress.clone(),
+        };
+        let tmp = self.progress_path.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&file)?)?;
+        fs::rename(&tmp, &self.progress_path)?;
+        Ok(())
+    }
+
     fn refresh_upload_stats(&mut self, session: &LibtorrentSession) {
         for (sha, &hid) in &self.seed_handles {
             if let (Some(book), Ok(st)) = (self.books.get_mut(sha), session.status(hid)) {
@@ -550,6 +1069,18 @@ impl RollingCacheManager {
                 book.seeding_active = st.is_seeding;
             }
         }
+    }
+
+    pub fn seeding_live_rates(&self, session: &LibtorrentSession) -> (u64, u32) {
+        let mut up_bps = 0u64;
+        let mut peers = 0u32;
+        for &hid in self.seed_handles.values() {
+            if let Ok(st) = session.status(hid) {
+                up_bps = up_bps.saturating_add(st.upload_payload_rate.max(0) as u64);
+                peers = peers.saturating_add(st.num_peers.max(0) as u32);
+            }
+        }
+        (up_bps, peers)
     }
 
     fn remove_internal(&mut self, sha: &str, session: &LibtorrentSession) {
@@ -572,12 +1103,32 @@ impl RollingCacheManager {
         let file = CacheIndexFile {
             schema_version: 1,
             books,
+            custom_shelves: self.custom_shelves.clone(),
+            pending_metadata: self.pending_metadata.clone(),
         };
         let tmp = self.index_path.with_extension("tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(&file)?)?;
         fs::rename(&tmp, &self.index_path)?;
         Ok(())
     }
+}
+
+/// Trims, drops empties, deduplicates case-insensitively (preserving first-seen casing), and sorts labels.
+pub fn normalize_label_list(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if seen.insert(lower) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out.sort_by_key(|a| a.to_ascii_lowercase());
+    out
 }
 
 fn verify_writable_directory(dir: &Path) -> Result<(), ReaderCoreError> {
@@ -732,5 +1283,131 @@ mod tests {
                 .unwrap();
         assert_eq!(reopened.books_dir(), custom_dir.as_path());
         assert!(reopened.get(&entry.file_sha256).is_some());
+    }
+
+    #[test]
+    fn shelves_metadata_pending_inheritance_and_auto_status_advancement() {
+        let tmp = tempdir().unwrap();
+        let session = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        let mut mgr = RollingCacheManager::open(tmp.path(), 10 * 1024 * 1024, false).unwrap();
+
+        // Create empty custom shelf and verify persistence
+        assert_eq!(mgr.create_shelf("STEM Classics").unwrap(), vec!["STEM Classics"]);
+
+        let payload = b"Foundation volume 1 content".to_vec();
+        let (entry, _) = mgr
+            .store_and_promote(
+                &payload,
+                None,
+                "Foundation".into(),
+                Some("Isaac Asimov".into()),
+                "txt".into(),
+                Some("en".into()),
+                Some(1951),
+                "local-import".into(),
+                vec![],
+                &session,
+            )
+            .unwrap();
+
+        let edited = mgr
+            .update_book_metadata(UpdateBookMetadataRequest {
+                file_sha256: entry.file_sha256.clone(),
+                shelves: Some(vec!["Sci-Fi".into(), "sci-fi".into()]),
+                tags: Some(vec!["classic".into(), "space".into()]),
+                series_name: Some("Foundation".into()),
+                series_index: Some(1.0),
+                reading_status: Some(ReadingStatus::WantToRead),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(edited.shelves, vec!["Sci-Fi"]);
+        assert_eq!(edited.tags, vec!["classic", "space"]);
+        assert_eq!(edited.series_name.as_deref(), Some("Foundation"));
+        assert_eq!(edited.series_index, Some(1.0));
+        assert_eq!(edited.reading_status, ReadingStatus::WantToRead);
+
+        // Rename and delete shelves
+        let renamed = mgr.rename_shelf("Sci-Fi", "Science Fiction").unwrap();
+        assert!(renamed.contains(&"Science Fiction".to_owned()));
+        assert_eq!(
+            mgr.get(&entry.file_sha256).unwrap().shelves,
+            vec!["Science Fiction"]
+        );
+
+        // Progress auto-advances WantToRead -> Reading -> Finished
+        mgr.save_progress(ReadingProgress {
+            file_sha256: entry.file_sha256.clone(),
+            chapter_index: 1,
+            total_chapters: Some(4),
+            scroll_ratio: 0.5,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            mgr.get(&entry.file_sha256).unwrap().reading_status,
+            ReadingStatus::Reading
+        );
+        mgr.save_progress(ReadingProgress {
+            file_sha256: entry.file_sha256.clone(),
+            chapter_index: 3,
+            total_chapters: Some(4),
+            scroll_ratio: 0.99,
+            progress_percent: Some(99.0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            mgr.get(&entry.file_sha256).unwrap().reading_status,
+            ReadingStatus::Finished
+        );
+
+        // Pending metadata applies automatically when a book is later downloaded
+        let future_bytes = b"Dune synced before download".to_vec();
+        let future_sha = hex::encode(Sha256::digest(&future_bytes));
+        let mut inc_meta = HashMap::new();
+        inc_meta.insert(
+            future_sha.clone(),
+            BookLibraryMetadata {
+                file_sha256: future_sha.clone(),
+                pinned_by_user: true,
+                reading_status: ReadingStatus::WantToRead,
+                shelves: vec!["Favorites".into()],
+                tags: vec!["arrakis".into()],
+                series_name: Some("Dune".into()),
+                series_index: Some(1.0),
+                isbn13: Some("9780441172719".into()),
+                doi: None,
+                updated_at: 999,
+            },
+        );
+        let (_, meta_merged) = mgr
+            .merge_metadata_and_progress(&HashMap::new(), &inc_meta, &["Empty Synced".into()])
+            .unwrap();
+        assert_eq!(meta_merged, 1);
+
+        let (dune, _) = mgr
+            .store_and_promote(
+                &future_bytes,
+                None,
+                "Dune".into(),
+                Some("Frank Herbert".into()),
+                "epub".into(),
+                Some("en".into()),
+                Some(1965),
+                "hot-v2".into(),
+                vec![],
+                &session,
+            )
+            .unwrap();
+        assert!(dune.pinned_by_user);
+        assert_eq!(dune.reading_status, ReadingStatus::WantToRead);
+        assert_eq!(dune.shelves, vec!["Favorites"]);
+        assert_eq!(dune.series_name.as_deref(), Some("Dune"));
+        assert_eq!(dune.isbn13.as_deref(), Some("9780441172719"));
+
+        let after_del = mgr.delete_shelf("Favorites").unwrap();
+        assert!(!after_del.contains(&"Favorites".to_owned()));
+        assert!(mgr.get(&dune.file_sha256).unwrap().shelves.is_empty());
     }
 }

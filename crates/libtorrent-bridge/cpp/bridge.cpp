@@ -576,6 +576,25 @@ void BridgeSession::remove_torrent(int64_t handle_id, bool delete_files) const {
     impl_->session->remove_torrent(h, flags);
 }
 
+void BridgeSession::pause_torrent(int64_t handle_id) const {
+    lt::torrent_handle h;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        h = impl_->lookup_locked(handle_id);
+    }
+    h.unset_flags(lt::torrent_flags::auto_managed);
+    h.pause();
+}
+
+void BridgeSession::resume_torrent(int64_t handle_id) const {
+    lt::torrent_handle h;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        h = impl_->lookup_locked(handle_id);
+    }
+    h.resume();
+}
+
 void BridgeSession::set_all_piece_priorities(int64_t handle_id, uint8_t priority) const {
     lt::torrent_handle h;
     {
@@ -744,6 +763,9 @@ TorrentStatusInfo BridgeSession::torrent_status(int64_t handle_id) const {
         static_cast<uint64_t>(std::max<int64_t>(0, st.total_payload_download));
     info.total_payload_upload =
         static_cast<uint64_t>(std::max<int64_t>(0, st.total_payload_upload));
+    info.download_payload_rate = st.download_payload_rate;
+    info.upload_payload_rate = st.upload_payload_rate;
+    info.is_paused = (st.flags & lt::torrent_flags::paused) != lt::torrent_flags_t{};
     info.num_peers = st.num_peers;
     info.num_seeds = st.num_seeds;
     info.error_message = rust::String(st.errc ? st.errc.message() : "");

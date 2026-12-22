@@ -46,7 +46,7 @@ Open [GitHub Releases](https://github.com/Raviolli1/Raivo-Archive/releases) and 
     ```bash
     sudo apt install ./Raivo.Archive_<version>_amd64.deb
     ```
-- **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.14.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—on Windows and macOS Raivo Archive downloads your architecture-matched installer, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the `.msi` or mounts the `.dmg` automatically (on Linux it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
+- **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.15.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—on Windows and macOS Raivo Archive downloads your architecture-matched installer, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the `.msi` or mounts the `.dmg` automatically (on Linux it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
 
 ### 2. Try It Right Away (Expanded Multi-Source Public-Domain & Open-Access Catalog)
 When you open Raivo Archive for the first time, click **Connect Public-Domain Starter Catalog** in the **Discover** tab:
@@ -80,17 +80,18 @@ Because Raivo Archive has **no central website to take down**, it unites **signe
 ### 4. Search, Inspect Editions, Download & Read Offline
 1. Open the **Discover** tab and type in the search bar (or press `/` anywhere in the app). Narrow and sort results by **Format**, **Language** (via dynamic native-script pills), **Years**, **Sort** (`Relevance`, `Newest Year`, `Oldest Year`, `Smallest File`, `Largest File`, `Most Popular`), **Source**, **STEM / Vector PDF**, or expand **More Filters** for exact **ISBN-13**, **DOI**, **File Size (MB)** bounds, and **P2P Swarms Only**, with removable active filter chips and full multi-page **Pagination** (`20` / `40` / `80` per page).
 2. Click any book title or **Details** to open the **Work Detail Drawer**, featuring a deterministic archival cover card, complete bibliographic metadata, live swarm / container-slice details, copyable cryptographic IDs (`ISBN-13`, `DOI`, `SHA-256`, `MD5`, `BT v2`, `BT v1`, and synthesized **BitTorrent Magnet URI**), and **all available editions & mirrors side-by-side** with individual 1-click downloads.
-3. Click **1-Click Download** (or pick any mirror) to cascade automatically across **Local Cache → Hot BT v2 → Cold Legacy v1 Slice (including 1-piece `.rpk` Range / P2P streaming) → Legacy BT v1 Swarm → Open-Access / OPDS Mirrors**, auto-fetching pinned codecs when needed and promoting every downloaded book into your local rolling Hot v2 seeder.
+3. Click **1-Click Download** (or pick any mirror) to cascade automatically across **Local Cache → Hot BT v2 → Cold Legacy v1 Slice (including 1-piece `.rpk` Range / P2P streaming) → Legacy BT v1 Swarm → Open-Access / OPDS Mirrors**, auto-fetching pinned codecs when needed and promoting every downloaded book into your local rolling Hot v2 seeder. Monitor active downloads, peers, upload/download rates, and piece progress in the live **Download Queue** with per-job **Pause / Resume / Cancel / Clear** controls.
 4. Read right inside the app across canonical and international formats—or **drag and drop** / **double-click** any `.rbk`, `.rpk`, `.epub`, `.pdf`, `.fb2`, `.cbz`, `.zdict`, or `.rnlm` file directly from your OS file manager to open, browse, or install it immediately:
    - **Canonical Books & Solid Packs (`.rbk`/`.rbook`, `.rpk`)**: Instant local or 1-piece remote reading, **offline KaTeX typesetting** for LaTeX & Typst STEM formulas (zero network calls), 1-click **on-demand Tier 2 figure** and **Tier 3 low-OCR scan facsimile** hydration, and on-the-fly **EPUB 3.3 / HTML5** export.
-   - **Reflowable Books (`EPUB`, `FB2`, `FB2.ZIP` with legacy Windows-1251 Cyrillic support, `TXT`)**: Table-of-contents drawer, **Light Paper / Warm Sepia / Night Ink** themes, font scaling, inline illustrations, persisted bookmarks, **in-book full-text search (`Ctrl/Cmd+F`)** with diacritic-insensitive matching, and **4-color passage highlights & notes** exportable as **Markdown (`.md`)** or **JSON (`.json`)**.
-   - **PDF (`PDF`)**: Bundled offline `pdfjs-dist` canvas renderer with zoom and saved page position.
+   - **Reflowable Books (`EPUB`, `FB2`, `FB2.ZIP` with legacy Windows-1251 Cyrillic support, `TXT`)**: Table-of-contents drawer, **Light Paper / Warm Sepia / Night Ink** themes, custom **font family, line height, margins, and two-page spread**, keyboard shortcuts, **offline SpeechSynthesis read-aloud (TTS)**, inline illustrations, persisted bookmarks, **in-book full-text search (`Ctrl/Cmd+F`)** with diacritic-insensitive matching, and **4-color passage highlights & notes** exportable as **Markdown (`.md`)** or **JSON (`.json`)**.
+   - **PDF (`PDF`)**: Bundled lazy-loaded offline `pdfjs-dist` canvas renderer with selectable **TextLayer full-text search**, **page-anchored highlights & notes**, zoom, and saved page position.
    - **Comics, Manga & Scanned Archives (`CBZ`)**: Natural numeric page sorting, zoom/fit modes, page prefetching, and saved page bookmarks.
    - **External Formats (`DJVU`, `MOBI`, `AZW3`, `CBR`)**: 1-click **Open in System Reader** (SumatraPDF, Calibre, Okular, Evince, Preview) or direct **Send to KOReader / eReader** over Wi-Fi Sync with proper OPDS MIME types.
-5. Open the **Library** tab to browse your downloaded books with live **reading-progress bars** and **note count badges**:
+5. Open the **Library** tab to browse your downloaded books with live **reading-progress bars**, **note count badges**, **custom shelves, tags, reading statuses** (`unread` / `reading` / `finished` / `want_to_read`), a **book metadata editor**, and **batch shelf assignment**:
    - Click **Pin** on favorites so they are never evicted when your cache fills up.
    - Click **System Reader** on any book to launch it in your preferred OS viewer, or **Share NIP-35** on any Hot v2 book to announce it to your connected Nostr relays.
-   - Use **Import Local Book** (or drag and drop onto the window) to add your own DRM-free `.rbk`, `.rpk`, `.epub`, `.pdf`, `.fb2`, `.fb2.zip`, `.cbz`, `.djvu`, `.mobi`, `.azw3`, or `.txt` files to your shelf and serve them to your eReader.
+   - Use **Import Local Book** (or drag and drop onto the window) for individual files, or **Calibre (`metadata.db` + folder) bulk import** to bring in an entire collection with authors, series, and tags intact.
+   - Back up and sync reading state across devices via plain or **encrypted `.json` export/import** (stripping OPDS passwords automatically) or encrypted **Nostr `NIP-78` (`kind: 30078`)** sync in **Settings**.
 
 ### 5. Send Books to Your eReader (KOReader, Kindle, Kobo, or Phone)
 No USB cables or cloud accounts needed—Raivo Archive includes a local Wi-Fi shelf that stays strictly inside your home network.
@@ -445,7 +446,7 @@ $env:VCPKG_DEFAULT_TRIPLET = "x64-windows-static-md-rel"
 cd apps\reader-tauri
 npm ci
 npx @tauri-apps/cli@2 build --bundles msi
-# Output: target\release\bundle\msi\Raivo Archive_0.14.0_x64_en-US.msi
+# Output: target\release\bundle\msi\Raivo Archive_0.15.0_x64_en-US.msi
 ```
 
 ### macOS (Apple Silicon & Intel `.dmg` via Homebrew)
@@ -459,7 +460,7 @@ npm --prefix apps/reader-tauri ci
 # Bundle Homebrew dylibs into Contents/Frameworks, ad-hoc sign, and build a self-contained .dmg
 scripts/package-macos-dmg.sh \
   "target/release/bundle/macos/Raivo Archive.app" \
-  "Raivo.Archive_0.14.0_$(uname -m).dmg"
+  "Raivo.Archive_0.15.0_$(uname -m).dmg"
 ```
 
 ### Linux (Ubuntu 24.04 / Debian — `.deb`, `.AppImage` & `.flatpak`)
@@ -478,7 +479,7 @@ make test
 (cd apps/reader-tauri && APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true npx @tauri-apps/cli@2 build --bundles deb,appimage)
 
 # Build a sandboxed single-file .flatpak (requires Flathub org.gnome.Platform//49 & org.gnome.Sdk//49)
-scripts/build-linux-flatpak.sh target/release/reader-tauri Raivo.Archive_0.14.0_x86_64.flatpak
+scripts/build-linux-flatpak.sh target/release/reader-tauri Raivo.Archive_0.15.0_x86_64.flatpak
 
 # Or launch directly without packaging
 cargo run --release -p reader-tauri

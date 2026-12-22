@@ -33,5 +33,17 @@ export default defineConfig({
     target: 'es2022',
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/pdfjs-dist/')) return 'vendor-pdfjs';
+          if (id.includes('node_modules/katex/')) return 'vendor-katex';
+          if (id.includes('node_modules/qrcode/')) return 'vendor-qrcode';
+          if (id.includes('node_modules/@tauri-apps/')) return 'vendor-tauri';
+          if (id.includes('/src/lib/i18n/locales/')) return 'i18n-locales';
+          return undefined;
+        },
+      },
+    },
   },
 });

@@ -54,8 +54,8 @@ pub use swarm_tracker::{
     SwarmTrackerFilter, MAX_SWARM_TRACKER_BYTES,
 };
 pub use transport::{
-    fetch_http_bytes, fetch_url_bytes, fetch_url_bytes_with_auth, fetch_url_range_bytes,
-    AntiRollbackWatermarkStore, Bep44PublishReport, LibtorrentBep44Transport,
+    fetch_http_bytes, fetch_url_bytes, fetch_url_bytes_with_auth, fetch_url_bytes_with_progress,
+    fetch_url_range_bytes, AntiRollbackWatermarkStore, Bep44PublishReport, LibtorrentBep44Transport,
     LocalFileMirrorTransport, MultiTransportResolution, MultiTransportResolver,
     NostrEnvelopeTransport, NostrManifestEvent, TorOnionHttpTransport, TransportOutcome,
     NOSTR_MANIFEST_KIND,

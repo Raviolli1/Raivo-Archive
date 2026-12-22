@@ -43,6 +43,10 @@ public:
 
     void remove_torrent(int64_t handle_id, bool delete_files) const;
 
+    void pause_torrent(int64_t handle_id) const;
+
+    void resume_torrent(int64_t handle_id) const;
+
     void set_all_piece_priorities(int64_t handle_id, uint8_t priority) const;
 
     void prioritize_piece_range(int64_t handle_id,

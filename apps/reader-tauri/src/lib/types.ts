@@ -96,6 +96,8 @@ export interface ReaderSearchRequest {
   offset: number;
 }
 
+export type ReadingStatus = 'unread' | 'want_to_read' | 'reading' | 'finished';
+
 export interface CachedBookEntry {
   file_sha256: string;
   work_cluster_id: string | null;
@@ -115,6 +117,14 @@ export interface CachedBookEntry {
   seeding_active: boolean;
   bytes_uploaded: number;
   source_tier: string;
+  reading_status?: ReadingStatus;
+  shelves?: string[];
+  tags?: string[];
+  series_name?: string | null;
+  series_index?: number | null;
+  isbn13?: string | null;
+  doi?: string | null;
+  metadata_updated_at?: number;
 }
 
 export interface CacheSummary {
@@ -302,6 +312,8 @@ export interface DownloadJob {
     | 'slicing_cold'
     | 'fetching_open_access'
     | 'verifying'
+    | 'paused'
+    | 'cancelled'
     | 'completed'
     | 'failed';
   progress_percent: number;
@@ -309,6 +321,28 @@ export interface DownloadJob {
   error: string | null;
   completed_book: CachedBookEntry | null;
   updated_at: number;
+  bytes_downloaded?: number;
+  total_bytes?: number | null;
+  download_rate_bps?: number;
+  upload_rate_bps?: number;
+  active_peers?: number;
+  active_seeds?: number;
+  pieces_done?: number;
+  pieces_total?: number;
+  started_at?: number;
+}
+
+export interface SwarmTelemetrySnapshot {
+  active_downloads: number;
+  paused_downloads: number;
+  completed_downloads: number;
+  failed_downloads: number;
+  total_download_rate_bps: number;
+  total_upload_rate_bps: number;
+  total_active_peers: number;
+  total_active_seeds: number;
+  seeding_books: number;
+  upload_limit_kbps: number;
 }
 
 export interface EpubChapter {
@@ -361,6 +395,13 @@ export interface ReadingProgress {
 
 export type HighlightColor = 'yellow' | 'green' | 'blue' | 'pink';
 
+export interface PdfHighlightRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface BookAnnotation {
   id: string;
   file_sha256: string;
@@ -371,6 +412,8 @@ export interface BookAnnotation {
   suffix_context: string;
   color: HighlightColor;
   note: string;
+  page_number?: number | null;
+  pdf_rects?: PdfHighlightRect[];
   created_at: number;
   updated_at: number;
 }
@@ -385,6 +428,8 @@ export interface SaveAnnotationRequest {
   suffix_context: string;
   color: HighlightColor;
   note: string;
+  page_number?: number | null;
+  pdf_rects?: PdfHighlightRect[];
 }
 
 export interface ExportedAnnotationsResult {
@@ -769,6 +814,84 @@ export interface FetchedFacsimilePage {
   data_base64: string;
   byte_len: number;
   source_tier: string;
+}
+
+export interface UpdateBookMetadataRequest {
+  file_sha256: string;
+  title?: string | null;
+  author?: string | null;
+  language?: string | null;
+  year?: number | null;
+  clear_year?: boolean;
+  reading_status?: ReadingStatus | null;
+  shelves?: string[] | null;
+  tags?: string[] | null;
+  series_name?: string | null;
+  series_index?: number | null;
+  clear_series_index?: boolean;
+  isbn13?: string | null;
+  doi?: string | null;
+}
+
+export interface BulkImportRequest {
+  folder_path: string;
+  shelf?: string | null;
+  reading_status?: ReadingStatus | null;
+  max_books?: number | null;
+}
+
+export interface BulkImportReport {
+  source_kind: 'calibre' | 'folder' | string;
+  scanned: number;
+  imported: number;
+  skipped_existing: number;
+  failed: number;
+  warnings: string[];
+  imported_books: CachedBookEntry[];
+}
+
+export interface BackupExportResult {
+  encrypted: boolean;
+  output_path: string | null;
+  byte_len: number;
+  progress_count: number;
+  annotation_count: number;
+  metadata_count: number;
+  shelf_count: number;
+  curator_count: number;
+  content: string;
+}
+
+export interface BackupImportReport {
+  was_encrypted: boolean;
+  progress_merged: number;
+  annotations_merged: number;
+  metadata_merged: number;
+  shelves_total: number;
+  curators_added: number;
+  opds_added: number;
+  relays_added: number;
+}
+
+export interface NostrSyncPushReport {
+  event_id: string;
+  publisher_pubkey: string;
+  byte_len: number;
+  accepted_relays: string[];
+  rejected_relays: string[];
+}
+
+export interface NostrSyncPullReport {
+  relays_queried: number;
+  relays_failed: string[];
+  event_id: string | null;
+  event_created_at: number | null;
+  import_report: BackupImportReport | null;
+}
+
+export interface NostrSyncKeyBundle {
+  pubkey_hex: string;
+  secret_key_hex: string;
 }
 
 

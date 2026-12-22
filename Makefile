@@ -1,7 +1,15 @@
-.PHONY: build build-frontend test test-rust test-pipeline test-frontend
+.PHONY: build build-frontend test test-rust test-pipeline test-frontend lint lint-rust lint-frontend
 
 PYTHON := pipeline/.venv/bin/python
 PYTEST := pipeline/.venv/bin/pytest
+
+lint-frontend:
+	npm --prefix apps/reader-tauri run check
+
+lint-rust:
+	cargo clippy --workspace --all-targets -- -D warnings
+
+lint: lint-frontend lint-rust
 
 build-frontend:
 	npm --prefix apps/reader-tauri run build

@@ -102,6 +102,9 @@ pub mod ffi {
         total_wanted_done: u64,
         total_payload_download: u64,
         total_payload_upload: u64,
+        download_payload_rate: i32,
+        upload_payload_rate: i32,
+        is_paused: bool,
         num_peers: i32,
         num_seeds: i32,
         error_message: String,
@@ -138,6 +141,10 @@ pub mod ffi {
             handle_id: i64,
             delete_files: bool,
         ) -> Result<()>;
+
+        fn pause_torrent(self: &BridgeSession, handle_id: i64) -> Result<()>;
+
+        fn resume_torrent(self: &BridgeSession, handle_id: i64) -> Result<()>;
 
         fn set_all_piece_priorities(
             self: &BridgeSession,

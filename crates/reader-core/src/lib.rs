@@ -17,17 +17,19 @@ pub mod engine;
 pub mod epub;
 pub mod error;
 pub mod formats;
+pub mod library_import;
 pub mod nostr;
 pub mod opds;
 pub mod publisher;
 pub mod seeder;
+pub mod sync_backup;
 pub mod updater;
 pub mod wifi_sync;
 
 pub use annotations::{
     format_annotations_json, format_annotations_markdown, write_annotations_export_file,
     AnnotationsStore, BookAnnotation, ExportedAnnotationsResult, HighlightColor,
-    SaveAnnotationRequest,
+    PdfHighlightRect, SaveAnnotationRequest,
 };
 
 pub use canonical::{
@@ -42,11 +44,10 @@ pub use config::{
     normalize_ui_locale, ReaderSettings, DEFAULT_ROLLING_CACHE_BYTES, DEFAULT_UI_LOCALE,
     DEFAULT_UPLOAD_LIMIT_KBPS,
 };
-pub use tantivy_p2p_vfs::{FacetBucket, SearchSort};
 pub use engine::{
     AppStatusSnapshot, CuratorSyncStatus, CuratorSyncSummary, DownloadJob, DownloadRequest,
     DownloadState, PackImportReport, ReaderEngine, ReaderSearchRequest, StorageLocationUpdate,
-    SwarmTrackerImportReport, SwarmTrackerPreview,
+    SwarmTelemetrySnapshot, SwarmTrackerImportReport, SwarmTrackerPreview,
 };
 pub use epub::{
     build_minimal_epub_bytes, parse_epub_bytes, parse_epub_file, sanitize_reader_html, EpubChapter,
@@ -59,6 +60,7 @@ pub use formats::{
     parse_txt_file, read_cbz_page_bytes, read_cbz_page_file, ComicPageInfo, ComicPagePayload,
     ParsedComicBook,
 };
+pub use library_import::{BulkImportCandidate, BulkImportReport, BulkImportRequest};
 pub use manifest::WorkMirrorSource;
 pub use nostr::{
     builtin_nostr_relay_presets, discover_nostr_community_curators, parse_curator_directory_event,
@@ -81,7 +83,17 @@ pub use publisher::{
     PublishPreviewSourceStat, PublishShardRequest, PublishShardResult, PublishedShardProfile,
     RpkPublishSummary,
 };
-pub use seeder::{CacheSummary, CachedBookEntry, ReadingProgress, RollingCacheManager};
+pub use seeder::{
+    BookLibraryMetadata, CacheSummary, CachedBookEntry, ReadingProgress, ReadingStatus,
+    RollingCacheManager, UpdateBookMetadataRequest,
+};
+pub use sync_backup::{
+    BackupExportResult, BackupImportReport, EncryptedBackupEnvelope, NostrSyncKeyBundle,
+    NostrSyncPullReport, NostrSyncPushReport, OpdsSyncEntry, ReadingStateBackup,
+    DEFAULT_PBKDF2_ITERATIONS, ENCRYPTED_BACKUP_FORMAT, ENCRYPTED_BACKUP_KDF, NOSTR_SYNC_D_TAG,
+    NOSTR_SYNC_KIND, SYNC_BACKUP_SCHEMA_VERSION,
+};
+pub use tantivy_p2p_vfs::{FacetBucket, SearchSort};
 pub use updater::{
     check_latest_github_release, download_and_verify_update, is_newer_version, parse_semver,
     parse_sha256sums, DownloadedUpdate, UpdateCheckResult, DEFAULT_RELEASES_API_URL,

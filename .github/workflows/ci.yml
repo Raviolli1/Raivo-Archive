@@ -52,5 +52,6 @@ jobs:
 
       - name: Rust clippy (-D warnings) and full workspace + pipeline test suite
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          make test
+          make lint-rust
+          cargo test --workspace
+          make test-pipeline

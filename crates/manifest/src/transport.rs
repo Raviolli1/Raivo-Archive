@@ -684,6 +684,128 @@ pub fn fetch_url_bytes_with_auth(
     Ok(buf)
 }
 
+/// Downloads arbitrary binary, JSON, or XML bytes over `http://` or `https://` in `16 KiB`
+/// chunks while invoking `on_progress(bytes_downloaded, total_bytes)` for live UI telemetry,
+/// pause gating, and instant cancellation (returning `Err(msg)` from the callback aborts cleanly).
+pub fn fetch_url_bytes_with_progress(
+    url: &str,
+    socks5_proxy: Option<&str>,
+    timeout: Duration,
+    max_bytes: usize,
+    accept: Option<&str>,
+    basic_auth: Option<(&str, Option<&str>)>,
+    on_progress: &mut dyn FnMut(u64, Option<u64>) -> Result<(), String>,
+) -> Result<Vec<u8>, ManifestError> {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: "expected http:// or https:// URL scheme".into(),
+        });
+    };
+
+    let host_part = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host_part.is_empty() {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: "empty host in URL".into(),
+        });
+    }
+    if host_part.ends_with(".onion") && socks5_proxy.is_none() {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: "refusing to resolve .onion host without a SOCKS5h proxy (DNS leak protection)"
+                .into(),
+        });
+    }
+
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .user_agent("raivo-archive/0.14");
+    if let Some(proxy_addr) = socks5_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy_url = if proxy_addr.contains("://") {
+            proxy_addr.to_owned()
+        } else {
+            format!("socks5h://{proxy_addr}")
+        };
+        let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: format!("invalid SOCKS5h proxy '{proxy_addr}': {e}"),
+        })?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder.build().map_err(|e| ManifestError::Transport {
+        transport: trimmed.to_owned(),
+        message: format!("failed to build HTTP client: {e}"),
+    })?;
+
+    let mut req = client.get(trimmed);
+    if let Some(acc) = accept {
+        req = req.header(reqwest::header::ACCEPT, acc);
+    }
+    if let Some((user, pass)) = basic_auth {
+        req = req.basic_auth(user, pass);
+    }
+    let mut resp = req.send().map_err(|e| ManifestError::Transport {
+        transport: trimmed.to_owned(),
+        message: format!("HTTP request failed: {e}"),
+    })?;
+    if !resp.status().is_success() {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: format!("HTTP status {}", resp.status()),
+        });
+    }
+
+    let total_len = resp.content_length();
+    let mut buf = Vec::with_capacity(
+        total_len
+            .map(|l| (l as usize).min(max_bytes).min(4 * 1024 * 1024))
+            .unwrap_or(0),
+    );
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if let Err(cancel_msg) = on_progress(buf.len() as u64, total_len) {
+            return Err(ManifestError::Transport {
+                transport: trimmed.to_owned(),
+                message: cancel_msg,
+            });
+        }
+        let n = resp.read(&mut chunk).map_err(|e| ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: format!("failed reading HTTP response body: {e}"),
+        })?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > max_bytes {
+            return Err(ManifestError::Transport {
+                transport: trimmed.to_owned(),
+                message: format!("HTTP payload exceeded safety cap of {max_bytes} bytes"),
+            });
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    if let Err(cancel_msg) = on_progress(buf.len() as u64, total_len.or(Some(buf.len() as u64))) {
+        return Err(ManifestError::Transport {
+            transport: trimmed.to_owned(),
+            message: cancel_msg,
+        });
+    }
+    Ok(buf)
+}
+
 /// Downloads an inclusive byte range `[range_start..=range_end_inclusive]` over `http://` or
 /// `https://` using HTTP `Range: bytes=...` (RFC 9110) with optional `SOCKS5h` proxy and strict
 /// `.onion` DNS-leak protection. Enables 1-piece `.rpk` / container streaming from static mirrors

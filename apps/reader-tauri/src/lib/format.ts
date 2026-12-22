@@ -6,6 +6,11 @@ export function formatBytes(bytes: number): string {
   return `${val >= 10 || exp === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[exp]}`;
 }
 
+export function formatRate(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return '0 B/s';
+  return `${formatBytes(bps)}/s`;
+}
+
 export function shortHash(hash: string | null | undefined): string {
   if (!hash) return '—';
   return hash.length > 14 ? `${hash.slice(0, 8)}…${hash.slice(-4)}` : hash;

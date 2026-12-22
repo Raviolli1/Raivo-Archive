@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to create or update (e.g. v0.14.0)"
+        description: "Release tag to create or update (e.g. v0.15.0)"
         required: true
-        default: "v0.14.0"
+        default: "v0.15.0"
         type: string
       publish_release:
         description: "Publish all platform installers and unified SHA256SUMS.txt to GitHub Releases"
@@ -548,6 +548,13 @@ jobs:
             \`\`\`
 
           ### Highlights
+          - **Personal Library & Calibre Import, PDF Highlights, Live Download Queue, Nostr Sync, TTS/Typography & Modular Codebase Refactor (\`v0.15.0\`)**:
+            - **Personal Library, Shelves, Metadata & Calibre Bulk Import**: Custom shelves, tags, reading statuses (\`unread\` / \`reading\` / \`finished\` / \`want_to_read\`), book metadata editor, batch shelf assignment, and Calibre (\`metadata.db\` + folder) bulk import.
+            - **PDF TextLayer Search & Page-Anchored Highlights**: Selectable PDF text overlay, cross-page full-text search, and persistent page-anchored highlights & notes.
+            - **Live Download Queue & Swarm Telemetry**: Per-download pause/resume/cancel/clear controls, live peer count, download/upload rates, and piece telemetry pill backed by \`libtorrent-bridge\`.
+            - **Reading State Backup & Nostr \`NIP-78\` Sync**: Plain or authenticated encrypted \`.json\` export/import (gzip + PBKDF2-HMAC-SHA256 + SHA-256 CTR + Encrypt-then-MAC HMAC-SHA256, stripping OPDS passwords and private keys) plus encrypted Nostr \`NIP-78\` (\`kind: 30078\`) cross-device sync.
+            - **Reader Typography, Spread, Shortcuts & Offline TTS**: Custom font family, line height, margins, two-page spread, keyboard shortcuts, and offline browser SpeechSynthesis TTS—all localized across all 9 built-in languages.
+            - **Codebase Modularization & Bundle Optimization**: Split \`reader-core/engine\`, Tauri commands, \`backend.ts\` (with automated IPC parity test), and \`App.svelte\` (into 4 persistent tab views), lazy-loaded \`pdfjs-dist\` with Vite \`manualChunks\` cutting main JS from \`1,339 kB\` to \`395 kB\` (\`-70.5%\`), added \`Makefile\` lint targets, and deduplicated CI.
           - **Compact CBOR \`.rbk\`, \`.rpk\` Backfill & Probing, SQLite Asset Pool, Hardened PDF/EPUB Ingest & Stage A Benchmarks (\`v0.14.0\`)**:
             - **Compact Streaming CBOR \`.rbk\` Wire Format**: Replaced triple-DOM serialization with direct integer-keyed streaming CBOR (fast-path tagged prose arrays, raw 32-byte SHA-256 digests, and strict decode validation).
             - **\`.rpk\` Packing & 2-Level Sharded SQLite \`GlobalAssetPool\`**: Added same-bucket lookahead backfill and fast level-1 Zstd fit probing during packing, migrated Tier 2 assets to 2-level \`assets/<ab>/<cd>/<sha256>.<ext>\` sharding with WAL-mode \`asset_index.sqlite\` + zero-index \`O(1)\` direct disk reads, and fixed adjacent-pool merging in Publisher Studio and \`core-distiller\`.

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import * as pdfjsLib from 'pdfjs-dist';
+  import type { PDFDocumentProxy } from 'pdfjs-dist';
   import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
   import {
     deleteBookAnnotation,
@@ -27,11 +27,34 @@
   import { createTranslator, type UiLocaleCode } from '../i18n';
   import { renderMathInChapterHtml } from '../math';
   import {
+    detectReaderMode,
+    loadReaderPrefs,
+    saveReaderPrefs,
+    type ColumnWidth,
+    type FontPreset,
+    type PersistedReaderPrefs,
+    type ReaderMode,
+    type ReaderTheme,
+  } from '../readerPrefs';
+  import {
+    extractPdfPagePlainText,
+    normalizeSelectionRects,
+    searchPdfPages,
+    type PdfPageText,
+  } from '../pdfTools';
+  import {
     HIGHLIGHT_COLORS,
     applyReaderOverlays,
+    extractPlainTextFromChapterHtml,
     extractSelectionWithContext,
     searchBookChapters,
   } from '../readerTools';
+  import {
+    ReaderTtsController,
+    splitTextIntoSentences,
+    type SpeechVoiceLike,
+    type TtsStateSnapshot,
+  } from '../tts';
   import type {
     BookAnnotation,
     CachedBookEntry,
@@ -39,10 +62,22 @@
     HighlightColor,
     ParsedComicBook,
     ParsedEpubBook,
+    PdfHighlightRect,
     RpkReaderSource,
   } from '../types';
 
-  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+  type PdfJsModule = typeof import('pdfjs-dist');
+  let pdfjsModulePromise: Promise<PdfJsModule> | null = null;
+
+  async function getPdfJs(): Promise<PdfJsModule> {
+    if (!pdfjsModulePromise) {
+      pdfjsModulePromise = import('pdfjs-dist').then((mod) => {
+        mod.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+        return mod;
+      });
+    }
+    return pdfjsModulePromise;
+  }
 
   interface Props {
     book: CachedBookEntry;
@@ -56,32 +91,32 @@
 
   const t = $derived(createTranslator(locale));
 
-  type ReaderTheme = 'paper' | 'sepia' | 'night';
-  type ReaderMode = 'reflowable' | 'pdf' | 'cbz' | 'external';
   type SidebarTab = 'toc' | 'search' | 'notes';
 
-  function detectMode(fmtRaw: string): ReaderMode {
-    const fmt = fmtRaw.trim().toLowerCase();
-    if (fmt === 'pdf') return 'pdf';
-    if (fmt === 'cbz') return 'cbz';
-    if (
-      fmt === 'rbk' ||
-      fmt === 'rbook' ||
-      fmt === 'epub' ||
-      fmt === 'fb2' ||
-      fmt === 'fb2.zip' ||
-      fmt === 'txt' ||
-      fmt === 'md'
-    ) {
-      return 'reflowable';
-    }
-    return 'external';
-  }
+  const initialPrefs = loadReaderPrefs();
+  const mode = $derived<ReaderMode>(rpkSource ? 'reflowable' : detectReaderMode(book.format));
 
-  const mode = $derived<ReaderMode>(rpkSource ? 'reflowable' : detectMode(book.format));
+  let theme = $state<ReaderTheme>(initialPrefs.theme);
+  let fontSize = $state<number>(initialPrefs.fontSize);
+  let fontPreset = $state<FontPreset>(initialPrefs.fontPreset);
+  let lineHeight = $state<number>(initialPrefs.lineHeight);
+  let columnWidth = $state<ColumnWidth>(initialPrefs.columnWidth);
+  let spreadMode = $state<boolean>(initialPrefs.spreadMode);
+  let showPrefsPopover = $state<boolean>(false);
+  let showShortcutsModal = $state<boolean>(false);
 
-  let theme = $state<ReaderTheme>('paper');
-  let fontSize = $state<number>(18);
+  $effect(() => {
+    const payload: PersistedReaderPrefs = {
+      theme,
+      fontSize,
+      fontPreset,
+      lineHeight,
+      columnWidth,
+      spreadMode,
+    };
+    saveReaderPrefs(payload);
+  });
+
   let showToc = $state<boolean>(true);
   let sidebarTab = $state<SidebarTab>('toc');
   let loading = $state<boolean>(true);
@@ -111,14 +146,27 @@
       : ''
   );
 
-  // In-book full-text search state
+  // In-book full-text search state (reflowable & PDF)
   let inBookSearchQuery = $state<string>('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let activeSearchHitIndex = $state<number>(0);
   let pendingScrollToSearch = $state<boolean>(false);
 
   const inBookSearchResult = $derived(
-    epub ? searchBookChapters(epub.chapters, inBookSearchQuery) : null
+    mode === 'reflowable' && epub ? searchBookChapters(epub.chapters, inBookSearchQuery) : null
+  );
+
+  // PDF text indexing & search
+  let pdfIndexedPages = $state<PdfPageText[]>([]);
+  let pdfIndexedCount = $state<number>(0);
+  let pdfIndexing = $state<boolean>(false);
+  let pdfIndexCancelled = false;
+  let pdfIndexStarted = false;
+
+  const pdfSearchResult = $derived(
+    mode === 'pdf' && inBookSearchQuery.trim().length > 0
+      ? searchPdfPages(pdfIndexedPages, inBookSearchQuery)
+      : null
   );
 
   const activeSearchOccurrenceInChapter = $derived.by(() => {
@@ -129,7 +177,7 @@
     return hit.occurrenceInChapter;
   });
 
-  // Highlights & annotations state
+  // Highlights & annotations state (shared across reflowable + PDF)
   let annotations = $state<BookAnnotation[]>([]);
   let notesChapterOnly = $state<boolean>(false);
   let activeAnnotationId = $state<string | null>(null);
@@ -148,11 +196,19 @@
     showNoteInput: boolean;
     color: HighlightColor;
     note: string;
+    pageNumber?: number | null;
+    pdfRects?: PdfHighlightRect[];
   }
   let selectionPopover = $state<PendingSelectionPopover | null>(null);
 
   const chapterAnnotations = $derived(
-    annotations.filter((a) => a.chapter_index === chapterIndex)
+    mode === 'pdf'
+      ? annotations.filter(
+          (a) =>
+            a.page_number === pdfPage ||
+            (spreadMode && a.page_number === pdfPage + 1)
+        )
+      : annotations.filter((a) => a.chapter_index === chapterIndex)
   );
   const visibleNotes = $derived(notesChapterOnly ? chapterAnnotations : annotations);
   const annotationCountsByChapter = $derived.by(() => {
@@ -162,8 +218,23 @@
     }
     return map;
   });
+  const annotationCountsByPdfPage = $derived.by(() => {
+    const map: Record<number, number> = {};
+    for (const a of annotations) {
+      if (a.page_number && a.page_number >= 1) {
+        map[a.page_number] = (map[a.page_number] ?? 0) + 1;
+      }
+    }
+    return map;
+  });
 
-  // Keep saved highlights & live search match overlays synchronized on the rendered chapter DOM
+  function pdfAnnotationsForPage(pageNum: number): BookAnnotation[] {
+    return annotations.filter(
+      (a) => a.page_number === pageNum && Array.isArray(a.pdf_rects) && a.pdf_rects.length > 0
+    );
+  }
+
+  // Keep saved highlights & live search match overlays synchronized on rendered chapter DOM
   $effect(() => {
     const el = proseEl;
     const _html = renderedChapterHtml;
@@ -192,6 +263,65 @@
     }
   });
 
+  // Offline Read-Aloud TTS state
+  let showTtsBar = $state<boolean>(false);
+  let ttsVoices = $state<SpeechVoiceLike[]>([]);
+  let ttsState = $state<TtsStateSnapshot>({
+    supported: false,
+    status: 'idle',
+    sentenceIndex: 0,
+    totalSentences: 0,
+    currentSentence: '',
+    rate: 1.0,
+    voiceURI: null,
+  });
+  let ttsController: ReaderTtsController | null = null;
+
+  function refreshTtsVoices() {
+    if (!ttsController) return;
+    ttsVoices = ttsController.getVoices();
+  }
+
+  async function extractCurrentReadableTextForTts(): Promise<string> {
+    if (mode === 'reflowable' && epub && epub.chapters[chapterIndex]) {
+      return extractPlainTextFromChapterHtml(epub.chapters[chapterIndex].body_html);
+    }
+    if (mode === 'pdf' && pdfDoc) {
+      const cached = pdfIndexedPages.find((p) => p.pageNumber === pdfPage);
+      if (cached && cached.text.trim()) return cached.text;
+      try {
+        const page = await pdfDoc.getPage(pdfPage);
+        const content = await page.getTextContent();
+        return extractPdfPagePlainText(
+          content.items as ReadonlyArray<{ str?: string; hasEOL?: boolean }>
+        );
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  }
+
+  async function toggleTtsPlay() {
+    if (!ttsController || !ttsController.supported) return;
+    if (ttsState.status === 'playing') {
+      ttsController.pause();
+      return;
+    }
+    if (ttsState.status === 'paused') {
+      ttsController.resume();
+      return;
+    }
+    const text = await extractCurrentReadableTextForTts();
+    const sentences = splitTextIntoSentences(text);
+    if (sentences.length === 0) {
+      mediaNotice = t('modal.reader.tts_empty');
+      return;
+    }
+    refreshTtsVoices();
+    ttsController.play(sentences, 0, book.language ?? locale);
+  }
+
   // Tier 3 original scan facsimile overlay state
   let facsimileOpen = $state<boolean>(false);
   let facsimilePageNum = $state<number>(1);
@@ -199,30 +329,40 @@
   let facsimileError = $state<string | null>(null);
   let facsimileData = $state<FetchedFacsimilePage | null>(null);
   let facsimileZoom = $state<number>(100);
-  let facsimilePdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
+  let facsimilePdfDoc: PDFDocumentProxy | null = null;
   let facsimilePdfCanvas = $state<HTMLCanvasElement | null>(null);
 
-  // PDF state
-  let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
+  // PDF state (supports single and 2-page spread with pdfjs-dist v4 TextLayer)
+  let pdfDoc: PDFDocumentProxy | null = null;
   let pdfPage = $state<number>(1);
   let pdfTotalPages = $state<number>(0);
   let pdfScale = $state<number>(1.25);
-  let pdfCanvas = $state<HTMLCanvasElement | null>(null);
+  let pdfCanvas1 = $state<HTMLCanvasElement | null>(null);
+  let pdfCanvas2 = $state<HTMLCanvasElement | null>(null);
+  let pdfTextLayer1 = $state<HTMLDivElement | null>(null);
+  let pdfTextLayer2 = $state<HTMLDivElement | null>(null);
+  let pdfStack1 = $state<HTMLDivElement | null>(null);
+  let pdfStack2 = $state<HTMLDivElement | null>(null);
+  let pdfRenderTasks: Array<{ cancel?: () => void } | null> = [null, null];
+  let pdfTextLayerInstances: Array<{ cancel?: () => void } | null> = [null, null];
 
-  // CBZ comic/manga archive state
+  // CBZ comic/manga archive state (single and 2-page spread)
   let cbz = $state<ParsedComicBook | null>(null);
-  let cbzPage = $state<number>(1); // 1-indexed for saved pdf_page parity
+  let cbzPage = $state<number>(1);
   let cbzDataUrl = $state<string | null>(null);
-  let cbzZoom = $state<number>(100); // percent width scale (0 = fit viewport)
+  let cbzDataUrl2 = $state<string | null>(null);
+  let cbzZoom = $state<number>(100);
   let cbzPageLoading = $state<boolean>(false);
   const cbzPageCache = new Map<number, string>();
 
   function computeCurrentProgressPercent(curScroll: number): number | null {
     if (mode === 'pdf' && pdfTotalPages > 0) {
-      return Math.max(0, Math.min(100, (pdfPage / pdfTotalPages) * 100));
+      const furthest = spreadMode ? Math.min(pdfTotalPages, pdfPage + 1) : pdfPage;
+      return Math.max(0, Math.min(100, (furthest / pdfTotalPages) * 100));
     }
     if (mode === 'cbz' && cbz && cbz.page_count > 0) {
-      return Math.max(0, Math.min(100, (cbzPage / cbz.page_count) * 100));
+      const furthest = spreadMode ? Math.min(cbz.page_count, cbzPage + 1) : cbzPage;
+      return Math.max(0, Math.min(100, (furthest / cbz.page_count) * 100));
     }
     if (mode === 'reflowable' && epub && epub.chapters.length > 0) {
       const clamped = Math.max(0, Math.min(1, curScroll));
@@ -272,6 +412,8 @@
   }
 
   async function handleClose() {
+    pdfIndexCancelled = true;
+    ttsController?.stop();
     if (scrollSaveTimer) {
       clearTimeout(scrollSaveTimer);
       scrollSaveTimer = null;
@@ -289,12 +431,26 @@
       sidebarTab = tab;
       showToc = true;
       if (tab === 'search') {
+        if (mode === 'pdf' && !pdfIndexStarted) {
+          void indexAllPdfPages();
+        }
         setTimeout(() => searchInputEl?.focus(), 20);
       }
     }
   }
 
   async function jumpToSearchHit(index: number) {
+    if (mode === 'pdf') {
+      const res = pdfSearchResult;
+      if (!res || res.hits.length === 0) return;
+      const wrapped = ((index % res.hits.length) + res.hits.length) % res.hits.length;
+      activeSearchHitIndex = wrapped;
+      const hit = res.hits[wrapped];
+      if (hit && hit.pageNumber !== pdfPage) {
+        await renderPdfPage(hit.pageNumber);
+      }
+      return;
+    }
     const res = inBookSearchResult;
     if (!res || res.hits.length === 0) return;
     const wrapped = ((index % res.hits.length) + res.hits.length) % res.hits.length;
@@ -308,6 +464,15 @@
 
   function handleSearchInputChange() {
     activeSearchHitIndex = 0;
+    if (mode === 'pdf') {
+      if (!pdfIndexStarted) void indexAllPdfPages();
+      const res = pdfSearchResult;
+      if (res && res.hits.length > 0) {
+        const samePageIdx = res.hits.findIndex((h) => h.pageNumber === pdfPage);
+        activeSearchHitIndex = samePageIdx >= 0 ? samePageIdx : 0;
+      }
+      return;
+    }
     const res = inBookSearchResult;
     if (res && res.hits.length > 0) {
       const sameChIdx = res.hits.findIndex((h) => h.chapterIndex === chapterIndex);
@@ -341,25 +506,129 @@
       showNoteInput: false,
       color: 'yellow',
       note: '',
+      pageNumber: null,
+      pdfRects: [],
+    };
+  }
+
+  function fontPresetLabel(preset: FontPreset): string {
+    switch (preset) {
+      case 'sans':
+        return t('modal.reader.font_sans');
+      case 'dyslexic':
+        return t('modal.reader.font_dyslexic');
+      case 'cjk':
+        return t('modal.reader.font_cjk');
+      case 'mono':
+        return t('modal.reader.font_mono');
+      case 'serif':
+      default:
+        return t('modal.reader.font_serif');
+    }
+  }
+
+  function columnWidthLabel(cw: ColumnWidth): string {
+    switch (cw) {
+      case 'narrow':
+        return t('modal.reader.width_narrow');
+      case 'wide':
+        return t('modal.reader.width_wide');
+      case 'medium':
+      default:
+        return t('modal.reader.width_medium');
+    }
+  }
+
+  function handlePdfSelectionEnd(pageNum: number, stackEl: HTMLElement | null, ev?: MouseEvent) {
+    if (mode !== 'pdf' || !stackEl) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      if (selectionPopover && !selectionPopover.showNoteInput) {
+        selectionPopover = null;
+      }
+      if (ev) {
+        const rect = stackEl.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const nx = (ev.clientX - rect.left) / rect.width;
+          const ny = (ev.clientY - rect.top) / rect.height;
+          const hit = pdfAnnotationsForPage(pageNum).find((ann) =>
+            (ann.pdf_rects ?? []).some(
+              (r) => nx >= r.x && nx <= r.x + r.width && ny >= r.y && ny <= r.y + r.height
+            )
+          );
+          if (hit) {
+            activeAnnotationId = hit.id;
+            sidebarTab = 'notes';
+            showToc = true;
+          }
+        }
+      }
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!stackEl.contains(range.commonAncestorContainer)) return;
+    const quote = sel.toString().replace(/\s+/g, ' ').trim();
+    if (quote.length < 2) return;
+
+    const stackRect = stackEl.getBoundingClientRect();
+    const clientRects = [...range.getClientRects()];
+    const pdfRects = normalizeSelectionRects(clientRects, stackRect);
+    if (pdfRects.length === 0) return;
+
+    const anchorRect = range.getBoundingClientRect();
+    const top = Math.max(64, anchorRect.top - 52);
+    const left = Math.max(
+      140,
+      Math.min(window.innerWidth - 180, anchorRect.left + anchorRect.width / 2)
+    );
+    selectionPopover = {
+      quote,
+      prefixContext: '',
+      suffixContext: '',
+      top,
+      left,
+      showNoteInput: false,
+      color: 'yellow',
+      note: '',
+      pageNumber: pageNum,
+      pdfRects,
     };
   }
 
   async function commitSelectionHighlight(color: HighlightColor, noteText: string) {
-    if (!selectionPopover || !epub || savingAnnotation) return;
+    if (!selectionPopover || savingAnnotation) return;
+    const isPdfSel = mode === 'pdf' && selectionPopover.pageNumber != null;
+    if (!isPdfSel && !epub) return;
     savingAnnotation = true;
     mediaError = null;
     try {
-      const ch = epub.chapters[chapterIndex];
-      const saved = await saveBookAnnotation({
-        file_sha256: book.file_sha256,
-        chapter_index: chapterIndex,
-        chapter_title: ch?.title ?? `Chapter ${chapterIndex + 1}`,
-        quote: selectionPopover.quote,
-        prefix_context: selectionPopover.prefixContext,
-        suffix_context: selectionPopover.suffixContext,
-        color,
-        note: noteText,
-      });
+      const saved = isPdfSel
+        ? await saveBookAnnotation({
+            file_sha256: book.file_sha256,
+            chapter_index: 0,
+            chapter_title: t('modal.reader.page_label', {
+              page: selectionPopover.pageNumber ?? pdfPage,
+            }),
+            quote: selectionPopover.quote,
+            prefix_context: '',
+            suffix_context: '',
+            color,
+            note: noteText,
+            page_number: selectionPopover.pageNumber ?? pdfPage,
+            pdf_rects: selectionPopover.pdfRects ?? [],
+          })
+        : await saveBookAnnotation({
+            file_sha256: book.file_sha256,
+            chapter_index: chapterIndex,
+            chapter_title: epub?.chapters[chapterIndex]?.title ?? `Chapter ${chapterIndex + 1}`,
+            quote: selectionPopover.quote,
+            prefix_context: selectionPopover.prefixContext,
+            suffix_context: selectionPopover.suffixContext,
+            color,
+            note: noteText,
+            page_number: null,
+            pdf_rects: [],
+          });
       annotations = await listBookAnnotations(book.file_sha256);
       activeAnnotationId = saved.id;
       selectionPopover = null;
@@ -393,6 +662,8 @@
         suffix_context: ann.suffix_context,
         color: editingColor,
         note: editingNoteText,
+        page_number: ann.page_number ?? null,
+        pdf_rects: ann.pdf_rects ?? [],
       });
       annotations = await listBookAnnotations(book.file_sha256);
       editingAnnotationId = null;
@@ -419,6 +690,12 @@
 
   async function jumpToAnnotation(ann: BookAnnotation) {
     activeAnnotationId = ann.id;
+    if (mode === 'pdf') {
+      if (ann.page_number && ann.page_number !== pdfPage) {
+        await renderPdfPage(ann.page_number);
+      }
+      return;
+    }
     pendingScrollToAnnotation = true;
     if (ann.chapter_index !== chapterIndex) {
       await selectChapter(ann.chapter_index, false);
@@ -448,7 +725,8 @@
         book.author ?? null
       );
       if (!isTauriRuntime() && typeof document !== 'undefined') {
-        const mime = fmt === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
+        const mime =
+          fmt === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
         const blob = new Blob([res.content], { type: mime });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -471,17 +749,114 @@
     }
   }
 
+  async function indexAllPdfPages() {
+    if (!pdfDoc || pdfIndexStarted) return;
+    pdfIndexStarted = true;
+    pdfIndexing = true;
+    const total = pdfDoc.numPages;
+    const acc: PdfPageText[] = [];
+    for (let p = 1; p <= total; p++) {
+      if (pdfIndexCancelled || !pdfDoc) break;
+      try {
+        const page = await pdfDoc.getPage(p);
+        const content = await page.getTextContent();
+        const text = extractPdfPagePlainText(
+          content.items as ReadonlyArray<{ str?: string; hasEOL?: boolean }>
+        );
+        acc.push({ pageNumber: p, text });
+        pdfIndexedCount = p;
+        // Publish incremental updates every 4 pages or on completion so search feels snappy.
+        if (p % 4 === 0 || p === total) {
+          pdfIndexedPages = [...acc];
+        }
+      } catch {
+        // Skip unreadable page stream
+      }
+    }
+    pdfIndexing = false;
+  }
+
+  async function renderPdfSlot(
+    pageNum: number,
+    canvas: HTMLCanvasElement | null,
+    textLayerEl: HTMLDivElement | null,
+    stackEl: HTMLDivElement | null,
+    slotIndex: 0 | 1
+  ) {
+    // Cancel any previous render or text layer for this slot.
+    try {
+      pdfRenderTasks[slotIndex]?.cancel?.();
+    } catch {
+      // ignore
+    }
+    pdfRenderTasks[slotIndex] = null;
+    try {
+      pdfTextLayerInstances[slotIndex]?.cancel?.();
+    } catch {
+      // ignore
+    }
+    pdfTextLayerInstances[slotIndex] = null;
+
+    if (!pdfDoc || !canvas) return;
+    const page = await pdfDoc.getPage(pageNum);
+    const viewport = page.getViewport({ scale: pdfScale });
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+    if (stackEl) {
+      stackEl.style.width = `${Math.ceil(viewport.width)}px`;
+      stackEl.style.height = `${Math.ceil(viewport.height)}px`;
+      stackEl.style.setProperty('--scale-factor', String(viewport.scale));
+    }
+
+    const renderTask = page.render({ canvasContext: ctx, viewport });
+    pdfRenderTasks[slotIndex] = renderTask;
+    try {
+      await renderTask.promise;
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'RenderingCancelledException') return;
+      throw err;
+    }
+
+    if (textLayerEl) {
+      const pdfjsLib = await getPdfJs();
+      textLayerEl.innerHTML = '';
+      pdfjsLib.setLayerDimensions(textLayerEl, viewport);
+      const textLayer = new pdfjsLib.TextLayer({
+        textContentSource: page.streamTextContent(),
+        container: textLayerEl,
+        viewport,
+      });
+      pdfTextLayerInstances[slotIndex] = textLayer;
+      try {
+        await textLayer.render();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.toLowerCase().includes('cancel')) {
+          // Non-fatal text layer warning; canvas remains readable
+        }
+      }
+    }
+  }
+
   async function renderPdfPage(pageNum: number) {
-    if (!pdfDoc || !pdfCanvas) return;
+    if (!pdfDoc) return;
+    ttsController?.stop();
+    selectionPopover = null;
     const clamped = Math.max(1, Math.min(pageNum, pdfTotalPages));
     pdfPage = clamped;
-    const page = await pdfDoc.getPage(clamped);
-    const viewport = page.getViewport({ scale: pdfScale });
-    const ctx = pdfCanvas.getContext('2d');
-    if (!ctx) return;
-    pdfCanvas.width = viewport.width;
-    pdfCanvas.height = viewport.height;
-    await page.render({ canvasContext: ctx, viewport }).promise;
+    // Wait one tick so conditional 2nd spread canvas binds cleanly when spreadMode toggles.
+    await new Promise((r) => setTimeout(r, 0));
+    await renderPdfSlot(clamped, pdfCanvas1, pdfTextLayer1, pdfStack1, 0);
+    if (spreadMode && clamped + 1 <= pdfTotalPages) {
+      await renderPdfSlot(clamped + 1, pdfCanvas2, pdfTextLayer2, pdfStack2, 1);
+    } else if (pdfTextLayerInstances[1]) {
+      pdfTextLayerInstances[1]?.cancel?.();
+      pdfTextLayerInstances[1] = null;
+    }
     await persistProgress();
   }
 
@@ -490,8 +865,7 @@
     if (cached) return cached;
     const payload = await readCbzPageBase64(book.file_sha256, zeroIdx);
     const url = `data:${payload.mime_type};base64,${payload.data_base64}`;
-    // Keep cache bounded to ~12 pages so large manga volumes stay lightweight in RAM
-    if (cbzPageCache.size >= 12) {
+    if (cbzPageCache.size >= 14) {
       const oldestKey = cbzPageCache.keys().next().value;
       if (oldestKey !== undefined) cbzPageCache.delete(oldestKey);
     }
@@ -507,10 +881,15 @@
     cbzPageLoading = !cbzPageCache.has(zeroIdx);
     try {
       cbzDataUrl = await loadCbzPageUrl(zeroIdx);
+      if (spreadMode && clamped + 1 <= cbz.page_count) {
+        cbzDataUrl2 = await loadCbzPageUrl(clamped);
+      } else {
+        cbzDataUrl2 = null;
+      }
       await persistProgress();
-      // Background prefetch next page for instant page turns
-      if (zeroIdx + 1 < cbz.page_count && !cbzPageCache.has(zeroIdx + 1)) {
-        void loadCbzPageUrl(zeroIdx + 1).catch(() => {});
+      const prefetchIdx = spreadMode ? zeroIdx + 2 : zeroIdx + 1;
+      if (prefetchIdx < cbz.page_count && !cbzPageCache.has(prefetchIdx)) {
+        void loadCbzPageUrl(prefetchIdx).catch(() => {});
       }
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
@@ -521,6 +900,7 @@
 
   async function selectChapter(idx: number, resetScroll = true) {
     if (!epub) return;
+    ttsController?.stop();
     chapterIndex = Math.max(0, Math.min(idx, epub.chapters.length - 1));
     selectionPopover = null;
     if (resetScroll) {
@@ -687,6 +1067,7 @@
         for (let i = 0; i < binary.length; i++) {
           bytes[i] = binary.charCodeAt(i);
         }
+        const pdfjsLib = await getPdfJs();
         facsimilePdfDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
         facsimileData = res;
         facsimileLoading = false;
@@ -786,7 +1167,6 @@
         }
       }
     };
-
     const onSelectionEnd = () => {
       handleProseSelectionEnd();
     };
@@ -827,16 +1207,15 @@
     exportFeedback = null;
     error = null;
     try {
-      const safeStem = book.title
-        .replace(/[^a-zA-Z0-9._-]+/g, '_')
-        .replace(/^_+|_+$/g, '')
-        .slice(0, 64) || 'book';
+      const safeStem =
+        book.title
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 64) || 'book';
       let chosenPath: string | null = null;
       if (isTauriRuntime()) {
         chosenPath = await pickExportSavePath(safeStem, fmt);
-        if (chosenPath === null) {
-          return;
-        }
+        if (chosenPath === null) return;
       }
       const res = rpkSource
         ? await exportRpkBook(rpkSource.rpkPath, rpkSource.editionId, fmt, chosenPath)
@@ -855,11 +1234,44 @@
     }
   }
 
+  function stepPageForward() {
+    const step = spreadMode ? 2 : 1;
+    if (mode === 'pdf' && pdfPage < pdfTotalPages) {
+      void renderPdfPage(Math.min(pdfTotalPages, pdfPage + step));
+    } else if (mode === 'cbz' && cbz && cbzPage < cbz.page_count) {
+      void renderCbzPage(Math.min(cbz.page_count, cbzPage + step));
+    } else if (mode === 'reflowable' && epub && chapterIndex < epub.chapters.length - 1) {
+      void selectChapter(chapterIndex + 1);
+    }
+  }
+
+  function stepPageBackward() {
+    const step = spreadMode ? 2 : 1;
+    if (mode === 'pdf' && pdfPage > 1) {
+      void renderPdfPage(Math.max(1, pdfPage - step));
+    } else if (mode === 'cbz' && cbz && cbzPage > 1) {
+      void renderCbzPage(Math.max(1, cbzPage - step));
+    } else if (mode === 'reflowable' && epub && chapterIndex > 0) {
+      void selectChapter(chapterIndex - 1);
+    }
+  }
+
+  function toggleSpreadMode() {
+    spreadMode = !spreadMode;
+    if (mode === 'pdf' && pdfDoc) void renderPdfPage(pdfPage);
+    if (mode === 'cbz' && cbz) void renderCbzPage(cbzPage);
+  }
+
   function handleKeydown(ev: KeyboardEvent) {
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f' && mode === 'reflowable' && epub) {
+    if (
+      (ev.ctrlKey || ev.metaKey) &&
+      ev.key.toLowerCase() === 'f' &&
+      (mode === 'reflowable' || mode === 'pdf')
+    ) {
       ev.preventDefault();
       sidebarTab = 'search';
       showToc = true;
+      if (mode === 'pdf' && !pdfIndexStarted) void indexAllPdfPages();
       setTimeout(() => {
         searchInputEl?.focus();
         searchInputEl?.select();
@@ -868,6 +1280,14 @@
     }
 
     if (ev.key === 'Escape') {
+      if (showShortcutsModal) {
+        showShortcutsModal = false;
+        return;
+      }
+      if (showPrefsPopover) {
+        showPrefsPopover = false;
+        return;
+      }
       if (selectionPopover) {
         selectionPopover = null;
         return;
@@ -883,30 +1303,60 @@
     const isTyping =
       ev.target instanceof HTMLInputElement ||
       ev.target instanceof HTMLTextAreaElement ||
+      ev.target instanceof HTMLSelectElement ||
       (ev.target instanceof HTMLElement && ev.target.isContentEditable);
-    if (isTyping || facsimileOpen) return;
+    if (isTyping || facsimileOpen || showShortcutsModal) return;
 
-    if (ev.key === 'ArrowRight') {
-      if (mode === 'pdf' && pdfPage < pdfTotalPages) {
-        void renderPdfPage(pdfPage + 1);
-      } else if (mode === 'cbz' && cbz && cbzPage < cbz.page_count) {
-        void renderCbzPage(cbzPage + 1);
-      } else if (mode === 'reflowable' && epub && chapterIndex < epub.chapters.length - 1) {
-        void selectChapter(chapterIndex + 1);
+    if (ev.key === '?') {
+      ev.preventDefault();
+      showShortcutsModal = !showShortcutsModal;
+      return;
+    }
+    if (ev.key === 'ArrowRight' || ev.key === 'j' || (ev.key === ' ' && !ev.shiftKey)) {
+      if (ev.key === ' ') ev.preventDefault();
+      stepPageForward();
+    } else if (ev.key === 'ArrowLeft' || ev.key === 'k' || (ev.key === ' ' && ev.shiftKey)) {
+      if (ev.key === ' ') ev.preventDefault();
+      stepPageBackward();
+    } else if (ev.key === '+' || ev.key === '=') {
+      if (mode === 'reflowable') fontSize = Math.min(28, fontSize + 2);
+      else if (mode === 'pdf') {
+        pdfScale = Math.min(2.2, +(pdfScale + 0.15).toFixed(2));
+        void renderPdfPage(pdfPage);
+      } else if (mode === 'cbz') {
+        cbzZoom = cbzZoom === 0 ? 115 : Math.min(200, cbzZoom + 15);
       }
-    } else if (ev.key === 'ArrowLeft') {
-      if (mode === 'pdf' && pdfPage > 1) {
-        void renderPdfPage(pdfPage - 1);
-      } else if (mode === 'cbz' && cbz && cbzPage > 1) {
-        void renderCbzPage(cbzPage - 1);
-      } else if (mode === 'reflowable' && epub && chapterIndex > 0) {
-        void selectChapter(chapterIndex - 1);
+    } else if (ev.key === '-') {
+      if (mode === 'reflowable') fontSize = Math.max(14, fontSize - 2);
+      else if (mode === 'pdf') {
+        pdfScale = Math.max(0.75, +(pdfScale - 0.15).toFixed(2));
+        void renderPdfPage(pdfPage);
+      } else if (mode === 'cbz') {
+        cbzZoom = cbzZoom === 0 ? 85 : Math.max(50, cbzZoom - 15);
       }
+    } else if (ev.key.toLowerCase() === 't') {
+      theme = theme === 'paper' ? 'sepia' : theme === 'sepia' ? 'night' : 'paper';
+    } else if (ev.key.toLowerCase() === 'd') {
+      toggleSpreadMode();
+    } else if (ev.key.toLowerCase() === 'r' && (mode === 'reflowable' || mode === 'pdf')) {
+      showTtsBar = !showTtsBar;
+      if (showTtsBar) refreshTtsVoices();
     }
   }
 
   onMount(async () => {
     window.addEventListener('keydown', handleKeydown);
+    ttsController = new ReaderTtsController({
+      onState: (snap) => {
+        ttsState = snap;
+      },
+    });
+    ttsState = ttsController.snapshot();
+    refreshTtsVoices();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.onvoiceschanged = refreshTtsVoices;
+    }
+
     loading = true;
     error = null;
     try {
@@ -923,13 +1373,16 @@
         for (let i = 0; i < binary.length; i++) {
           bytes[i] = binary.charCodeAt(i);
         }
+        const pdfjsLib = await getPdfJs();
         pdfDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
         pdfTotalPages = pdfDoc.numPages;
-        const startPage = saved && saved.pdf_page >= 1 ? saved.pdf_page : 1;
+        const startPage =
+          saved && saved.pdf_page >= 1 && saved.pdf_page <= pdfTotalPages ? saved.pdf_page : 1;
         loading = false;
-        // Wait one tick for canvas binding
         await new Promise((r) => setTimeout(r, 0));
         await renderPdfPage(startPage);
+        // Kick off lightweight background text indexing for instant PDF Ctrl+F search.
+        void indexAllPdfPages();
       } else if (mode === 'cbz') {
         showToc = false;
         const parsed = await inspectCbzBook(book.file_sha256);
@@ -945,12 +1398,12 @@
         epub = parsed;
         chapterIndex =
           saved && saved.chapter_index < parsed.chapters.length ? saved.chapter_index : 0;
-        const initialRatio = saved && Number.isFinite(saved.scroll_ratio)
-          ? Math.max(0, Math.min(1, saved.scroll_ratio))
-          : 0;
+        const initialRatio =
+          saved && Number.isFinite(saved.scroll_ratio)
+            ? Math.max(0, Math.min(1, saved.scroll_ratio))
+            : 0;
         scrollRatio = initialRatio;
         loading = false;
-        // Wait one tick for readerStageEl to mount & restore saved scroll ratio cleanly
         await new Promise((r) => setTimeout(r, 20));
         if (readerStageEl && !restoredInitialScroll && initialRatio > 0) {
           const maxScroll = Math.max(0, readerStageEl.scrollHeight - readerStageEl.clientHeight);
@@ -969,6 +1422,25 @@
 
   onDestroy(() => {
     window.removeEventListener('keydown', handleKeydown);
+    pdfIndexCancelled = true;
+    ttsController?.stop();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.onvoiceschanged = null;
+    }
+    for (const task of pdfRenderTasks) {
+      try {
+        task?.cancel?.();
+      } catch {
+        // ignore
+      }
+    }
+    for (const tl of pdfTextLayerInstances) {
+      try {
+        tl?.cancel?.();
+      } catch {
+        // ignore
+      }
+    }
     if (scrollSaveTimer) {
       clearTimeout(scrollSaveTimer);
       scrollSaveTimer = null;
@@ -984,19 +1456,28 @@
       facsimilePdfDoc = null;
     }
   });
+
+  const activeSearchTotal = $derived(
+    mode === 'pdf' ? (pdfSearchResult?.totalHits ?? 0) : (inBookSearchResult?.totalHits ?? 0)
+  );
+  const activeSearchHitsLen = $derived(
+    mode === 'pdf' ? (pdfSearchResult?.hits.length ?? 0) : (inBookSearchResult?.hits.length ?? 0)
+  );
 </script>
 
 <div class={`reader-overlay theme-${theme}`} role="dialog" aria-label={book.title}>
   <header class="reader-toolbar">
-    <div class="action-row" style="align-items: center;">
-      <button id="reader-close-btn" class="btn btn-secondary" onclick={() => void handleClose()}>{t('modal.reader.back')}</button>
-      {#if mode === 'reflowable' && epub}
+    <div class="action-row" style="align-items: center; flex-wrap: wrap;">
+      <button id="reader-close-btn" class="btn btn-secondary" onclick={() => void handleClose()}>
+        {t('modal.reader.back')}
+      </button>
+      {#if (mode === 'reflowable' && epub) || (mode === 'pdf' && pdfTotalPages > 0)}
         <button
           id="reader-tab-toc-btn"
           class={`btn btn-sm ${showToc && sidebarTab === 'toc' ? 'btn-primary' : 'btn-ghost'}`}
           onclick={() => toggleSidebarTab('toc')}
         >
-          {t('modal.reader.contents')}
+          {mode === 'pdf' ? t('modal.reader.pages_tab') : t('modal.reader.contents')}
         </button>
         <button
           id="reader-tab-search-btn"
@@ -1004,7 +1485,7 @@
           title="Ctrl+F"
           onclick={() => toggleSidebarTab('search')}
         >
-          {t('modal.reader.search_tab')}{#if inBookSearchResult && inBookSearchResult.totalHits > 0} ({inBookSearchResult.totalHits}){/if}
+          {t('modal.reader.search_tab')}{#if activeSearchTotal > 0} ({activeSearchTotal}){/if}
         </button>
         <button
           id="reader-tab-notes-btn"
@@ -1020,64 +1501,91 @@
       {/if}
       <div style="margin-inline-start: 6px;">
         <strong style="font-family: var(--font-serif);">{book.title}</strong>
-        <span class="tag tag-format" style="margin-inline-start: 6px;">{rpkSource ? 'rpk → rbk' : book.format}</span>
+        <span class="tag tag-format" style="margin-inline-start: 6px;">
+          {rpkSource ? 'rpk → rbk' : book.format}
+        </span>
         {#if book.author}
-          <span style="margin-inline-start: 8px; opacity: 0.72; font-size: 0.88rem;">{book.author}</span>
+          <span style="margin-inline-start: 8px; opacity: 0.72; font-size: 0.88rem;">
+            {book.author}
+          </span>
         {/if}
       </div>
     </div>
 
-    <div class="action-row" style="align-items: center;">
+    <div class="action-row" style="align-items: center; flex-wrap: wrap; position: relative;">
       {#if mode === 'pdf'}
         <button
-          class="btn btn-ghost"
+          class="btn btn-ghost btn-sm"
           onclick={() => {
             pdfScale = Math.max(0.75, +(pdfScale - 0.15).toFixed(2));
             void renderPdfPage(pdfPage);
           }}>A−</button
         >
-        <span class="mono">{Math.round(pdfScale * 100)}%</span>
+        <span class="mono" style="font-size: 0.82rem;">{Math.round(pdfScale * 100)}%</span>
         <button
-          class="btn btn-ghost"
+          class="btn btn-ghost btn-sm"
           onclick={() => {
             pdfScale = Math.min(2.2, +(pdfScale + 0.15).toFixed(2));
             void renderPdfPage(pdfPage);
           }}>A+</button
         >
+        <button
+          class={`btn btn-sm ${spreadMode ? 'btn-primary' : 'btn-ghost'}`}
+          title={t('modal.reader.spread_toggle')}
+          onclick={toggleSpreadMode}
+        >
+          {t('modal.reader.spread_short')}
+        </button>
       {:else if mode === 'cbz'}
         <button
-          class="btn btn-ghost"
+          class="btn btn-ghost btn-sm"
           onclick={() => (cbzZoom = cbzZoom === 0 ? 85 : Math.max(50, cbzZoom - 15))}>−</button
         >
-        <button class="btn btn-ghost mono" onclick={() => (cbzZoom = cbzZoom === 0 ? 100 : 0)}>
+        <button class="btn btn-ghost btn-sm mono" onclick={() => (cbzZoom = cbzZoom === 0 ? 100 : 0)}>
           {cbzZoom === 0 ? t('modal.reader.zoom_fit') : `${cbzZoom}%`}
         </button>
         <button
-          class="btn btn-ghost"
+          class="btn btn-ghost btn-sm"
           onclick={() => (cbzZoom = cbzZoom === 0 ? 115 : Math.min(200, cbzZoom + 15))}>+</button
         >
         <button
-          class={`btn ${theme === 'paper' ? 'btn-primary' : 'btn-ghost'}`}
+          class={`btn btn-sm ${spreadMode ? 'btn-primary' : 'btn-ghost'}`}
+          title={t('modal.reader.spread_toggle')}
+          onclick={toggleSpreadMode}
+        >
+          {t('modal.reader.spread_short')}
+        </button>
+        <button
+          class={`btn btn-sm ${theme === 'paper' ? 'btn-primary' : 'btn-ghost'}`}
           onclick={() => (theme = 'paper')}>{t('modal.reader.paper')}</button
         >
         <button
-          class={`btn ${theme === 'night' ? 'btn-primary' : 'btn-ghost'}`}
+          class={`btn btn-sm ${theme === 'night' ? 'btn-primary' : 'btn-ghost'}`}
           onclick={() => (theme = 'night')}>{t('modal.reader.night')}</button
         >
       {:else if mode === 'reflowable'}
-        <button class="btn btn-ghost" onclick={() => (fontSize = Math.max(14, fontSize - 2))}>A−</button>
-        <span class="mono">{fontSize}px</span>
-        <button class="btn btn-ghost" onclick={() => (fontSize = Math.min(26, fontSize + 2))}>A+</button>
+        <button class="btn btn-ghost btn-sm" onclick={() => (fontSize = Math.max(14, fontSize - 2))}>A−</button>
+        <span class="mono" style="font-size: 0.82rem;">{fontSize}px</span>
+        <button class="btn btn-ghost btn-sm" onclick={() => (fontSize = Math.min(28, fontSize + 2))}>A+</button>
         <button
-          class={`btn ${theme === 'paper' ? 'btn-primary' : 'btn-ghost'}`}
+          id="reader-prefs-btn"
+          type="button"
+          class={`btn btn-sm ${showPrefsPopover ? 'btn-primary' : 'btn-ghost'}`}
+          title={t('modal.reader.prefs_title')}
+          onclick={() => (showPrefsPopover = !showPrefsPopover)}
+        >
+          Aa
+        </button>
+        <button
+          class={`btn btn-sm ${theme === 'paper' ? 'btn-primary' : 'btn-ghost'}`}
           onclick={() => (theme = 'paper')}>{t('modal.reader.paper')}</button
         >
         <button
-          class={`btn ${theme === 'sepia' ? 'btn-primary' : 'btn-ghost'}`}
+          class={`btn btn-sm ${theme === 'sepia' ? 'btn-primary' : 'btn-ghost'}`}
           onclick={() => (theme = 'sepia')}>{t('modal.reader.sepia')}</button
         >
         <button
-          class={`btn ${theme === 'night' ? 'btn-primary' : 'btn-ghost'}`}
+          class={`btn btn-sm ${theme === 'night' ? 'btn-primary' : 'btn-ghost'}`}
           onclick={() => (theme = 'night')}>{t('modal.reader.night')}</button
         >
         <button
@@ -1098,17 +1606,165 @@
         </button>
       {/if}
 
+      {#if mode === 'reflowable' || mode === 'pdf'}
+        <button
+          id="reader-tts-toggle-btn"
+          type="button"
+          class={`btn btn-sm ${showTtsBar || ttsState.status !== 'idle' ? 'btn-primary' : 'btn-ghost'}`}
+          title={t('modal.reader.tts_toggle')}
+          onclick={() => {
+            showTtsBar = !showTtsBar;
+            if (showTtsBar) refreshTtsVoices();
+          }}
+        >
+          {t('modal.reader.tts_btn')}
+        </button>
+      {/if}
+
+      <button
+        id="reader-shortcuts-btn"
+        type="button"
+        class="btn btn-ghost btn-sm mono"
+        title={t('modal.reader.shortcuts_title')}
+        onclick={() => (showShortcutsModal = !showShortcutsModal)}
+      >
+        ?
+      </button>
+
       {#if !rpkSource}
         <button
-          class="btn btn-ghost"
+          class="btn btn-ghost btn-sm"
           disabled={launchingExternal}
           onclick={() => void handleOpenExternal()}
         >
           {t('modal.reader.open_system')}
         </button>
       {/if}
+
+      {#if showPrefsPopover && mode === 'reflowable'}
+        <div class="reader-prefs-popover" role="dialog" aria-label={t('modal.reader.prefs_title')}>
+          <div class="prefs-row">
+            <span class="prefs-label">{t('modal.reader.font_label')}</span>
+            <div class="prefs-btn-group">
+              {#each (['serif', 'sans', 'dyslexic', 'cjk', 'mono'] as FontPreset[]) as preset (preset)}
+                <button
+                  type="button"
+                  class={`btn btn-sm ${fontPreset === preset ? 'btn-primary' : 'btn-ghost'}`}
+                  onclick={() => (fontPreset = preset)}
+                >
+                  {fontPresetLabel(preset)}
+                </button>
+              {/each}
+            </div>
+          </div>
+          <div class="prefs-row">
+            <span class="prefs-label">{t('modal.reader.line_height')}</span>
+            <div class="prefs-btn-group">
+              {#each [1.45, 1.75, 2.05] as lh (lh)}
+                <button
+                  type="button"
+                  class={`btn btn-sm ${lineHeight === lh ? 'btn-primary' : 'btn-ghost'}`}
+                  onclick={() => (lineHeight = lh)}
+                >
+                  {lh}×
+                </button>
+              {/each}
+            </div>
+          </div>
+          <div class="prefs-row">
+            <span class="prefs-label">{t('modal.reader.column_width')}</span>
+            <div class="prefs-btn-group">
+              {#each (['narrow', 'medium', 'wide'] as ColumnWidth[]) as cw (cw)}
+                <button
+                  type="button"
+                  class={`btn btn-sm ${columnWidth === cw ? 'btn-primary' : 'btn-ghost'}`}
+                  onclick={() => (columnWidth = cw)}
+                >
+                  {columnWidthLabel(cw)}
+                </button>
+              {/each}
+            </div>
+          </div>
+          <div class="prefs-row">
+            <span class="prefs-label">{t('modal.reader.spread_toggle')}</span>
+            <button
+              type="button"
+              class={`btn btn-sm ${spreadMode ? 'btn-primary' : 'btn-secondary'}`}
+              onclick={toggleSpreadMode}
+            >
+              {spreadMode ? t('modal.reader.spread_on') : t('modal.reader.spread_off')}
+            </button>
+          </div>
+        </div>
+      {/if}
     </div>
   </header>
+
+  {#if showTtsBar && (mode === 'reflowable' || mode === 'pdf')}
+    <div class="reader-tts-bar" role="region" aria-label={t('modal.reader.tts_toggle')}>
+      {#if !ttsState.supported}
+        <span style="font-size: 0.84rem; opacity: 0.8;">{t('modal.reader.tts_unsupported')}</span>
+      {:else}
+        <button type="button" class="btn btn-primary btn-sm" onclick={() => void toggleTtsPlay()}>
+          {ttsState.status === 'playing' ? t('modal.reader.tts_pause') : t('modal.reader.tts_play')}
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          disabled={ttsState.totalSentences === 0 || ttsState.sentenceIndex <= 0}
+          onclick={() => ttsController?.prev()}>⏮</button
+        >
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          disabled={ttsState.totalSentences === 0 || ttsState.sentenceIndex >= ttsState.totalSentences - 1}
+          onclick={() => ttsController?.next()}>⏭</button
+        >
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          disabled={ttsState.status === 'idle'}
+          onclick={() => ttsController?.stop()}>{t('modal.reader.tts_stop')}</button
+        >
+        <select
+          class="tts-select"
+          aria-label={t('modal.reader.tts_rate')}
+          value={ttsState.rate}
+          onchange={(e) => ttsController?.setRate(Number((e.currentTarget as HTMLSelectElement).value))}
+        >
+          {#each [0.75, 1, 1.25, 1.5, 1.75, 2] as r (r)}
+            <option value={r}>{r}×</option>
+          {/each}
+        </select>
+        {#if ttsVoices.length > 0}
+          <select
+            class="tts-select tts-voice-select"
+            aria-label={t('modal.reader.tts_voice')}
+            value={ttsState.voiceURI ?? ''}
+            onchange={(e) =>
+              ttsController?.setVoice((e.currentTarget as HTMLSelectElement).value || null)}
+          >
+            <option value="">{t('modal.reader.tts_voice_auto')}</option>
+            {#each ttsVoices as v (v.voiceURI)}
+              <option value={v.voiceURI}>{v.name} ({v.lang})</option>
+            {/each}
+          </select>
+        {/if}
+        {#if ttsState.totalSentences > 0}
+          <span class="mono tts-pos">{ttsState.sentenceIndex + 1} / {ttsState.totalSentences}</span>
+        {/if}
+      {/if}
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm"
+        style="margin-inline-start: auto;"
+        onclick={() => {
+          ttsController?.stop();
+          showTtsBar = false;
+        }}>✕</button
+      >
+    </div>
+  {/if}
 
   {#if exportFeedback}
     <div class="notice notice-info" style="margin: 8px 18px 0; justify-content: space-between;">
@@ -1132,7 +1788,7 @@
   {/if}
 
   <div class="reader-body">
-    {#if mode === 'reflowable' && epub && showToc}
+    {#if ((mode === 'reflowable' && epub) || (mode === 'pdf' && pdfTotalPages > 0)) && showToc}
       <aside class="reader-toc reader-sidebar" aria-label={t('modal.reader.contents')}>
         <div class="reader-sidebar-tabs" role="tablist">
           <button
@@ -1142,7 +1798,7 @@
             class={`reader-sidebar-tab ${sidebarTab === 'toc' ? 'active' : ''}`}
             onclick={() => (sidebarTab = 'toc')}
           >
-            {t('modal.reader.contents')}
+            {mode === 'pdf' ? t('modal.reader.pages_tab') : t('modal.reader.contents')}
           </button>
           <button
             type="button"
@@ -1151,6 +1807,7 @@
             class={`reader-sidebar-tab ${sidebarTab === 'search' ? 'active' : ''}`}
             onclick={() => {
               sidebarTab = 'search';
+              if (mode === 'pdf' && !pdfIndexStarted) void indexAllPdfPages();
               setTimeout(() => searchInputEl?.focus(), 20);
             }}
           >
@@ -1168,25 +1825,47 @@
         </div>
 
         {#if sidebarTab === 'toc'}
-          <p class="reader-sidebar-caption">
-            {t('modal.reader.chapters', { count: epub.chapters.length })}
-          </p>
-          {#each epub.chapters as ch (ch.id)}
-            <button
-              class={`reader-toc-item ${ch.index === chapterIndex ? 'active' : ''}`}
-              onclick={() => void selectChapter(ch.index)}
-            >
-              <span class="reader-toc-label">{ch.title}</span>
-              <span class="reader-toc-badges">
-                {#if inBookSearchResult?.hitsByChapter[ch.index]}
-                  <span class="reader-mini-badge is-search">{inBookSearchResult.hitsByChapter[ch.index]}</span>
-                {/if}
-                {#if annotationCountsByChapter[ch.index]}
-                  <span class="reader-mini-badge is-note">{annotationCountsByChapter[ch.index]}</span>
-                {/if}
-              </span>
-            </button>
-          {/each}
+          {#if mode === 'pdf'}
+            <p class="reader-sidebar-caption">
+              {t('modal.reader.pages_list', { count: pdfTotalPages })}
+            </p>
+            {#each Array.from({ length: pdfTotalPages }, (_, i) => i + 1) as pNum (pNum)}
+              <button
+                class={`reader-toc-item ${pNum === pdfPage || (spreadMode && pNum === pdfPage + 1) ? 'active' : ''}`}
+                onclick={() => void renderPdfPage(pNum)}
+              >
+                <span class="reader-toc-label">{t('modal.reader.page_label', { page: pNum })}</span>
+                <span class="reader-toc-badges">
+                  {#if pdfSearchResult?.hitsByPage[pNum]}
+                    <span class="reader-mini-badge is-search">{pdfSearchResult.hitsByPage[pNum]}</span>
+                  {/if}
+                  {#if annotationCountsByPdfPage[pNum]}
+                    <span class="reader-mini-badge is-note">{annotationCountsByPdfPage[pNum]}</span>
+                  {/if}
+                </span>
+              </button>
+            {/each}
+          {:else if epub}
+            <p class="reader-sidebar-caption">
+              {t('modal.reader.chapters', { count: epub.chapters.length })}
+            </p>
+            {#each epub.chapters as ch (ch.id)}
+              <button
+                class={`reader-toc-item ${ch.index === chapterIndex ? 'active' : ''}`}
+                onclick={() => void selectChapter(ch.index)}
+              >
+                <span class="reader-toc-label">{ch.title}</span>
+                <span class="reader-toc-badges">
+                  {#if inBookSearchResult?.hitsByChapter[ch.index]}
+                    <span class="reader-mini-badge is-search">{inBookSearchResult.hitsByChapter[ch.index]}</span>
+                  {/if}
+                  {#if annotationCountsByChapter[ch.index]}
+                    <span class="reader-mini-badge is-note">{annotationCountsByChapter[ch.index]}</span>
+                  {/if}
+                </span>
+              </button>
+            {/each}
+          {/if}
         {:else if sidebarTab === 'search'}
           <div class="reader-search-box">
             <input
@@ -1198,22 +1877,29 @@
               bind:value={inBookSearchQuery}
               oninput={handleSearchInputChange}
               onkeydown={(e) => {
-                if (e.key === 'Enter' && inBookSearchResult && inBookSearchResult.hits.length > 0) {
+                if (e.key === 'Enter' && activeSearchHitsLen > 0) {
                   e.preventDefault();
-                  void jumpToSearchHit(e.shiftKey ? activeSearchHitIndex - 1 : activeSearchHitIndex + 1);
+                  void jumpToSearchHit(
+                    e.shiftKey ? activeSearchHitIndex - 1 : activeSearchHitIndex + 1
+                  );
                 }
               }}
             />
-            {#if inBookSearchQuery.trim().length > 0 && inBookSearchResult}
+            {#if mode === 'pdf' && pdfIndexing}
+              <p class="mono" style="margin: 6px 0 0; font-size: 0.74rem; opacity: 0.75;">
+                {t('modal.reader.pdf_indexing', { done: pdfIndexedCount, total: pdfTotalPages })}
+              </p>
+            {/if}
+            {#if inBookSearchQuery.trim().length > 0}
               <div class="reader-search-controls">
                 <span class="mono" style="font-size: 0.78rem; opacity: 0.8;">
-                  {#if inBookSearchResult.totalHits > 0}
-                    {activeSearchHitIndex + 1} / {inBookSearchResult.hits.length} ({t('modal.reader.search_matches', { count: inBookSearchResult.totalHits })})
+                  {#if activeSearchTotal > 0}
+                    {activeSearchHitIndex + 1} / {activeSearchHitsLen} ({t('modal.reader.search_matches', { count: activeSearchTotal })})
                   {:else}
                     {t('modal.reader.search_no_matches')}
                   {/if}
                 </span>
-                {#if inBookSearchResult.hits.length > 0}
+                {#if activeSearchHitsLen > 0}
                   <div class="action-row" style="gap: 4px;">
                     <button
                       type="button"
@@ -1235,7 +1921,24 @@
             {/if}
           </div>
 
-          {#if inBookSearchResult && inBookSearchResult.hits.length > 0}
+          {#if mode === 'pdf' && pdfSearchResult && pdfSearchResult.hits.length > 0}
+            <div class="reader-search-results">
+              {#each pdfSearchResult.hits as hit (hit.globalIndex)}
+                <button
+                  type="button"
+                  class={`reader-search-hit-card ${hit.globalIndex === activeSearchHitIndex ? 'active' : ''}`}
+                  onclick={() => void jumpToSearchHit(hit.globalIndex)}
+                >
+                  <span class="reader-hit-chapter">
+                    {t('modal.reader.page_label', { page: hit.pageNumber })}
+                  </span>
+                  <span class="reader-hit-snippet">
+                    {hit.snippetBefore}<mark class="reader-hit-em">{hit.snippetMatch}</mark>{hit.snippetAfter}
+                  </span>
+                </button>
+              {/each}
+            </div>
+          {:else if inBookSearchResult && inBookSearchResult.hits.length > 0}
             <div class="reader-search-results">
               {#each inBookSearchResult.hits as hit (hit.globalIndex)}
                 <button
@@ -1259,14 +1962,14 @@
                 class={`btn btn-sm ${!notesChapterOnly ? 'btn-primary' : 'btn-ghost'}`}
                 onclick={() => (notesChapterOnly = false)}
               >
-                {t('modal.reader.notes_all_chapters')}
+                {mode === 'pdf' ? t('modal.reader.notes_all_pages') : t('modal.reader.notes_all_chapters')}
               </button>
               <button
                 type="button"
                 class={`btn btn-sm ${notesChapterOnly ? 'btn-primary' : 'btn-ghost'}`}
                 onclick={() => (notesChapterOnly = true)}
               >
-                {t('modal.reader.notes_this_chapter')}
+                {mode === 'pdf' ? t('modal.reader.notes_this_page') : t('modal.reader.notes_this_chapter')}
               </button>
             </div>
             {#if annotations.length > 0}
@@ -1306,7 +2009,11 @@
                     class="reader-note-jump"
                     onclick={() => void jumpToAnnotation(ann)}
                   >
-                    <span class="reader-note-ch">{ann.chapter_title || `Chapter ${ann.chapter_index + 1}`}</span>
+                    <span class="reader-note-ch">
+                      {ann.page_number
+                        ? t('modal.reader.page_label', { page: ann.page_number })
+                        : ann.chapter_title || `Chapter ${ann.chapter_index + 1}`}
+                    </span>
                     <span class="reader-note-quote">“{ann.quote}”</span>
                   </button>
 
@@ -1380,7 +2087,7 @@
         </p>
         {#each cbz.pages as p (p.index)}
           <button
-            class={p.index + 1 === cbzPage ? 'active' : ''}
+            class={p.index + 1 === cbzPage || (spreadMode && p.index + 1 === cbzPage + 1) ? 'active' : ''}
             onclick={() => void renderCbzPage(p.index + 1)}
           >
             {p.index + 1}. {p.name.split('/').pop() ?? p.name}
@@ -1443,26 +2150,76 @@
           </div>
         </div>
       {:else if mode === 'pdf'}
-        <div class="pdf-canvas-wrap">
-          <canvas bind:this={pdfCanvas}></canvas>
+        <div class={`pdf-canvas-wrap ${spreadMode && pdfPage + 1 <= pdfTotalPages ? 'is-spread' : ''}`}>
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <div
+            class="pdf-page-stack"
+            bind:this={pdfStack1}
+            role="document"
+            onmouseup={(e) => handlePdfSelectionEnd(pdfPage, pdfStack1, e)}
+          >
+            <canvas bind:this={pdfCanvas1}></canvas>
+            <div class="pdf-highlight-layer" aria-hidden="true">
+              {#each pdfAnnotationsForPage(pdfPage) as ann (ann.id)}
+                {#each ann.pdf_rects ?? [] as rect, rIdx (`${ann.id}-${rIdx}`)}
+                  <div
+                    class={`pdf-hl-rect hl-fill-${ann.color} ${ann.id === activeAnnotationId ? 'is-active' : ''}`}
+                    style={`left: ${rect.x * 100}%; top: ${rect.y * 100}%; width: ${rect.width * 100}%; height: ${rect.height * 100}%;`}
+                  ></div>
+                {/each}
+              {/each}
+            </div>
+            <div class="textLayer" bind:this={pdfTextLayer1}></div>
+          </div>
+
+          {#if spreadMode && pdfPage + 1 <= pdfTotalPages}
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <div
+              class="pdf-page-stack"
+              bind:this={pdfStack2}
+              role="document"
+              onmouseup={(e) => handlePdfSelectionEnd(pdfPage + 1, pdfStack2, e)}
+            >
+              <canvas bind:this={pdfCanvas2}></canvas>
+              <div class="pdf-highlight-layer" aria-hidden="true">
+                {#each pdfAnnotationsForPage(pdfPage + 1) as ann (ann.id)}
+                  {#each ann.pdf_rects ?? [] as rect, rIdx (`${ann.id}-${rIdx}`)}
+                    <div
+                      class={`pdf-hl-rect hl-fill-${ann.color} ${ann.id === activeAnnotationId ? 'is-active' : ''}`}
+                      style={`left: ${rect.x * 100}%; top: ${rect.y * 100}%; width: ${rect.width * 100}%; height: ${rect.height * 100}%;`}
+                    ></div>
+                  {/each}
+                {/each}
+              </div>
+              <div class="textLayer" bind:this={pdfTextLayer2}></div>
+            </div>
+          {/if}
         </div>
       {:else if mode === 'cbz'}
-        <div class="cbz-stage">
+        <div class={`cbz-stage ${spreadMode && cbzDataUrl2 ? 'is-spread' : ''}`}>
           {#if cbzPageLoading && !cbzDataUrl}
             <p style="opacity: 0.7;">{t('modal.reader.opening')}</p>
           {:else if cbzDataUrl}
             <img
               class={`cbz-page-img ${cbzZoom === 0 ? 'fit' : ''}`}
-              style={cbzZoom === 0 ? '' : `width: ${cbzZoom}%;`}
+              style={cbzZoom === 0 ? '' : `width: ${spreadMode && cbzDataUrl2 ? cbzZoom / 2 : cbzZoom}%;`}
               src={cbzDataUrl}
               alt={`${book.title} — ${cbzPage}`}
             />
+            {#if spreadMode && cbzDataUrl2}
+              <img
+                class={`cbz-page-img ${cbzZoom === 0 ? 'fit' : ''}`}
+                style={cbzZoom === 0 ? '' : `width: ${cbzZoom / 2}%;`}
+                src={cbzDataUrl2}
+                alt={`${book.title} — ${cbzPage + 1}`}
+              />
+            {/if}
           {/if}
         </div>
       {:else if epub && epub.chapters[chapterIndex]}
         <article
-          class="epub-prose"
-          style={`font-size: ${fontSize}px;`}
+          class={`epub-prose font-preset-${fontPreset} width-${columnWidth} ${spreadMode ? 'reader-spread-two' : ''}`}
+          style={`font-size: ${fontSize}px; line-height: ${lineHeight};`}
           bind:this={proseEl}
           {@attach bindInteractiveMedia}
         >
@@ -1549,6 +2306,34 @@
           </div>
         </div>
       {/if}
+    </div>
+  {/if}
+
+  {#if showShortcutsModal}
+    <div
+      class="facsimile-backdrop"
+      role="presentation"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) showShortcutsModal = false;
+      }}
+    >
+      <div class="modal-card shortcuts-modal" role="dialog" aria-modal="true" aria-label={t('modal.reader.shortcuts_title')}>
+        <div class="meter-header" style="margin-bottom: 10px;">
+          <h2 style="margin: 0;">{t('modal.reader.shortcuts_title')}</h2>
+          <button type="button" class="btn btn-ghost btn-sm" onclick={() => (showShortcutsModal = false)}>✕</button>
+        </div>
+        <div class="shortcuts-grid">
+          <div class="shortcut-row"><kbd>← / k / Shift+Space</kbd><span>{t('modal.reader.sc_prev')}</span></div>
+          <div class="shortcut-row"><kbd>→ / j / Space</kbd><span>{t('modal.reader.sc_next')}</span></div>
+          <div class="shortcut-row"><kbd>Ctrl / Cmd + F</kbd><span>{t('modal.reader.sc_search')}</span></div>
+          <div class="shortcut-row"><kbd>+ / −</kbd><span>{t('modal.reader.sc_zoom')}</span></div>
+          <div class="shortcut-row"><kbd>t</kbd><span>{t('modal.reader.sc_theme')}</span></div>
+          <div class="shortcut-row"><kbd>d</kbd><span>{t('modal.reader.sc_spread')}</span></div>
+          <div class="shortcut-row"><kbd>r</kbd><span>{t('modal.reader.sc_tts')}</span></div>
+          <div class="shortcut-row"><kbd>?</kbd><span>{t('modal.reader.sc_help')}</span></div>
+          <div class="shortcut-row"><kbd>Esc</kbd><span>{t('modal.reader.sc_close')}</span></div>
+        </div>
+      </div>
     </div>
   {/if}
 
@@ -1647,31 +2432,41 @@
       <button
         class="btn btn-secondary"
         disabled={pdfPage <= 1}
-        onclick={() => void renderPdfPage(pdfPage - 1)}>{t('modal.reader.prev_page')}</button
+        onclick={stepPageBackward}>{t('modal.reader.prev_page')}</button
       >
-      <span class="mono">{t('modal.reader.page_of', { page: pdfPage, total: pdfTotalPages })}</span>
+      <span class="mono">
+        {t('modal.reader.page_of', {
+          page: spreadMode && pdfPage + 1 <= pdfTotalPages ? `${pdfPage}–${pdfPage + 1}` : pdfPage,
+          total: pdfTotalPages,
+        })}
+      </span>
       <button
         class="btn btn-secondary"
         disabled={pdfPage >= pdfTotalPages}
-        onclick={() => void renderPdfPage(pdfPage + 1)}>{t('modal.reader.next_page')}</button
+        onclick={stepPageForward}>{t('modal.reader.next_page')}</button
       >
     {:else if mode === 'cbz' && cbz}
       <button
         class="btn btn-secondary"
         disabled={cbzPage <= 1}
-        onclick={() => void renderCbzPage(cbzPage - 1)}>{t('modal.reader.prev_page')}</button
+        onclick={stepPageBackward}>{t('modal.reader.prev_page')}</button
       >
-      <span class="mono">{t('modal.reader.page_of', { page: cbzPage, total: cbz.page_count })}</span>
+      <span class="mono">
+        {t('modal.reader.page_of', {
+          page: spreadMode && cbzPage + 1 <= cbz.page_count ? `${cbzPage}–${cbzPage + 1}` : cbzPage,
+          total: cbz.page_count,
+        })}
+      </span>
       <button
         class="btn btn-secondary"
         disabled={cbzPage >= cbz.page_count}
-        onclick={() => void renderCbzPage(cbzPage + 1)}>{t('modal.reader.next_page')}</button
+        onclick={stepPageForward}>{t('modal.reader.next_page')}</button
       >
     {:else if mode === 'reflowable' && epub}
       <button
         class="btn btn-secondary"
         disabled={chapterIndex <= 0}
-        onclick={() => void selectChapter(chapterIndex - 1)}>{t('modal.reader.prev_chapter')}</button
+        onclick={stepPageBackward}>{t('modal.reader.prev_chapter')}</button
       >
       <span>
         {epub.chapters[chapterIndex]?.title ?? ''} · {t('modal.reader.chapter_of', { current: chapterIndex + 1, total: epub.chapters.length })}
@@ -1679,7 +2474,7 @@
       <button
         class="btn btn-secondary"
         disabled={chapterIndex >= epub.chapters.length - 1}
-        onclick={() => void selectChapter(chapterIndex + 1)}>{t('modal.reader.next_chapter')}</button
+        onclick={stepPageForward}>{t('modal.reader.next_chapter')}</button
       >
     {:else}
       <span>{book.title}</span>

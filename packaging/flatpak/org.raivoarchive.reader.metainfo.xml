@@ -31,6 +31,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.15.0" date="2026-12-22">
+      <description>
+        <p>Personal library shelves, tags, reading statuses, metadata editing &amp; Calibre bulk import; PDF TextLayer full-text search &amp; page-anchored highlights; live Download Queue &amp; swarm telemetry with pause/resume/cancel; plain/encrypted JSON &amp; Nostr NIP-78 reading-state backup/sync; reader typography, two-page spread, keyboard shortcuts &amp; offline speech-synthesis TTS across all 9 locales; plus modular Rust/Tauri/Svelte codebase refactor and Vite chunk splitting (-70.5% initial JS bundle).</p>
+      </description>
+    </release>
     <release version="0.14.0" date="2026-12-22">
       <description>
         <p>Compact streaming integer-keyed CBOR .rbk encoding, .rpk same-bucket lookahead backfill &amp; fast level-1 compression probing, 2-level sharded SQLite GlobalAssetPool (with adjacent-pool merge fix), hardened per-font CMap &amp; /ObjStm PDF/EPUB ingestion, opt-in Cold-to-Hot .rbk canonical promotion, refreshed README documentation, and verified 30-book Project Gutenberg Stage A benchmarks.</p>
