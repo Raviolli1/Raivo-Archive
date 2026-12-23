@@ -99,7 +99,9 @@ pub fn scan_tar<R: Read + Seek>(
 
         let typeflag = header[156];
         let raw_size = parse_tar_size(&header[124..136], header_offset)?;
-        let data_offset = header_offset + TAR_BLOCK_SIZE;
+        let data_offset = header_offset
+            .checked_add(TAR_BLOCK_SIZE)
+            .ok_or(TarScanError::InvalidSize(header_offset))?;
 
         // Effective size may be overridden by PAX extended header.
         let effective_size = next_pax
@@ -108,7 +110,7 @@ pub fn scan_tar<R: Read + Seek>(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(raw_size);
 
-        let padded_size = align_512(effective_size);
+        let padded_size = checked_align_512(effective_size, header_offset)?;
 
         match typeflag {
             // GNU LongName: payload contains NUL-terminated path for next entry.
@@ -121,7 +123,7 @@ pub fn scan_tar<R: Read + Seek>(
             }
             // GNU LongLink: ignore link target payload cleanly.
             b'K' => {
-                seek_skip(reader, align_512(raw_size), data_offset)?;
+                seek_skip(reader, checked_align_512(raw_size, header_offset)?, data_offset)?;
                 continue;
             }
             // PAX extended header for next entry.
@@ -235,9 +237,16 @@ fn parse_tar_size(field: &[u8], offset: u64) -> Result<u64, TarScanError> {
     }
     // GNU base-256 encoding: highest bit set on first byte.
     if field[0] & 0x80 != 0 {
+        // Reject negative two's-complement sizes (sign bit 0x40 set).
+        if field[0] & 0x40 != 0 {
+            return Err(TarScanError::InvalidSize(offset));
+        }
         let mut val = (field[0] & 0x7f) as u64;
         for &b in &field[1..] {
-            val = (val << 8) | (b as u64);
+            val = val
+                .checked_mul(256)
+                .and_then(|v| v.checked_add(b as u64))
+                .ok_or(TarScanError::InvalidSize(offset))?;
         }
         return Ok(val);
     }
@@ -284,12 +293,13 @@ fn trim_nul_bytes(slice: &[u8]) -> &[u8] {
     &slice[..end]
 }
 
-fn align_512(size: u64) -> u64 {
+fn checked_align_512(size: u64, offset: u64) -> Result<u64, TarScanError> {
     let rem = size % TAR_BLOCK_SIZE;
     if rem == 0 {
-        size
+        Ok(size)
     } else {
-        size + (TAR_BLOCK_SIZE - rem)
+        size.checked_add(TAR_BLOCK_SIZE - rem)
+            .ok_or(TarScanError::InvalidSize(offset))
     }
 }
 
@@ -301,7 +311,9 @@ fn seek_skip<R: Seek>(reader: &mut R, bytes: u64, offset: u64) -> Result<(), Tar
         offset,
         source: e,
     })?;
-    let target = current + bytes;
+    let target = current
+        .checked_add(bytes)
+        .ok_or(TarScanError::InvalidSize(current))?;
     let end = reader.seek(SeekFrom::End(0)).map_err(|e| TarScanError::Io {
         offset,
         source: e,
@@ -322,7 +334,7 @@ fn seek_skip<R: Seek>(reader: &mut R, bytes: u64, offset: u64) -> Result<(), Tar
 }
 
 fn skip_padding<R: Seek>(reader: &mut R, size: u64, offset: u64) -> Result<(), TarScanError> {
-    let pad = align_512(size) - size;
+    let pad = checked_align_512(size, offset)? - size;
     if pad > 0 {
         seek_skip(reader, pad, offset)?;
     }
@@ -355,7 +367,7 @@ fn hash_stream_exact<R: Read>(
     let mut remaining = size;
     let mut hasher = MultiHasher::new();
     while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
+        let to_read = remaining.min(buf.len() as u64) as usize;
         let n = reader
             .read(&mut buf[..to_read])
             .map_err(|e| TarScanError::Io {
@@ -386,7 +398,7 @@ fn parse_pax_records(mut data: &[u8], target: &mut HashMap<String, String>) {
         let Ok(record_len) = len_str.parse::<usize>() else {
             break;
         };
-        if record_len == 0 || record_len > data.len() {
+        if record_len <= space_idx + 1 || record_len > data.len() {
             break;
         }
         let body = &data[space_idx + 1..record_len];
@@ -416,7 +428,11 @@ pub fn build_test_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
                 }
                 total_len = candidate.len();
             }
-            let truncated = &name[..name.len().min(100)];
+            let mut end = name.len().min(100);
+            while end > 0 && !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            let truncated = &name[..end];
             append_tar_block(&mut out, truncated, b'0', data);
         } else {
             append_tar_block(&mut out, name, b'0', data);
@@ -448,7 +464,7 @@ fn append_tar_block(out: &mut Vec<u8>, name: &str, typeflag: u8, data: &[u8]) {
 
     out.extend_from_slice(&header);
     out.extend_from_slice(data);
-    let pad = (align_512(data.len() as u64) - data.len() as u64) as usize;
+    let pad = (checked_align_512(data.len() as u64, 0).unwrap() - data.len() as u64) as usize;
     if pad > 0 {
         out.resize(out.len() + pad, 0);
     }
@@ -488,5 +504,51 @@ mod tests {
                 ..(entries[1].data_offset + entries[1].size) as usize],
             payload2
         );
+    }
+
+    #[test]
+    fn pax_record_with_length_smaller_than_header_does_not_panic() {
+        let mut tar_bytes = Vec::new();
+        append_tar_block(&mut tar_bytes, "PaxHeader", b'x', b"1 a=b\n");
+        append_tar_block(&mut tar_bytes, "PaxHeader2", b'x', b"2 a=b\n");
+        append_tar_block(&mut tar_bytes, "ok.txt", b'0', b"hello");
+        tar_bytes.extend_from_slice(&[0u8; 1024]);
+
+        let mut cursor = Cursor::new(&tar_bytes);
+        let entries = scan_tar(&mut cursor, false).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "ok.txt");
+    }
+
+    #[test]
+    fn tar_base256_max_size_does_not_wrap_or_loop() {
+        for raw_size_field in [
+            // Positive base-256 overflowing u64 (upper byte bits set beyond 64 bits)
+            [0x80u8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            // Positive base-256 near u64::MAX
+            [0x80u8, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            // Negative two's-complement base-256
+            [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        ] {
+            let mut header = [0u8; 512];
+            header[..8].copy_from_slice(b"evil.bin");
+            header[100..108].copy_from_slice(b"0000644\0");
+            header[124..136].copy_from_slice(&raw_size_field);
+            header[148..156].copy_from_slice(b"        ");
+            header[156] = b'0';
+            header[257..263].copy_from_slice(b"ustar\0");
+            let checksum: u32 = header.iter().map(|&b| b as u32).sum();
+            let chk_str = format!("{checksum:06o}\0 ");
+            header[148..156].copy_from_slice(chk_str.as_bytes());
+
+            let mut tar_bytes = header.to_vec();
+            tar_bytes.extend_from_slice(&[0u8; 1024]);
+            let mut cursor = Cursor::new(&tar_bytes);
+            let err = scan_tar(&mut cursor, false).unwrap_err();
+            assert!(
+                matches!(err, TarScanError::InvalidSize(_)),
+                "expected InvalidSize for {raw_size_field:02x?}, got {err:?}"
+            );
+        }
     }
 }

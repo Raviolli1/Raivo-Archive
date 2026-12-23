@@ -614,7 +614,7 @@ fn collect_ordered_pages(
             if let Some(pages_id) = extract_single_indirect_ref(&catalog.dict_str, "/Pages") {
                 let mut out = Vec::new();
                 let mut visited = HashSet::new();
-                walk_pages_node(pages_id, objects, &[], &mut visited, &mut out);
+                walk_pages_node(pages_id, objects, &mut visited, &mut out);
                 if !out.is_empty() {
                     return out;
                 }
@@ -636,32 +636,40 @@ fn collect_ordered_pages(
         .collect()
 }
 
+const MAX_PDF_PAGE_TREE_DEPTH: usize = 64;
+const MAX_PDF_PAGES: usize = 20_000;
+
 fn walk_pages_node(
-    node_id: u32,
+    root_pages_id: u32,
     objects: &BTreeMap<u32, PdfObject>,
-    parent_resources: &[String],
     visited: &mut HashSet<u32>,
     out: &mut Vec<(u32, Vec<String>)>,
 ) {
-    if !visited.insert(node_id) {
-        return;
-    }
-    let Some(obj) = objects.get(&node_id) else {
-        return;
-    };
-    let mut eff_resources = parent_resources.to_vec();
-    if let Some(r) = resolve_dict_value(&obj.dict_str, "/Resources", objects) {
-        eff_resources.push(r);
-    }
-
-    if is_pdf_type(&obj.dict_str, "/Pages") {
-        if let Some(kids_str) = extract_bracket_array(&obj.dict_str, "/Kids") {
-            for kid_id in parse_indirect_refs(&kids_str) {
-                walk_pages_node(kid_id, objects, &eff_resources, visited, out);
-            }
+    let mut stack: Vec<(u32, usize, Vec<String>)> = vec![(root_pages_id, 0, Vec::new())];
+    while let Some((node_id, depth, mut eff_resources)) = stack.pop() {
+        if out.len() >= MAX_PDF_PAGES {
+            break;
         }
-    } else if is_pdf_page_dict(&obj.dict_str) {
-        out.push((node_id, eff_resources));
+        if depth > MAX_PDF_PAGE_TREE_DEPTH || !visited.insert(node_id) {
+            continue;
+        }
+        let Some(obj) = objects.get(&node_id) else {
+            continue;
+        };
+        if let Some(r) = resolve_dict_value(&obj.dict_str, "/Resources", objects) {
+            eff_resources.push(r);
+        }
+
+        if is_pdf_type(&obj.dict_str, "/Pages") {
+            if let Some(kids_str) = extract_bracket_array(&obj.dict_str, "/Kids") {
+                let kids = parse_indirect_refs(&kids_str);
+                for kid_id in kids.into_iter().rev() {
+                    stack.push((kid_id, depth + 1, eff_resources.clone()));
+                }
+            }
+        } else if is_pdf_page_dict(&obj.dict_str) {
+            out.push((node_id, eff_resources));
+        }
     }
 }
 
@@ -1142,8 +1150,8 @@ fn extract_pdf_info_metadata(
         if year.is_none() && obj.dict_str.contains("/CreationDate") {
             if let Some(date) = extract_pdf_dict_string(&obj.dict_str, "/CreationDate") {
                 let cleaned = date.trim_start_matches("D:");
-                if cleaned.len() >= 4 {
-                    year = cleaned[..4]
+                if let Some(year_str) = cleaned.get(..4) {
+                    year = year_str
                         .parse::<i64>()
                         .ok()
                         .filter(|y| (1400..=2100).contains(y));
@@ -1856,4 +1864,41 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn bytes_at(buf: &[u8], idx: usize) -> Option<u8> {
     buf.get(idx).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_pdf_info_metadata_handles_multibyte_utf8_creation_date() {
+        for date in [
+            "D:Āāēīūčģķļņšž",
+            "Āāēīūčģķ",
+            "中文测试日期",
+            "🔥📚🎉✨🚀",
+        ] {
+            let mut objects = BTreeMap::new();
+            objects.insert(
+                1,
+                PdfObject {
+                    dict_str: format!("<< /Title (Lāčplēsis) /CreationDate ({date}) >>"),
+                    decoded_stream: None,
+                },
+            );
+            let (_title, _author, year) = extract_pdf_info_metadata(&objects);
+            assert_eq!(year, None, "expected None (not panic) for {date:?}");
+        }
+
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            1,
+            PdfObject {
+                dict_str: "<< /Title (Valid) /CreationDate (D:20240501000000Z) >>".to_owned(),
+                decoded_stream: None,
+            },
+        );
+        let (_title, _author, year) = extract_pdf_info_metadata(&objects);
+        assert_eq!(year, Some(2024));
+    }
 }

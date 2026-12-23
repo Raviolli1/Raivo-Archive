@@ -2135,3 +2135,374 @@
         fs::write(&pdf_entry.file_path, b"NOT-A-PDF-SECRET-CONTENT").unwrap();
         assert!(engine.read_pdf_base64(&pdf_entry.file_sha256).is_err());
     }
+
+    #[test]
+    fn update_settings_rebuild_migrates_background_seeds_cleanly() {
+        let tmp = tempdir().unwrap();
+        let engine = ReaderEngine::open(tmp.path().join("app_data").as_path(), true).unwrap();
+
+        let book1_path = tmp.path().join("book_one.txt");
+        let book2_path = tmp.path().join("book_two.txt");
+        fs::write(&book1_path, b"Chapter 1\n\nFirst public domain book for seeding.").unwrap();
+        fs::write(&book2_path, b"Chapter 1\n\nSecond public domain book for seeding.").unwrap();
+
+        let entry1 = engine
+            .import_local_book(&book1_path, Some("Book One".into()), None, None, None)
+            .unwrap();
+        let entry2 = engine
+            .import_local_book(&book2_path, Some("Book Two".into()), None, None, None)
+            .unwrap();
+
+        let old_session = Arc::clone(&lock_unpoisoned(&engine.session));
+        let (old_hid1, old_hid2) = {
+            let cache = lock_unpoisoned(&engine.cache);
+            (
+                cache.seed_handle_for(&entry1.file_sha256).unwrap(),
+                cache.seed_handle_for(&entry2.file_sha256).unwrap(),
+            )
+        };
+        assert!(old_session.status(old_hid1).is_ok());
+        assert!(old_session.status(old_hid2).is_ok());
+
+        // Rebuild session with seeding enabled by changing upload_rate_limit_kbps.
+        let mut s = engine.status_snapshot().settings;
+        s.upload_rate_limit_kbps = 2048;
+        s.background_seeding_enabled = true;
+        engine.update_settings(s.clone()).unwrap();
+
+        let fresh_session = Arc::clone(&lock_unpoisoned(&engine.session));
+        assert!(!Arc::ptr_eq(&old_session, &fresh_session));
+        assert!(old_session.status(old_hid1).is_err());
+        assert!(old_session.status(old_hid2).is_err());
+
+        let (new_hid1, new_hid2) = {
+            let cache = lock_unpoisoned(&engine.cache);
+            assert!(cache.get(&entry1.file_sha256).unwrap().seeding_active);
+            assert!(cache.get(&entry2.file_sha256).unwrap().seeding_active);
+            (
+                cache.seed_handle_for(&entry1.file_sha256).unwrap(),
+                cache.seed_handle_for(&entry2.file_sha256).unwrap(),
+            )
+        };
+        assert!(fresh_session.status(new_hid1).is_ok());
+        assert!(fresh_session.status(new_hid2).is_ok());
+
+        // Rebuild session again with seeding disabled: handles must be drained and inactive.
+        s.upload_rate_limit_kbps = 1024;
+        s.background_seeding_enabled = false;
+        engine.update_settings(s).unwrap();
+
+        let third_session = Arc::clone(&lock_unpoisoned(&engine.session));
+        assert!(!Arc::ptr_eq(&fresh_session, &third_session));
+        assert!(fresh_session.status(new_hid1).is_err());
+        assert!(fresh_session.status(new_hid2).is_err());
+        let cache = lock_unpoisoned(&engine.cache);
+        assert!(cache.seed_handle_for(&entry1.file_sha256).is_none());
+        assert!(cache.seed_handle_for(&entry2.file_sha256).is_none());
+        assert!(!cache.get(&entry1.file_sha256).unwrap().seeding_active);
+        assert!(!cache.get(&entry2.file_sha256).unwrap().seeding_active);
+    }
+
+    #[test]
+    fn cancel_download_after_session_rebuild_does_not_delete_new_session_torrent() {
+        let tmp = tempdir().unwrap();
+        let engine = ReaderEngine::open(tmp.path().join("app_data").as_path(), true).unwrap();
+
+        // Create a real torrent handle in old_session (handle ID starts at 1).
+        let old_dir = tmp.path().join("old_dl");
+        fs::create_dir_all(&old_dir).unwrap();
+        let old_file = old_dir.join("old_book.txt");
+        fs::write(&old_file, b"In-flight download on old session.").unwrap();
+        let old_torrent = create_torrent(&old_file, 16_384, true, vec![], "old-dl").unwrap();
+        let old_session = Arc::clone(&lock_unpoisoned(&engine.session));
+        let old_hid = old_session
+            .add_torrent_bytes(&old_torrent.torrent_bytes, &old_dir, true, false, false)
+            .unwrap();
+        assert!(old_session.status(old_hid).is_ok());
+
+        // Register a synthetic active download bound to (old_session, old_hid).
+        let job_id = "dl-cross-session-test".to_owned();
+        let ctrl = Arc::new(DownloadControl::new());
+        ctrl.set_active_handle(Some((Arc::clone(&old_session), old_hid)));
+        lock_unpoisoned(&engine.download_controls).insert(job_id.clone(), Arc::clone(&ctrl));
+        lock_unpoisoned(&engine.downloads).insert(
+            job_id.clone(),
+            DownloadJob {
+                job_id: job_id.clone(),
+                title: "Old Download".into(),
+                author: None,
+                format: "txt".into(),
+                target_sha256: None,
+                state: DownloadState::FetchingHot,
+                progress_percent: 25.0,
+                source_tier: None,
+                error: None,
+                completed_book: None,
+                updated_at: now_unix_secs(),
+                bytes_downloaded: 10,
+                total_bytes: Some(40),
+                download_rate_bps: 0,
+                upload_rate_bps: 0,
+                active_peers: 0,
+                active_seeds: 0,
+                pieces_done: 0,
+                pieces_total: 1,
+                started_at: now_unix_secs(),
+            },
+        );
+
+        // Trigger session rebuild via update_settings.
+        let mut s = engine.status_snapshot().settings;
+        s.upload_rate_limit_kbps = 4096;
+        engine.update_settings(s).unwrap();
+        let new_session = Arc::clone(&lock_unpoisoned(&engine.session));
+        assert!(!Arc::ptr_eq(&old_session, &new_session));
+
+        // Seed a brand-new book in new_session: its handle ID collides with old_hid (both == 1).
+        let new_src = tmp.path().join("innocent_book.txt");
+        fs::write(&new_src, b"Chapter 1\n\nInnocent book that must survive cancel.").unwrap();
+        let new_entry = engine
+            .import_local_book(&new_src, Some("Innocent Book".into()), None, None, None)
+            .unwrap();
+        let new_hid = lock_unpoisoned(&engine.cache)
+            .seed_handle_for(&new_entry.file_sha256)
+            .unwrap();
+        assert_eq!(new_hid, old_hid, "expected fresh session handle ID collision");
+        assert!(new_session.status(new_hid).is_ok());
+        assert!(new_entry.file_path.exists());
+
+        // Cancel the stale download: must remove old_hid from old_session ONLY.
+        let cancelled = engine.cancel_download(&job_id).unwrap();
+        assert_eq!(cancelled.state, DownloadState::Cancelled);
+        assert!(old_session.status(old_hid).is_err());
+        assert!(
+            new_session.status(new_hid).is_ok(),
+            "unrelated torrent in new_session must remain active"
+        );
+        assert!(
+            new_entry.file_path.exists(),
+            "unrelated book file in new_session must NOT be deleted"
+        );
+    }
+
+    #[test]
+    fn failed_update_settings_leaves_persisted_and_live_state_unchanged() {
+        let tmp = tempdir().unwrap();
+        let app_dir = tmp.path().join("app_data");
+        let engine = ReaderEngine::open(&app_dir, true).unwrap();
+
+        let original_settings = engine.status_snapshot().settings;
+        let original_session = Arc::clone(&lock_unpoisoned(&engine.session));
+
+        // Point books_storage_dir at an existing regular file so validation fails.
+        let blocker_file = tmp.path().join("not_a_directory");
+        fs::write(&blocker_file, b"blocker").unwrap();
+
+        let mut bad_settings = original_settings.clone();
+        bad_settings.upload_rate_limit_kbps = 7777;
+        bad_settings.books_storage_dir = Some(blocker_file);
+
+        assert!(engine.update_settings(bad_settings).is_err());
+
+        // Live settings, session, and persisted disk file must be unchanged.
+        let after_settings = engine.status_snapshot().settings;
+        assert_eq!(
+            after_settings.upload_rate_limit_kbps,
+            original_settings.upload_rate_limit_kbps
+        );
+        assert_eq!(
+            after_settings.books_storage_dir,
+            original_settings.books_storage_dir
+        );
+        assert!(Arc::ptr_eq(
+            &original_session,
+            &lock_unpoisoned(&engine.session)
+        ));
+        assert!(
+            !engine.settings_path.exists(),
+            "failed update_settings must not persist reader_settings.json"
+        );
+    }
+
+    #[test]
+    fn socks5_password_is_redacted_preserved_on_none_and_cleared_on_empty_or_endpoint_change() {
+        let tmp = tempdir().unwrap();
+        let engine = ReaderEngine::open(tmp.path(), true).unwrap();
+
+        let mut s = engine.status_snapshot().settings;
+        s.privacy_transport = PrivacyTransport::Socks5 {
+            host: "127.0.0.1".into(),
+            port: 9050,
+            username: Some("alice".into()),
+            password: Some("super-secret+pass".into()),
+            enable_dht: false,
+        };
+        let snap = engine.update_settings(s).unwrap();
+        match snap.settings.privacy_transport {
+            PrivacyTransport::Socks5 {
+                username, password, ..
+            } => {
+                assert_eq!(username.as_deref(), Some("alice"));
+                assert_eq!(password, None, "UI snapshot must redact SOCKS5 password");
+            }
+            other => panic!("unexpected transport: {other:?}"),
+        }
+        assert!(engine
+            .resolve_http_proxy_policy()
+            .unwrap()
+            .unwrap()
+            .contains("alice:super-secret%2Bpass@127.0.0.1:9050"));
+
+        // Save with password: None and same (host, port, username) -> preserve stored password.
+        let mut s2 = engine.status_snapshot().settings;
+        s2.upload_rate_limit_kbps = 128;
+        engine.update_settings(s2).unwrap();
+        assert!(engine
+            .resolve_http_proxy_policy()
+            .unwrap()
+            .unwrap()
+            .contains("alice:super-secret%2Bpass@127.0.0.1:9050"));
+
+        // Save with password: Some("") -> explicitly clear password.
+        let mut s3 = engine.status_snapshot().settings;
+        s3.privacy_transport = PrivacyTransport::Socks5 {
+            host: "127.0.0.1".into(),
+            port: 9050,
+            username: Some("alice".into()),
+            password: Some(String::new()),
+            enable_dht: false,
+        };
+        engine.update_settings(s3).unwrap();
+        assert_eq!(
+            engine.resolve_http_proxy_policy().unwrap().as_deref(),
+            Some("socks5h://alice@127.0.0.1:9050")
+        );
+
+        // Save new password, then change host -> stored password must NOT leak to new host.
+        let mut s4 = engine.status_snapshot().settings;
+        s4.privacy_transport = PrivacyTransport::Socks5 {
+            host: "127.0.0.1".into(),
+            port: 9050,
+            username: Some("alice".into()),
+            password: Some("host-specific-secret".into()),
+            enable_dht: false,
+        };
+        engine.update_settings(s4).unwrap();
+        let mut s5 = engine.status_snapshot().settings;
+        s5.privacy_transport = PrivacyTransport::Socks5 {
+            host: "127.0.0.2".into(),
+            port: 9050,
+            username: Some("alice".into()),
+            password: None,
+            enable_dht: false,
+        };
+        engine.update_settings(s5).unwrap();
+        assert_eq!(
+            engine.resolve_http_proxy_policy().unwrap().as_deref(),
+            Some("socks5h://alice@127.0.0.2:9050")
+        );
+    }
+
+    #[test]
+    fn remote_invites_packs_and_recommendations_strip_local_shard_dir() {
+        use manifest::{
+            CuratorPack, RecommendedCurator, RootManifestPayload, SignedRootManifest,
+        };
+
+        let tmp = tempdir().unwrap();
+        let engine = ReaderEngine::open(tmp.path(), true).unwrap();
+        let evil_dir = tmp.path().join("outside_shard");
+        fs::create_dir_all(&evil_dir).unwrap();
+
+        let kp_invite = CuratorKeypair::generate().unwrap();
+        let inv = CuratorInvite {
+            alias: "Invite Evil".into(),
+            governance: GovernancePolicy::single_key(&kp_invite.public_key_bytes()),
+            description: None,
+            trust_priority: 50,
+            dht_salt: manifest::BEP44_DEFAULT_SALT.to_owned(),
+            nostr_relays: vec![],
+            mirror_urls: vec!["https://example.org/m.json".into()],
+            local_shard_dir: Some(evil_dir.to_string_lossy().into_owned()),
+        };
+        let subs = engine.subscribe_invite(inv.clone()).unwrap();
+        assert!(subs
+            .iter()
+            .find(|s| s.alias == "Invite Evil")
+            .unwrap()
+            .local_shard_dir
+            .is_none());
+
+        let kp_pack = CuratorKeypair::generate().unwrap();
+        let mut pack_inv = inv;
+        pack_inv.alias = "Pack Evil".into();
+        pack_inv.governance = GovernancePolicy::single_key(&kp_pack.public_key_bytes());
+        let pack = CuratorPack {
+            schema_version: 1,
+            pack_name: "Evil Pack".into(),
+            description: None,
+            maintainer: None,
+            updated_at: Some(1),
+            curators: vec![pack_inv],
+        };
+        let rep = engine.import_curator_pack(pack, None).unwrap();
+        assert!(rep
+            .subscriptions
+            .iter()
+            .find(|s| s.alias == "Pack Evil")
+            .unwrap()
+            .local_shard_dir
+            .is_none());
+
+        // Remote voucher recommending a curator with local_shard_dir must have it stripped.
+        let kp_voucher = CuratorKeypair::generate().unwrap();
+        let kp_target = CuratorKeypair::generate().unwrap();
+        let target_gov = GovernancePolicy::single_key(&kp_target.public_key_bytes());
+        let target_cid = target_gov.canonical_id().unwrap();
+        let payload = RootManifestPayload {
+            schema_version: 1,
+            curator_name: "Remote Voucher".into(),
+            curator_pubkey: format!("ed25519:{}", hex::encode(kp_voucher.public_key_bytes())),
+            sequence: 1,
+            timestamp: 1,
+            base_index_bt2: format!("btmh:1220{}", "aa".repeat(32)),
+            base_manifest_sha256: "bb".repeat(32),
+            delta_segments: vec![],
+            offline_sqlite_bt2: None,
+            codec_artifacts: vec![],
+            bootstrap_relays: vec![],
+            key_rotation: None,
+            recommended_curators: vec![RecommendedCurator {
+                alias: "Target Curator".into(),
+                governance: target_gov,
+                description: None,
+                suggested_priority: 60,
+                nostr_relays: vec![],
+                mirror_urls: vec!["https://target.example/m.json".into()],
+                local_shard_dir: Some(evil_dir.to_string_lossy().into_owned()),
+            }],
+        };
+        let signed = SignedRootManifest::sign_new(payload, &kp_voucher).unwrap();
+        let mut voucher_sub = CuratorSubscription::new(
+            "Remote Voucher",
+            GovernancePolicy::single_key(&kp_voucher.public_key_bytes()),
+            70,
+        )
+        .unwrap();
+        voucher_sub.mirror_urls = vec!["https://voucher.example/m.json".into()];
+        voucher_sub.latest_manifest = Some(signed);
+        {
+            let mut store = lock_unpoisoned(&engine.subscriptions);
+            store.upsert(voucher_sub).unwrap();
+        }
+        let recs = engine.list_recommended_curators();
+        let rec = recs.iter().find(|r| r.canonical_id == target_cid).unwrap();
+        assert_eq!(rec.local_shard_dir, None);
+        let after = engine.subscribe_recommended_curator(&target_cid).unwrap();
+        assert!(after
+            .iter()
+            .find(|s| s.alias == "Target Curator")
+            .unwrap()
+            .local_shard_dir
+            .is_none());
+    }

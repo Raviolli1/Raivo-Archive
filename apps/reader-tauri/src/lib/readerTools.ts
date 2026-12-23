@@ -3,7 +3,13 @@
  * context-anchored passage highlight rendering, and reading-progress helpers.
  */
 import { decodeHtmlEntities } from './math';
-import type { BookAnnotation, EpubChapter, HighlightColor, ReadingProgress } from './types';
+import type {
+  BookAnnotation,
+  EpubChapter,
+  HighlightColor,
+  ReadingProgress,
+  RpkReaderSource,
+} from './types';
 
 export interface InBookSearchHit {
   /** Global sequential index across the book (0-based). */
@@ -537,3 +543,17 @@ export function computeReadingPercent(progress: ReadingProgress | null | undefin
 }
 
 export const HIGHLIGHT_COLORS: HighlightColor[] = ['yellow', 'green', 'blue', 'pink'];
+
+/**
+ * Returns a stable Svelte `{#key ...}` identity for `<ReaderModal>` so switching
+ * directly between books or `.rpk` editions always tears down and remounts cleanly.
+ */
+export function readerModalInstanceKey(
+  book: { file_sha256: string },
+  rpkSource?: RpkReaderSource | null
+): string {
+  const sha = book.file_sha256.trim().toLowerCase();
+  return rpkSource
+    ? `${sha}::rpk::${rpkSource.rpkPath}#${rpkSource.editionId}`
+    : `${sha}::local`;
+}

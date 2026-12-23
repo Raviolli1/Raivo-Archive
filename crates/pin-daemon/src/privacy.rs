@@ -108,6 +108,43 @@ impl PrivacyTransport {
         }
     }
 
+    /// Formats a `socks5h://` proxy URL preserving RFC 3986 percent-encoded credentials
+    /// and bracketing raw IPv6 literals. Returns `None` for non-SOCKS5 transports.
+    pub fn socks5h_proxy_url(&self) -> Option<String> {
+        let Self::Socks5 {
+            host,
+            port,
+            username,
+            password,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let raw_host = host.trim();
+        if raw_host.is_empty() {
+            return None;
+        }
+        let host_fmt = if raw_host.contains(':') && !raw_host.starts_with('[') {
+            format!("[{raw_host}]")
+        } else {
+            raw_host.to_owned()
+        };
+        let userinfo = match username.as_deref().filter(|u| !u.is_empty()) {
+            Some(user) => {
+                let enc_user = percent_encode_userinfo(user);
+                match password.as_deref() {
+                    Some(pass) if !pass.is_empty() => {
+                        format!("{enc_user}:{}@", percent_encode_userinfo(pass))
+                    }
+                    _ => format!("{enc_user}@"),
+                }
+            }
+            None => String::new(),
+        };
+        Some(format!("socks5h://{userinfo}{host_fmt}:{port}"))
+    }
+
     /// Builds a hardened [`SessionConfig`] enforcing zero clearnet leaks for anonymous modes.
     pub fn to_session_config(
         &self,
@@ -271,6 +308,7 @@ impl I2pSamClient {
         name: &str,
         timeout: Duration,
     ) -> Result<String, PinDaemonError> {
+        validate_sam_lookup_name(name)?;
         let mut conn = Self::connect_and_hello(host, port, timeout)?;
         conn.send_line(&format!("NAMING LOOKUP NAME={name}"))?;
         let line = conn.read_line()?;
@@ -329,6 +367,38 @@ impl I2pSamClient {
     }
 }
 
+const MAX_SAM_LINE_BYTES: usize = 64 * 1024;
+
+fn validate_sam_lookup_name(name: &str) -> Result<(), PinDaemonError> {
+    if name.is_empty()
+        || name.len() > 512
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(PinDaemonError::InvalidConfig(
+            "invalid I2P SAM lookup name (allowed: 1..=512 bytes of A-Z, a-z, 0-9, '.', '-', '_')"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn percent_encode_userinfo(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hex = b"0123456789ABCDEF";
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 struct SamConn {
     reader: BufReader<TcpStream>,
     negotiated_version: String,
@@ -337,6 +407,11 @@ struct SamConn {
 
 impl SamConn {
     fn send_line(&mut self, line: &str) -> Result<(), PinDaemonError> {
+        if line.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            return Err(PinDaemonError::InvalidConfig(
+                "SAM protocol line must not contain CR, LF, or NUL".into(),
+            ));
+        }
         let s = self.reader.get_mut();
         s.write_all(line.as_bytes())?;
         s.write_all(b"\n")?;
@@ -346,11 +421,18 @@ impl SamConn {
 
     fn read_line(&mut self) -> Result<String, PinDaemonError> {
         let mut line = String::new();
-        let n = self.reader.read_line(&mut line)?;
+        let n = (&mut self.reader)
+            .take((MAX_SAM_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)?;
         if n == 0 {
             return Err(PinDaemonError::I2pSam(
                 "SAM bridge closed connection unexpectedly".into(),
             ));
+        }
+        if line.len() > MAX_SAM_LINE_BYTES {
+            return Err(PinDaemonError::I2pSam(format!(
+                "SAM bridge reply exceeded {MAX_SAM_LINE_BYTES}-byte limit"
+            )));
         }
         Ok(line.trim_end_matches(&['\r', '\n'][..]).to_owned())
     }
@@ -437,14 +519,93 @@ pub fn probe_socks5(
     }
 }
 
+/// Validates a network interface name across all platforms (rejecting empty, >64 bytes,
+/// leading `-`, whitespace, `/`, `\`, `..`, and characters outside ASCII alnum + `._:-`).
+pub(crate) fn validate_interface_name(interface: &str) -> Result<(), PinDaemonError> {
+    if interface.is_empty()
+        || interface.len() > 64
+        || interface.starts_with('-')
+        || interface.contains("..")
+        || !interface
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(PinDaemonError::InvalidConfig(format!(
+            "invalid network interface name '{interface}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Checks OS-level network interface liveness (WireGuard `wg0`, `tun0`, `lo`, etc.) via Linux sysfs.
 ///
 /// Crucially, WireGuard (`wg0`) and loopback (`lo`) report `operstate = "unknown"` when UP,
 /// so this probe validates BOTH `operstate == "up"` AND `operstate == "unknown"` with `IFF_UP` (`0x1`)
 /// set in `/sys/class/net/<iface>/flags` — while rejecting `"down"`, `"notpresent"`, or missing interfaces.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn probe_network_interface(interface: &str) -> Result<String, PinDaemonError> {
     probe_network_interface_in_sysfs(Path::new("/sys/class/net"), interface)
+}
+
+/// Parses BSD/macOS `ifconfig <iface>` output: requires the `UP` flag token inside `<...>` on
+/// the first non-empty line and rejects `status: inactive` / `status: no carrier`.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+pub(crate) fn parse_bsd_ifconfig_interface_up(stdout: &str) -> bool {
+    let mut first_line_checked = false;
+    let mut has_up_flag = false;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !first_line_checked {
+            first_line_checked = true;
+            if let (Some(open), Some(close)) = (line.find('<'), line.find('>')) {
+                if close > open {
+                    let flags = &line[open + 1..close];
+                    has_up_flag = flags
+                        .split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("UP"));
+                }
+            }
+            if !has_up_flag {
+                return false;
+            }
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if let Some(status) = low.strip_prefix("status:") {
+            let st = status.trim();
+            if st == "inactive" || st == "no carrier" {
+                return false;
+            }
+        }
+    }
+
+    has_up_flag
+}
+
+/// Checks OS-level network interface liveness on macOS and BSD via `ifconfig <iface>`.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn probe_network_interface(interface: &str) -> Result<String, PinDaemonError> {
+    validate_interface_name(interface)?;
+    let output = std::process::Command::new("ifconfig")
+        .arg(interface)
+        .output()
+        .map_err(|e| {
+            PinDaemonError::PrivacyPreflightFailed(format!(
+                "failed to query network interface '{interface}' via ifconfig: {e}"
+            ))
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() && parse_bsd_ifconfig_interface_up(&stdout) {
+        Ok(format!("interface '{interface}' active (ifconfig UP)"))
+    } else {
+        Err(PinDaemonError::PrivacyPreflightFailed(format!(
+            "network interface '{interface}' is not up (ifconfig)"
+        )))
+    }
 }
 
 /// Parses `netsh interface show interface` output (both detailed key-value and tabular formats)
@@ -494,17 +655,7 @@ pub(crate) fn parse_windows_netsh_interface_connected(stdout: &str) -> bool {
 
 #[cfg(windows)]
 pub fn probe_network_interface(interface: &str) -> Result<String, PinDaemonError> {
-    if interface.trim().is_empty()
-        || interface.contains("..")
-        || interface.contains('/')
-        || interface.contains('\\')
-        || interface.contains('"')
-        || interface.chars().any(char::is_control)
-    {
-        return Err(PinDaemonError::InvalidConfig(format!(
-            "invalid Windows network interface name '{interface}'"
-        )));
-    }
+    validate_interface_name(interface)?;
     let output = std::process::Command::new("netsh")
         .args(["interface", "show", "interface", &format!("name={interface}")])
         .output()
@@ -527,14 +678,7 @@ pub(crate) fn probe_network_interface_in_sysfs(
     sysfs_net_root: &Path,
     interface: &str,
 ) -> Result<String, PinDaemonError> {
-    if interface.trim().is_empty()
-        || interface.contains('/')
-        || interface.contains("..")
-    {
-        return Err(PinDaemonError::InvalidConfig(format!(
-            "invalid network interface name '{interface}'"
-        )));
-    }
+    validate_interface_name(interface)?;
     let iface_dir = sysfs_net_root.join(interface);
     if !iface_dir.exists() {
         return Err(PinDaemonError::PrivacyPreflightFailed(format!(
@@ -1021,5 +1165,97 @@ Disabled       Disconnected   Dedicated        wg0
         assert!(!parse_windows_netsh_interface_connected(
             "Interface wg0 was disconnected."
         ));
+    }
+
+    #[test]
+    fn socks5h_proxy_url_encodes_creds_and_brackets_ipv6() {
+        let t = PrivacyTransport::Socks5 {
+            host: "::1".into(),
+            port: 1080,
+            username: Some("u:1@x".into()),
+            password: Some("p+w/d?%".into()),
+            enable_dht: false,
+        };
+        assert_eq!(
+            t.socks5h_proxy_url().as_deref(),
+            Some("socks5h://u%3A1%40x:p%2Bw%2Fd%3F%25@[::1]:1080")
+        );
+        let no_auth = PrivacyTransport::Socks5 {
+            host: "127.0.0.1".into(),
+            port: 9050,
+            username: None,
+            password: Some("ignored".into()),
+            enable_dht: false,
+        };
+        assert_eq!(
+            no_auth.socks5h_proxy_url().as_deref(),
+            Some("socks5h://127.0.0.1:9050")
+        );
+        assert_eq!(PrivacyTransport::i2p_default().socks5h_proxy_url(), None);
+    }
+
+    #[test]
+    fn sam_lookup_name_and_line_limits_block_injection_and_oversize() {
+        assert!(validate_sam_lookup_name("library.b32.i2p").is_ok());
+        assert!(validate_sam_lookup_name("ME").is_ok());
+        for bad in [
+            "",
+            "a.i2p\r\nSESSION CREATE STYLE=RAW",
+            "a.i2p\nDEST GENERATE",
+            "a.i2p\0evil",
+            "a.i2p OPTION=1",
+            &"a".repeat(513),
+        ] {
+            assert!(validate_sam_lookup_name(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let big = format!("HELLO REPLY RESULT=OK MESSAGE={}\n", "X".repeat(MAX_SAM_LINE_BYTES + 128));
+            let _ = s.write_all(big.as_bytes());
+        });
+        let client_stream = TcpStream::connect(addr).unwrap();
+        let mut conn = SamConn {
+            reader: BufReader::new(client_stream),
+            negotiated_version: String::new(),
+            hello_raw: String::new(),
+        };
+        assert!(conn.send_line("HELLO\r\nINJECT").is_err());
+        assert!(conn.read_line().is_err());
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn bsd_ifconfig_parser_and_interface_name_validation() {
+        assert!(validate_interface_name("wg0").is_ok());
+        assert!(validate_interface_name("utun3").is_ok());
+        for bad in ["", "-a", "wg0 --help", "../wg0", "wg\\0", "eth 0", &"a".repeat(65)] {
+            assert!(validate_interface_name(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        let up_utun = "\
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420
+\tinet 10.0.0.2 --> 10.0.0.1 netmask 0xffffffff
+";
+        assert!(parse_bsd_ifconfig_interface_up(up_utun));
+
+        let down_utun = "\
+utun3: flags=8050<POINTOPOINT,RUNNING,MULTICAST> mtu 1420
+";
+        assert!(!parse_bsd_ifconfig_interface_up(down_utun));
+
+        let inactive = "\
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tstatus: inactive
+";
+        assert!(!parse_bsd_ifconfig_interface_up(inactive));
+
+        let no_carrier = "\
+em0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tstatus: no carrier
+";
+        assert!(!parse_bsd_ifconfig_interface_up(no_carrier));
     }
 }

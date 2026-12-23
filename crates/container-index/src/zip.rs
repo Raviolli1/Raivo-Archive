@@ -111,7 +111,10 @@ pub fn parse_zip64_eocd_record(z64: &[u8], file_len: u64) -> Result<(u64, u64, u
     let total_entries = read_u64_le(z64, 32);
     let cd_size = read_u64_le(z64, 40);
     let cd_offset = read_u64_le(z64, 48);
-    if cd_offset.saturating_add(cd_size) > file_len {
+    if cd_offset
+        .checked_add(cd_size)
+        .is_none_or(|end| end > file_len)
+    {
         return Err(ZipScanError::Corrupt(format!(
             "ZIP64 Central Directory range [{cd_offset}..+{cd_size}) exceeds file length {file_len}"
         )));
@@ -131,7 +134,10 @@ pub fn locate_zip_central_directory_from_tail(
     if file_len < EOCD_MIN_LEN || tail.len() < EOCD_MIN_LEN as usize {
         return Err(ZipScanError::MissingEocd);
     }
-    if tail_start_offset.saturating_add(tail.len() as u64) != file_len {
+    if tail_start_offset
+        .checked_add(tail.len() as u64)
+        .is_none_or(|end| end != file_len)
+    {
         return Err(ZipScanError::Corrupt(format!(
             "ZIP tail window [{tail_start_offset}..+{}) does not end at file_len {file_len}",
             tail.len()
@@ -139,8 +145,14 @@ pub fn locate_zip_central_directory_from_tail(
     }
 
     let eocd_rel = find_eocd(tail).ok_or(ZipScanError::MissingEocd)?;
-    let eocd_abs = tail_start_offset + eocd_rel as u64;
-    let eocd = &tail[eocd_rel..eocd_rel + 22];
+    let eocd_abs = tail_start_offset
+        .checked_add(eocd_rel as u64)
+        .ok_or_else(|| ZipScanError::Corrupt("EOCD offset overflow".into()))?;
+    let eocd_end = eocd_rel
+        .checked_add(EOCD_MIN_LEN as usize)
+        .filter(|&end| end <= tail.len())
+        .ok_or_else(|| ZipScanError::Corrupt("EOCD truncated in tail buffer".into()))?;
+    let eocd = &tail[eocd_rel..eocd_end];
 
     let total_entries = read_u16_le(eocd, 10) as u64;
     let cd_size = read_u32_le(eocd, 12) as u64;
@@ -151,11 +163,26 @@ pub fn locate_zip_central_directory_from_tail(
         let loc = &tail[loc_rel..eocd_rel];
         if read_u32_le(loc, 0) == ZIP64_LOCATOR_SIG {
             let z64_eocd_offset = read_u64_le(loc, 8);
+            if z64_eocd_offset
+                .checked_add(ZIP64_EOCD_MIN_LEN)
+                .is_none_or(|end| end > file_len)
+            {
+                return Err(ZipScanError::Corrupt(format!(
+                    "ZIP64 EOCD offset {z64_eocd_offset} out of bounds for file length {file_len}"
+                )));
+            }
             if z64_eocd_offset >= tail_start_offset {
-                let z64_rel = (z64_eocd_offset - tail_start_offset) as usize;
-                if z64_rel + ZIP64_EOCD_MIN_LEN as usize <= tail.len() {
+                let z64_rel = usize::try_from(z64_eocd_offset - tail_start_offset).map_err(|_| {
+                    ZipScanError::Corrupt("ZIP64 EOCD relative offset overflow".into())
+                })?;
+                let z64_end = z64_rel
+                    .checked_add(ZIP64_EOCD_MIN_LEN as usize)
+                    .ok_or_else(|| {
+                        ZipScanError::Corrupt("ZIP64 EOCD end offset overflow".into())
+                    })?;
+                if z64_end <= tail.len() {
                     let (z_cd_off, z_cd_size, z_entries) =
-                        parse_zip64_eocd_record(&tail[z64_rel..z64_rel + 56], file_len)?;
+                        parse_zip64_eocd_record(&tail[z64_rel..z64_end], file_len)?;
                     return Ok(ZipTailLocation::CentralDirectory {
                         cd_offset: z_cd_off,
                         cd_size: z_cd_size,
@@ -163,16 +190,14 @@ pub fn locate_zip_central_directory_from_tail(
                     });
                 }
             }
-            if z64_eocd_offset.saturating_add(ZIP64_EOCD_MIN_LEN) > file_len {
-                return Err(ZipScanError::Corrupt(format!(
-                    "ZIP64 EOCD offset {z64_eocd_offset} exceeds file length {file_len}"
-                )));
-            }
             return Ok(ZipTailLocation::NeedsZip64Eocd { z64_eocd_offset });
         }
     }
 
-    if cd_offset.saturating_add(cd_size) > file_len {
+    if cd_offset
+        .checked_add(cd_size)
+        .is_none_or(|end| end > file_len)
+    {
         return Err(ZipScanError::Corrupt(format!(
             "Central Directory range [{cd_offset}..+{cd_size}) exceeds file length {file_len}"
         )));
@@ -194,11 +219,14 @@ pub fn parse_zip_central_directory_bytes(
     let mut entries = Vec::new();
     let mut pos = 0usize;
     while pos < cd_buf.len() {
-        if pos + 46 > cd_buf.len() {
-            return Err(ZipScanError::Corrupt(format!(
-                "truncated Central Directory entry at CD offset {pos}"
-            )));
-        }
+        let name_start = pos
+            .checked_add(46)
+            .filter(|&end| end <= cd_buf.len())
+            .ok_or_else(|| {
+                ZipScanError::Corrupt(format!(
+                    "truncated Central Directory entry at CD offset {pos}"
+                ))
+            })?;
         let sig = read_u32_le(cd_buf, pos);
         if sig != CD_ENTRY_SIG {
             return Err(ZipScanError::Corrupt(format!(
@@ -215,9 +243,15 @@ pub fn parse_zip_central_directory_bytes(
         let comment_len = read_u16_le(cd_buf, pos + 32) as usize;
         let lfh_32 = read_u32_le(cd_buf, pos + 42);
 
-        let name_start = pos + 46;
-        let extra_start = name_start + name_len as usize;
-        let next_pos = extra_start + extra_len as usize + comment_len;
+        let extra_start = name_start
+            .checked_add(name_len as usize)
+            .ok_or_else(|| ZipScanError::Corrupt("CD entry name length overflow".into()))?;
+        let extra_end = extra_start
+            .checked_add(extra_len as usize)
+            .ok_or_else(|| ZipScanError::Corrupt("CD entry extra length overflow".into()))?;
+        let next_pos = extra_end
+            .checked_add(comment_len)
+            .ok_or_else(|| ZipScanError::Corrupt("CD entry comment length overflow".into()))?;
         if next_pos > cd_buf.len() {
             return Err(ZipScanError::Corrupt(format!(
                 "CD entry variable fields overflow CD buffer at offset {pos}"
@@ -225,7 +259,7 @@ pub fn parse_zip_central_directory_bytes(
         }
 
         let path = String::from_utf8_lossy(&cd_buf[name_start..extra_start]).into_owned();
-        let extra = &cd_buf[extra_start..extra_start + extra_len as usize];
+        let extra = &cd_buf[extra_start..extra_end];
 
         let mut uncompressed_size = uncomp_32 as u64;
         let mut compressed_size = comp_32 as u64;
@@ -250,7 +284,10 @@ pub fn parse_zip_central_directory_bytes(
         if path.ends_with('/') {
             continue;
         }
-        if local_header_offset.saturating_add(30) > file_len {
+        if local_header_offset
+            .checked_add(30)
+            .is_none_or(|end| end > file_len)
+        {
             return Err(ZipScanError::Corrupt(format!(
                 "LFH offset {local_header_offset} out of bounds for '{path}'"
             )));
@@ -279,7 +316,10 @@ pub fn resolve_lfh_payload_slice(
     lfh_rel_offset: usize,
     compressed_size: u64,
 ) -> Result<&[u8], ZipScanError> {
-    if lfh_rel_offset.saturating_add(30) > buf.len() {
+    if lfh_rel_offset
+        .checked_add(30)
+        .is_none_or(|end| end > buf.len())
+    {
         return Err(ZipScanError::Corrupt(format!(
             "ZIP Local File Header at offset {lfh_rel_offset} exceeds buffer length {}",
             buf.len()
@@ -298,8 +338,10 @@ pub fn resolve_lfh_payload_slice(
         .and_then(|v| v.checked_add(lfh_name_len))
         .and_then(|v| v.checked_add(lfh_extra_len))
         .ok_or_else(|| ZipScanError::Corrupt("ZIP LFH offset overflow".into()))?;
+    let comp_usize = usize::try_from(compressed_size)
+        .map_err(|_| ZipScanError::Corrupt("ZIP compressed size overflows usize".into()))?;
     let payload_end = payload_start
-        .checked_add(compressed_size as usize)
+        .checked_add(comp_usize)
         .ok_or_else(|| ZipScanError::Corrupt("ZIP payload range overflow".into()))?;
     if payload_end > buf.len() {
         return Err(ZipScanError::Corrupt(format!(
@@ -463,7 +505,10 @@ fn find_eocd(tail: &[u8]) -> Option<usize> {
     for i in (0..=tail.len() - 22).rev() {
         if read_u32_le(tail, i) == EOCD_SIG {
             let comment_len = read_u16_le(tail, i + 20) as usize;
-            if i + 22 + comment_len == tail.len() {
+            if i.checked_add(22)
+                .and_then(|v| v.checked_add(comment_len))
+                == Some(tail.len())
+            {
                 return Some(i);
             }
         }
@@ -483,14 +528,14 @@ fn apply_zip64_extra(
     while extra.len() >= 4 {
         let header_id = read_u16_le(extra, 0);
         let data_size = read_u16_le(extra, 2) as usize;
-        if 4 + data_size > extra.len() {
+        let Some(end) = 4usize.checked_add(data_size).filter(|&e| e <= extra.len()) else {
             break;
-        }
-        let body = &extra[4..4 + data_size];
+        };
+        let body = &extra[4..end];
         if header_id == 0x0001 {
             let mut cursor = 0usize;
             if need_uncomp {
-                if cursor + 8 > body.len() {
+                if cursor.checked_add(8).is_none_or(|e| e > body.len()) {
                     return Err(ZipScanError::Corrupt(
                         "truncated ZIP64 extra field (uncompressed size)".into(),
                     ));
@@ -499,7 +544,7 @@ fn apply_zip64_extra(
                 cursor += 8;
             }
             if need_comp {
-                if cursor + 8 > body.len() {
+                if cursor.checked_add(8).is_none_or(|e| e > body.len()) {
                     return Err(ZipScanError::Corrupt(
                         "truncated ZIP64 extra field (compressed size)".into(),
                     ));
@@ -508,7 +553,7 @@ fn apply_zip64_extra(
                 cursor += 8;
             }
             if need_lfh {
-                if cursor + 8 > body.len() {
+                if cursor.checked_add(8).is_none_or(|e| e > body.len()) {
                     return Err(ZipScanError::Corrupt(
                         "truncated ZIP64 extra field (local header offset)".into(),
                     ));
@@ -517,7 +562,7 @@ fn apply_zip64_extra(
             }
             return Ok(());
         }
-        extra = &extra[4 + data_size..];
+        extra = &extra[end..];
     }
     Err(ZipScanError::Corrupt(
         "ZIP64 sentinel present but 0x0001 extra field missing".into(),
@@ -798,5 +843,33 @@ mod tests {
                 ..(entries[0].payload_offset + entries[0].compressed_size) as usize],
             payload
         );
+    }
+
+    #[test]
+    fn zip64_locator_with_u64_max_offset_returns_corrupt_not_panic() {
+        for bad_offset in [u64::MAX, u64::MAX - 10] {
+            let mut tail = Vec::new();
+            // ZIP64 EOCD Locator (20 bytes)
+            tail.extend_from_slice(&ZIP64_LOCATOR_SIG.to_le_bytes());
+            tail.extend_from_slice(&0u32.to_le_bytes());
+            tail.extend_from_slice(&bad_offset.to_le_bytes());
+            tail.extend_from_slice(&1u32.to_le_bytes());
+            // Standard EOCD (22 bytes)
+            tail.extend_from_slice(&EOCD_SIG.to_le_bytes());
+            tail.extend_from_slice(&0u16.to_le_bytes());
+            tail.extend_from_slice(&0u16.to_le_bytes());
+            tail.extend_from_slice(&u16::MAX.to_le_bytes());
+            tail.extend_from_slice(&u16::MAX.to_le_bytes());
+            tail.extend_from_slice(&u32::MAX.to_le_bytes());
+            tail.extend_from_slice(&u32::MAX.to_le_bytes());
+            tail.extend_from_slice(&0u16.to_le_bytes());
+
+            let file_len = tail.len() as u64;
+            let err = locate_zip_central_directory_from_tail(&tail, 0, file_len).unwrap_err();
+            assert!(
+                matches!(err, ZipScanError::Corrupt(_)),
+                "expected Corrupt for offset {bad_offset}, got {err:?}"
+            );
+        }
     }
 }

@@ -453,6 +453,22 @@ impl PinDaemon {
         }
     }
 
+    /// Evaluates the embedded session's privacy kill-switch immediately (pausing libtorrent
+    /// on any transport drop or I2P alert). Returns `Healthy` for external backends.
+    pub fn enforce_privacy_kill_switch(&mut self) -> KillSwitchDecision {
+        match &self.backend {
+            ActiveBackend::Embedded { session, .. } => {
+                self.supervisor.enforce_live_health(session)
+            }
+            ActiveBackend::WatchDir(_) => KillSwitchDecision::Healthy {
+                detail: "external watch-dir backend".to_owned(),
+            },
+            ActiveBackend::Qbittorrent(_) => KillSwitchDecision::Healthy {
+                detail: "external qbittorrent backend".to_owned(),
+            },
+        }
+    }
+
     /// Refreshes live per-shard counters from the active backend (`libtorrent-rasterbar`,
     /// `--qbittorrent-url`, or `--watch-dir`) without touching disk and returns structured
     /// telemetry for status dashboards / APIs.
@@ -965,7 +981,8 @@ impl PinDaemon {
                     .or_else(|| t.infohash_v1.clone())
                     .unwrap_or_else(|| t.hash.clone());
                 let name = if t.name.trim().is_empty() {
-                    format!("qbit-{}", &ih[..12.min(ih.len())])
+                    let short_ih: String = ih.chars().take(12).collect();
+                    format!("qbit-{short_ih}")
                 } else {
                     t.name.clone()
                 };
@@ -1728,5 +1745,47 @@ mod tests {
             assert!(outside.is_dir(), "symlink target must not be deleted");
             assert!(outside_file.is_file(), "symlink target contents must remain");
         }
+    }
+
+    #[test]
+    fn enforce_privacy_kill_switch_pauses_session_when_transport_drops() {
+        let tmp = tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let transport = PrivacyTransport::I2pSam {
+            sam_host: "127.0.0.1".into(),
+            sam_port: dead_port,
+            inbound_quantity: 1,
+            outbound_quantity: 1,
+            inbound_length: 1,
+            outbound_length: 1,
+        };
+        let session = Arc::new(LibtorrentSession::new(&libtorrent_bridge::loopback_session_config()).unwrap());
+        assert!(!session.is_paused());
+        let mut daemon = PinDaemon {
+            storage_dir: tmp.path().to_path_buf(),
+            state_path: tmp.path().join("pin_state.json"),
+            supervisor: KillSwitchSupervisor::new(transport, Duration::from_millis(250), false),
+            balancer: WeightedRarityBalancer::new(BalancerConfig::with_budget(1024 * 1024 * 1024))
+                .unwrap(),
+            backend: ActiveBackend::Embedded {
+                session: Arc::clone(&session),
+                active_handles: HashMap::new(),
+            },
+            dht_bootstrap_nodes: vec![],
+            scrape_timeout: Duration::from_secs(1),
+            state: PinStateStore::default(),
+            startup_health: PrivacyHealthStatus {
+                transport: "i2p-sam-v3".into(),
+                healthy: true,
+                detail: "test".into(),
+            },
+        };
+
+        let dec = daemon.enforce_privacy_kill_switch();
+        assert!(matches!(dec, KillSwitchDecision::Tripped { .. }), "got: {dec:?}");
+        assert!(session.is_paused());
     }
 }

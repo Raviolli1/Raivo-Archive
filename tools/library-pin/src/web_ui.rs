@@ -6,10 +6,10 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use pin_daemon::{KillSwitchDecision, LiveShardStatus, PinDaemon, RebalanceCycleReport};
@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 const MAX_HTTP_REQUEST_BYTES: usize = 8 * 1024;
-const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CONCURRENT_WEB_UI_CONNS: usize = 16;
+const HTTP_HEADER_DEADLINE: Duration = Duration::from_secs(2);
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Structured telemetry snapshot served at `GET /api/status` and rendered by `GET /`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +272,7 @@ impl WebUiServer {
             .context("failed to read bound --web-ui socket address")?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         let join = thread::Builder::new()
             .name("library-pin-web-ui".to_owned())
@@ -279,9 +282,33 @@ impl WebUiServer {
                         break;
                     }
                     match stream {
-                        Ok(conn) => {
-                            if let Err(err) = handle_connection(conn, &state) {
-                                warn!(%err, "web-ui connection handler error");
+                        Ok(mut conn) => {
+                            let Some(permit) =
+                                ConnPermit::try_acquire(&active_conns, MAX_CONCURRENT_WEB_UI_CONNS)
+                            else {
+                                let _ = conn.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
+                                let _ = write_http_response(
+                                    &mut conn,
+                                    "503 Service Unavailable",
+                                    "application/json; charset=utf-8",
+                                    b"{\"error\":\"status server busy\"}",
+                                    false,
+                                    None,
+                                    false,
+                                );
+                                continue;
+                            };
+                            let state_req = Arc::clone(&state);
+                            let spawned = thread::Builder::new()
+                                .name("library-pin-web-ui-req".to_owned())
+                                .spawn(move || {
+                                    let _permit = permit;
+                                    if let Err(err) = handle_connection(conn, &state_req) {
+                                        warn!(%err, "web-ui connection handler error");
+                                    }
+                                });
+                            if let Err(err) = spawned {
+                                warn!(%err, "failed to spawn web-ui worker thread");
                             }
                         }
                         Err(err) => {
@@ -306,6 +333,34 @@ impl WebUiServer {
     }
 }
 
+struct ConnPermit(Arc<AtomicUsize>);
+
+impl ConnPermit {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl Drop for WebUiServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -327,18 +382,45 @@ impl Drop for WebUiServer {
 }
 
 fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) -> Result<()> {
-    let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
 
+    let deadline = Instant::now() + HTTP_HEADER_DEADLINE;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
+    let mut headers_complete = false;
     loop {
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = write_http_response(
+                &mut stream,
+                "408 Request Timeout",
+                "application/json; charset=utf-8",
+                b"{\"error\":\"request header timeout\"}",
+                false,
+                None,
+                false,
+            );
+            return Ok(());
+        }
+        let _ = stream.set_read_timeout(Some(deadline - now));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = MAX_HTTP_REQUEST_BYTES.saturating_sub(buf.len());
-                buf.extend_from_slice(&chunk[..n.min(remaining)]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_HTTP_REQUEST_BYTES {
+                if buf.len().saturating_add(n) > MAX_HTTP_REQUEST_BYTES {
+                    let _ = write_http_response(
+                        &mut stream,
+                        "431 Request Header Fields Too Large",
+                        "application/json; charset=utf-8",
+                        b"{\"error\":\"request headers too large\"}",
+                        false,
+                        None,
+                        false,
+                    );
+                    return Ok(());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    headers_complete = true;
                     break;
                 }
             }
@@ -346,7 +428,16 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) -> Res
                 if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.kind() == std::io::ErrorKind::TimedOut =>
             {
-                break;
+                let _ = write_http_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"request header timeout\"}",
+                    false,
+                    None,
+                    false,
+                );
+                return Ok(());
             }
             Err(err) => return Err(err.into()),
         }
@@ -354,6 +445,17 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) -> Res
 
     if buf.is_empty() {
         return Ok(());
+    }
+    if !headers_complete {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            b"{\"error\":\"incomplete HTTP request headers\"}",
+            false,
+            None,
+            false,
+        );
     }
 
     let req_head = String::from_utf8_lossy(&buf);
@@ -1077,5 +1179,39 @@ mod tests {
 
         let (head, _) = http_request(addr, "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(head.starts_with("HTTP/1.1 404 Not Found"));
+    }
+
+    #[test]
+    fn web_ui_slowloris_does_not_block_healthy_requests() {
+        let state = sample_state(true);
+        let server = WebUiServer::start("127.0.0.1:0", Arc::clone(&state)).unwrap();
+        let addr = server.local_addr();
+
+        // Open a slow partial HTTP client that stalls before \r\n\r\n.
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        slow.write_all(b"GET / HTTP/1.1\r\nHost: local").unwrap();
+        slow.flush().unwrap();
+
+        // Concurrent healthy request MUST succeed immediately without waiting for slow client.
+        let t0 = Instant::now();
+        let (head, body) = http_request(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        assert!(body.contains("\"ok\":true"));
+        assert!(t0.elapsed() < Duration::from_secs(1), "slow client blocked /healthz: {:?}", t0.elapsed());
+
+        // Slow client eventually gets 408 Request Timeout.
+        let mut slow_resp = String::new();
+        let _ = slow.read_to_string(&mut slow_resp);
+        assert!(slow_resp.starts_with("HTTP/1.1 408 Request Timeout"), "got: {slow_resp:?}");
+
+        // Oversized headers without \r\n\r\n return 431.
+        let mut big = TcpStream::connect(addr).unwrap();
+        big.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!("GET / HTTP/1.1\r\nX-Pad: {}", "A".repeat(MAX_HTTP_REQUEST_BYTES + 64));
+        let _ = big.write_all(req.as_bytes());
+        let mut big_resp = String::new();
+        let _ = big.read_to_string(&mut big_resp);
+        assert!(big_resp.starts_with("HTTP/1.1 431 "), "got: {big_resp:?}");
     }
 }

@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,34 @@ use crate::http_auth::{
 
 pub const DEFAULT_QBIT_TAG: &str = "raivo-archive";
 const QBIT_STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
+const MAX_EXTERNAL_TEXT_BYTES: usize = 256 * 1024;
+const MAX_EXTERNAL_JSON_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_response_bytes_capped(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PinDaemonError> {
+    let mut buf = Vec::new();
+    resp.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            PinDaemonError::ExternalBackend(format!("failed reading qBittorrent response: {e}"))
+        })?;
+    if buf.len() > max_bytes {
+        return Err(PinDaemonError::ExternalBackend(format!(
+            "qBittorrent response exceeded {max_bytes}-byte safety cap"
+        )));
+    }
+    Ok(buf)
+}
+
+fn read_response_text_capped(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<String, PinDaemonError> {
+    let bytes = read_response_bytes_capped(resp, max_bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 /// Selects how `PinDaemon` executes torrent seeding & disk-budget enforcement.
 #[derive(Debug, Clone, Default)]
@@ -441,7 +470,10 @@ impl QbittorrentDriver {
                 ));
             }
             let p = reqwest::Proxy::all(&proxy_url).map_err(|e| {
-                PinDaemonError::ExternalBackend(format!("invalid proxy '{proxy_url}': {e}"))
+                PinDaemonError::ExternalBackend(format!(
+                    "invalid proxy '{}': {e}",
+                    crate::http_auth::redact_url_credentials(&proxy_url)
+                ))
             })?;
             builder = builder.proxy(p);
         } else if target_is_onion {
@@ -556,7 +588,7 @@ impl QbittorrentDriver {
                     return Err(err);
                 }
             }
-            let text = resp.text().unwrap_or_default();
+            let text = read_response_text_capped(resp, MAX_EXTERNAL_TEXT_BYTES).unwrap_or_default();
             if !status.is_success() {
                 let detail = concise_error_snippet(&text)
                     .map(|s| format!(": {s}"))
@@ -641,7 +673,7 @@ impl QbittorrentDriver {
                     return Err(err);
                 }
 
-                let text = resp.text().unwrap_or_default();
+                let text = read_response_text_capped(resp, MAX_EXTERNAL_TEXT_BYTES).unwrap_or_default();
                 let low = text.trim().to_ascii_lowercase();
                 let looks_like_bad_creds = low.contains("fails")
                     || low.contains("invalid")
@@ -665,7 +697,7 @@ impl QbittorrentDriver {
             }
 
             if code == 403 {
-                let text = resp.text().unwrap_or_default();
+                let text = read_response_text_capped(resp, MAX_EXTERNAL_TEXT_BYTES).unwrap_or_default();
                 if !text.to_ascii_lowercase().contains("banned")
                     && !self.send_origin_headers
                     && !tried_origin_fallback
@@ -693,7 +725,7 @@ impl QbittorrentDriver {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .collect();
-            let text = resp.text().unwrap_or_default();
+            let text = read_response_text_capped(resp, MAX_EXTERNAL_TEXT_BYTES).unwrap_or_default();
 
             if !status.is_success() {
                 let detail = concise_error_snippet(&text)
@@ -799,9 +831,7 @@ impl QbittorrentDriver {
             )));
         }
 
-        let bytes = resp.bytes().map_err(|e| {
-            PinDaemonError::ExternalBackend(format!("failed reading qBittorrent response: {e}"))
-        })?;
+        let bytes = read_response_bytes_capped(resp, MAX_EXTERNAL_JSON_BYTES)?;
         let raw_list: Vec<QbitTorrentInfoRaw> = serde_json::from_slice(&bytes).map_err(|e| {
             PinDaemonError::ExternalBackend(format!(
                 "invalid JSON from qBittorrent torrents/info: {e}"
@@ -954,7 +984,7 @@ impl QbittorrentDriver {
         }
 
         let status = resp.status();
-        let text = resp.text().unwrap_or_default();
+        let text = read_response_text_capped(resp, MAX_EXTERNAL_TEXT_BYTES).unwrap_or_default();
         if !status.is_success() || text.trim().eq_ignore_ascii_case("Fails.") {
             return Err(PinDaemonError::ExternalBackend(format!(
                 "qBittorrent rejected '{}' (HTTP {}): {}",
@@ -1410,6 +1440,37 @@ mod tests {
         assert!(is_loopback_http_url("http://[::1]:8080"));
         assert!(is_loopback_http_url("http://user:pass@127.0.0.1:8080"));
         assert!(is_loopback_http_url("http://localhost.:8080"));
+    }
+
+    #[test]
+    fn read_response_bytes_capped_rejects_oversized_body() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let body = vec![b'A'; 2048];
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+
+        let client = Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let resp = client.get(format!("http://{addr}/big")).send().unwrap();
+        let err = read_response_bytes_capped(resp, 512).unwrap_err();
+        assert!(err.to_string().contains("safety cap"), "unexpected err: {err}");
+        let _ = srv.join();
     }
 }
 

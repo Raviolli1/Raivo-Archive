@@ -157,7 +157,7 @@ pub fn run() {
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for u in urls {
                     let s = u.to_string();
-                    if s.len() >= 8 && s[..8].eq_ignore_ascii_case("raivo://") {
+                    if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("raivo://")) {
                         if !initial_links.iter().any(|existing| existing == &s) {
                             initial_links.push(s);
                         }
@@ -191,7 +191,7 @@ pub fn run() {
                 let mut opened_files = Vec::new();
                 for url in event.urls() {
                     let s = url.to_string();
-                    if s.len() >= 8 && s[..8].eq_ignore_ascii_case("raivo://") {
+                    if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("raivo://")) {
                         if let Some(state) = app_handle.try_state::<AppState>() {
                             state.lock_pending_deep_links().push(s.clone());
                         }

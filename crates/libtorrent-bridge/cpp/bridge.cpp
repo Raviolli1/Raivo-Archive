@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -283,11 +285,6 @@ struct CachedMutableItem {
     std::vector<uint8_t> bencoded_value;
 };
 
-struct CachedMutablePut {
-    int64_t seq = 0;
-    uint32_t num_success = 0;
-};
-
 struct DirectScrapeReply {
     bool done = false;
     bool responded = false;
@@ -299,24 +296,92 @@ struct DirectScrapeReply {
     std::vector<lt::udp::endpoint> closer_nodes;
 };
 
+struct PieceWaiter {
+    bool ready = false;
+    CachedPiece result;
+};
+
+struct DhtPeersWaiter {
+    std::vector<std::string> peers;
+};
+
+struct DhtMutableWaiter {
+    bool has_value = false;
+    CachedMutableItem best;
+};
+
+struct DhtPutWaiter {
+    int64_t expected_seq = 0;
+    bool done = false;
+    uint32_t num_success = 0;
+};
+
+struct LiveNodesWaiter {
+    bool ready = false;
+    std::vector<lt::udp::endpoint> nodes;
+};
+
+template <typename F>
+struct ScopeExit {
+    F fn;
+    bool active = true;
+    explicit ScopeExit(F f) : fn(std::move(f)) {}
+    ~ScopeExit() {
+        if (active) {
+            fn();
+        }
+    }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+};
+
+template <typename F>
+ScopeExit<F> make_scope_exit(F f) {
+    return ScopeExit<F>(std::move(f));
+}
+
+template <typename Vec, typename Ptr>
+void erase_waiter_from_vec(Vec& vec, const Ptr& target) {
+    auto it = std::find(vec.begin(), vec.end(), target);
+    if (it != vec.end()) {
+        vec.erase(it);
+    }
+}
+
+template <typename Map, typename Key, typename Ptr>
+void erase_waiter_from_map(Map& map, const Key& key, const Ptr& target) {
+    auto it = map.find(key);
+    if (it == map.end()) {
+        return;
+    }
+    erase_waiter_from_vec(it->second, target);
+    if (it->second.empty()) {
+        map.erase(it);
+    }
+}
+
 struct BridgeSession::Impl {
     std::unique_ptr<lt::session> session;
     bool i2p_only = false;
     bool proxied = false;
     bool has_outgoing_interface = false;
     mutable std::mutex mutex;
+    mutable std::condition_variable cv;
+    mutable bool alert_poller_active = false;
     mutable int64_t next_id = 1;
     mutable std::unordered_map<int64_t, lt::torrent_handle> handles;
-    mutable std::map<PieceCacheKey, CachedPiece> piece_cache;
-    mutable std::unordered_map<std::string, std::vector<std::string>> dht_peers_cache;
-    mutable std::unordered_map<std::string, CachedMutableItem> dht_mutable_cache;
-    mutable std::unordered_map<std::string, CachedMutablePut> dht_put_cache;
+    mutable std::map<PieceCacheKey, std::vector<std::shared_ptr<PieceWaiter>>> piece_waiters;
+    mutable std::unordered_map<std::string, std::vector<std::shared_ptr<DhtPeersWaiter>>>
+        dht_peers_waiters;
+    mutable std::unordered_map<std::string, std::vector<std::shared_ptr<DhtMutableWaiter>>>
+        dht_mutable_waiters;
+    mutable std::unordered_map<std::string, std::vector<std::shared_ptr<DhtPutWaiter>>>
+        dht_put_waiters;
+    mutable std::vector<std::shared_ptr<LiveNodesWaiter>> live_nodes_waiters;
+    mutable std::unordered_map<uint64_t, std::shared_ptr<DirectScrapeReply>> direct_waiters;
     mutable std::vector<std::string> i2p_errors;
     mutable std::vector<lt::sha1_hash> local_dht_nids;
-    mutable std::vector<lt::udp::endpoint> live_dht_nodes;
-    mutable bool live_dht_nodes_ready = false;
     mutable uint64_t next_direct_req_id = 1;
-    mutable std::unordered_map<uint64_t, DirectScrapeReply> direct_replies;
 
     lt::torrent_handle lookup_locked(int64_t handle_id) const {
         auto it = handles.find(handle_id);
@@ -341,6 +406,7 @@ struct BridgeSession::Impl {
     void drain_alerts_locked() const {
         std::vector<lt::alert*> alerts;
         session->pop_alerts(&alerts);
+        bool woke_any = false;
         for (lt::alert* a : alerts) {
             if (auto* rp = lt::alert_cast<lt::read_piece_alert>(a)) {
                 int64_t hid = find_handle_id_locked(rp->handle);
@@ -348,6 +414,10 @@ struct BridgeSession::Impl {
                     continue;
                 }
                 PieceCacheKey key{hid, static_cast<uint32_t>(static_cast<int>(rp->piece))};
+                auto wit = piece_waiters.find(key);
+                if (wit == piece_waiters.end()) {
+                    continue;
+                }
                 CachedPiece cp;
                 if (rp->error) {
                     cp.error = rp->error.message();
@@ -356,15 +426,38 @@ struct BridgeSession::Impl {
                         reinterpret_cast<const uint8_t*>(rp->buffer.get()),
                         reinterpret_cast<const uint8_t*>(rp->buffer.get()) + rp->size);
                 }
-                piece_cache[key] = std::move(cp);
+                auto waiters = std::move(wit->second);
+                piece_waiters.erase(wit);
+                for (size_t i = 0; i < waiters.size(); ++i) {
+                    waiters[i]->result = (i + 1 == waiters.size()) ? std::move(cp) : cp;
+                    waiters[i]->ready = true;
+                }
+                woke_any = true;
             } else if (auto* dp = lt::alert_cast<lt::dht_get_peers_reply_alert>(a)) {
                 std::string ih_hex = bytes_to_hex(dp->info_hash.data(), dp->info_hash.size());
-                auto& dst = dht_peers_cache[ih_hex];
-                for (const auto& ep : dp->peers()) {
-                    dst.push_back(ep.address().to_string() + ":" + std::to_string(ep.port()));
+                auto wit = dht_peers_waiters.find(ih_hex);
+                if (wit == dht_peers_waiters.end()) {
+                    continue;
                 }
+                const auto peers = dp->peers();
+                if (peers.empty()) {
+                    continue;
+                }
+                for (auto& w : wit->second) {
+                    for (const auto& ep : peers) {
+                        if (w->peers.size() >= 512) {
+                            break;
+                        }
+                        w->peers.push_back(ep.address().to_string() + ":" + std::to_string(ep.port()));
+                    }
+                }
+                woke_any = true;
             } else if (auto* dm = lt::alert_cast<lt::dht_mutable_item_alert>(a)) {
                 std::string k = mutable_cache_key(dm->key, dm->salt);
+                auto wit = dht_mutable_waiters.find(k);
+                if (wit == dht_mutable_waiters.end()) {
+                    continue;
+                }
                 CachedMutableItem item;
                 item.authoritative = dm->authoritative;
                 item.key = dm->key;
@@ -379,55 +472,80 @@ struct BridgeSession::Impl {
                         reinterpret_cast<const uint8_t*>(enc.data()) + enc.size());
                     item.found = true;
                 }
-                auto prev = dht_mutable_cache.find(k);
-                if (prev == dht_mutable_cache.end() ||
-                    item.authoritative ||
-                    (item.found && (!prev->second.found || item.seq >= prev->second.seq))) {
-                    dht_mutable_cache[k] = std::move(item);
+                for (auto& w : wit->second) {
+                    if (!w->has_value || item.authoritative ||
+                        (item.found && (!w->best.found || item.seq >= w->best.seq))) {
+                        w->best = item;
+                        w->has_value = true;
+                    }
                 }
+                woke_any = true;
             } else if (auto* dput = lt::alert_cast<lt::dht_put_alert>(a)) {
                 std::string k = mutable_cache_key(dput->public_key, dput->salt);
-                CachedMutablePut res;
-                res.seq = dput->seq;
-                res.num_success = static_cast<uint32_t>(std::max(0, dput->num_success));
-                dht_put_cache[k] = res;
+                auto wit = dht_put_waiters.find(k);
+                if (wit == dht_put_waiters.end()) {
+                    continue;
+                }
+                uint32_t successes = static_cast<uint32_t>(std::max(0, dput->num_success));
+                for (auto& w : wit->second) {
+                    if (w->expected_seq == dput->seq) {
+                        w->num_success = successes;
+                        w->done = true;
+                        woke_any = true;
+                    }
+                }
             } else if (auto* ia = lt::alert_cast<lt::i2p_alert>(a)) {
                 if (i2p_errors.size() < 1024) {
                     i2p_errors.push_back(ia->error.message());
                 }
             } else if (auto* dsa = lt::alert_cast<lt::dht_stats_alert>(a)) {
-                if (!dsa->nid.is_all_zeros() &&
+                if (!dsa->nid.is_all_zeros() && local_dht_nids.size() < 16 &&
                     std::find(local_dht_nids.begin(), local_dht_nids.end(), dsa->nid) ==
                         local_dht_nids.end()) {
                     local_dht_nids.push_back(dsa->nid);
+                    woke_any = true;
                 }
             } else if (auto* dlna = lt::alert_cast<lt::dht_live_nodes_alert>(a)) {
-                for (const auto& pair : dlna->nodes()) {
-                    live_dht_nodes.push_back(pair.second);
+                if (live_nodes_waiters.empty()) {
+                    continue;
                 }
-                live_dht_nodes_ready = true;
+                auto waiters = std::move(live_nodes_waiters);
+                live_nodes_waiters.clear();
+                const auto nodes = dlna->nodes();
+                for (auto& w : waiters) {
+                    for (const auto& pair : nodes) {
+                        w->nodes.push_back(pair.second);
+                    }
+                    w->ready = true;
+                }
+                woke_any = true;
             } else if (auto* ddra = lt::alert_cast<lt::dht_direct_response_alert>(a)) {
                 uint64_t req_id = static_cast<uint64_t>(
                     reinterpret_cast<uintptr_t>(ddra->userdata.get<uint64_t>()));
-                DirectScrapeReply rep;
-                rep.done = true;
+                auto wit = direct_waiters.find(req_id);
+                if (wit == direct_waiters.end()) {
+                    continue;
+                }
+                std::shared_ptr<DirectScrapeReply> rep = std::move(wit->second);
+                direct_waiters.erase(wit);
+                rep->done = true;
                 lt::bdecode_node root = ddra->response();
                 if (root.type() == lt::bdecode_node::dict_t) {
-                    rep.responded = true;
+                    rep->responded = true;
                     lt::bdecode_node r = root.dict_find_dict("r");
                     if (r.type() == lt::bdecode_node::dict_t) {
                         auto bfsd = r.dict_find_string_value("BFsd");
                         if (bfsd.size() == 256) {
-                            rep.has_bfsd = true;
+                            rep->has_bfsd = true;
                             for (size_t i = 0; i < 256; ++i) {
-                                rep.bfsd[i] = static_cast<uint8_t>(bfsd[i]);
+                                rep->bfsd[i] = static_cast<uint8_t>(bfsd[i]);
                             }
                         }
                         auto bfpe = r.dict_find_string_value("BFpe");
                         if (bfpe.size() == 256) {
-                            rep.has_bfpe = true;
+                            rep->has_bfpe = true;
                             for (size_t i = 0; i < 256; ++i) {
-                                rep.bfpe[i] = static_cast<uint8_t>(bfpe[i]);
+                                rep->bfpe[i] = static_cast<uint8_t>(bfpe[i]);
                             }
                         }
                         lt::bdecode_node values = r.dict_find_list("values");
@@ -435,7 +553,7 @@ struct BridgeSession::Impl {
                             for (int i = 0; i < values.list_size(); ++i) {
                                 auto item = values.list_string_value_at(i);
                                 if (!item.empty()) {
-                                    rep.compact_peers.emplace_back(item.data(), item.size());
+                                    rep->compact_peers.emplace_back(item.data(), item.size());
                                 }
                             }
                         }
@@ -453,13 +571,59 @@ struct BridgeSession::Impl {
                                     static_cast<uint16_t>(static_cast<unsigned char>(nodes[off + 25])));
                                 if (port > 0) {
                                     boost::asio::ip::address_v4 addr(ip_bytes);
-                                    rep.closer_nodes.emplace_back(addr, port);
+                                    rep->closer_nodes.emplace_back(addr, port);
                                 }
                             }
                         }
                     }
                 }
-                direct_replies[req_id] = std::move(rep);
+                woke_any = true;
+            }
+        }
+        if (woke_any) {
+            cv.notify_all();
+        }
+    }
+
+    template <typename Pred>
+    bool wait_until_locked(std::unique_lock<std::mutex>& lock,
+                           std::chrono::steady_clock::time_point deadline,
+                           Pred&& pred) const {
+        while (true) {
+            drain_alerts_locked();
+            if (pred()) {
+                return true;
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            auto slice_ms = std::max<int64_t>(1, std::min<int64_t>(25, remaining_ms));
+            if (!alert_poller_active) {
+                alert_poller_active = true;
+                lock.unlock();
+                try {
+                    session->wait_for_alert(lt::milliseconds(slice_ms));
+                } catch (...) {
+                    lock.lock();
+                    alert_poller_active = false;
+                    cv.notify_all();
+                    throw;
+                }
+                lock.lock();
+                alert_poller_active = false;
+                drain_alerts_locked();
+                cv.notify_all();
+                if (pred()) {
+                    return true;
+                }
+            } else {
+                auto wake_at = std::min(deadline, now + std::chrono::milliseconds(slice_ms));
+                cv.wait_until(lock, wake_at, [&]() { return pred() || !alert_poller_active; });
+                if (pred()) {
+                    return true;
+                }
             }
         }
     }
@@ -558,11 +722,12 @@ BridgeSession::BridgeSession(const SessionConfig& cfg) : impl_(std::make_unique<
         }
     }
 
-    sp.set_int(
-        lt::settings_pack::alert_mask,
-        lt::alert_category::error | lt::alert_category::storage |
-            lt::alert_category::status | lt::alert_category::piece_progress |
-            lt::alert_category::dht);
+    sp.set_int(lt::settings_pack::alert_queue_size, 4096);
+    lt::alert_category_t mask = lt::alert_category::error | lt::alert_category::storage;
+    if (!impl_->i2p_only) {
+        mask |= lt::alert_category::dht | lt::alert_category::dht_operation;
+    }
+    sp.set_int(lt::settings_pack::alert_mask, static_cast<int>(static_cast<uint32_t>(mask)));
 
     lt::session_params params(std::move(sp));
     impl_->session = std::make_unique<lt::session>(std::move(params));
@@ -716,6 +881,22 @@ void BridgeSession::remove_torrent(int64_t handle_id, bool delete_files) const {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         h = impl_->lookup_locked(handle_id);
         impl_->handles.erase(handle_id);
+        bool woke_any = false;
+        for (auto it = impl_->piece_waiters.begin(); it != impl_->piece_waiters.end();) {
+            if (it->first.handle_id == handle_id) {
+                for (auto& w : it->second) {
+                    w->result.error = "torrent removed";
+                    w->ready = true;
+                }
+                it = impl_->piece_waiters.erase(it);
+                woke_any = true;
+            } else {
+                ++it;
+            }
+        }
+        if (woke_any) {
+            impl_->cv.notify_all();
+        }
     }
     lt::remove_flags_t flags = delete_files ? lt::session::delete_files : lt::remove_flags_t{};
     impl_->session->remove_torrent(h, flags);
@@ -816,45 +997,37 @@ rust::Vec<uint8_t> BridgeSession::read_piece_blocking(int64_t handle_id,
                                                       uint32_t timeout_ms) const {
     lt::torrent_handle h;
     PieceCacheKey key{handle_id, piece_index};
+    auto waiter = std::make_shared<PieceWaiter>();
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         h = impl_->lookup_locked(handle_id);
-        impl_->piece_cache.erase(key);
+        impl_->piece_waiters[key].push_back(waiter);
     }
+    auto cleanup = make_scope_exit([&]() {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        erase_waiter_from_map(impl_->piece_waiters, key, waiter);
+    });
 
     h.read_piece(lt::piece_index_t(static_cast<int>(piece_index)));
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (true) {
-        {
-            std::lock_guard<std::mutex> lock(impl_->mutex);
-            impl_->drain_alerts_locked();
-            auto it = impl_->piece_cache.find(key);
-            if (it != impl_->piece_cache.end()) {
-                CachedPiece result = std::move(it->second);
-                impl_->piece_cache.erase(it);
-                if (!result.error.empty()) {
-                    throw std::runtime_error("read_piece failed for piece " +
-                                             std::to_string(piece_index) + ": " + result.error);
-                }
-                rust::Vec<uint8_t> out;
-                out.reserve(result.data.size());
-                for (uint8_t b : result.data) {
-                    out.push_back(b);
-                }
-                return out;
-            }
-        }
-
-        auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-            throw std::runtime_error("timed out waiting for read_piece alert on piece " +
-                                     std::to_string(piece_index));
-        }
-        auto wait_slice =
-            std::min<int64_t>(50, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-        impl_->session->wait_for_alert(lt::milliseconds(std::max<int64_t>(1, wait_slice)));
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    bool got = impl_->wait_until_locked(lock, deadline, [&]() { return waiter->ready; });
+    lock.unlock();
+    if (!got) {
+        throw std::runtime_error("timed out waiting for read_piece alert on piece " +
+                                 std::to_string(piece_index));
     }
+    if (!waiter->result.error.empty()) {
+        throw std::runtime_error("read_piece failed for piece " +
+                                 std::to_string(piece_index) + ": " + waiter->result.error);
+    }
+    rust::Vec<uint8_t> out;
+    out.reserve(waiter->result.data.size());
+    for (uint8_t b : waiter->result.data) {
+        out.push_back(b);
+    }
+    return out;
 }
 
 void BridgeSession::connect_peer(int64_t handle_id, rust::Str ip, uint16_t port) const {
@@ -892,6 +1065,7 @@ TorrentStatusInfo BridgeSession::torrent_status(int64_t handle_id) const {
     lt::torrent_handle h;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->drain_alerts_locked();
         h = impl_->lookup_locked(handle_id);
     }
     lt::torrent_status st = h.status();
@@ -974,32 +1148,26 @@ rust::Vec<rust::String> BridgeSession::dht_get_peers_blocking(rust::Str infohash
     std::string ih_str(infohash_hex);
     lt::sha1_hash ih = parse_dht_target_hash(ih_str);
     std::string norm_hex = bytes_to_hex(ih.data(), ih.size());
+    auto waiter = std::make_shared<DhtPeersWaiter>();
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->dht_peers_cache.erase(norm_hex);
+        impl_->dht_peers_waiters[norm_hex].push_back(waiter);
     }
+    auto cleanup = make_scope_exit([&]() {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        erase_waiter_from_map(impl_->dht_peers_waiters, norm_hex, waiter);
+    });
 
     impl_->session->dht_get_peers(ih);
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
-        {
-            std::lock_guard<std::mutex> lock(impl_->mutex);
-            impl_->drain_alerts_locked();
-            auto it = impl_->dht_peers_cache.find(norm_hex);
-            if (it != impl_->dht_peers_cache.end() && !it->second.empty()) {
-                rust::Vec<rust::String> out;
-                for (const auto& ep : it->second) {
-                    out.push_back(rust::String::lossy(ep));
-                }
-                return out;
-            }
-        }
-        impl_->session->wait_for_alert(lt::milliseconds(50));
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    impl_->wait_until_locked(lock, deadline, [&]() { return !waiter->peers.empty(); });
+    rust::Vec<rust::String> out;
+    for (const auto& ep : waiter->peers) {
+        out.push_back(rust::String::lossy(ep));
     }
-
-    rust::Vec<rust::String> empty;
-    return empty;
+    return out;
 }
 
 void BridgeSession::add_dht_node(rust::Str host, uint16_t port) const {
@@ -1049,43 +1217,43 @@ DhtScrapeResult BridgeSession::dht_scrape_bep33_blocking(
     }
 
     // Request local DHT node IDs and their live routing-table nodes
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->live_dht_nodes.clear();
-        impl_->live_dht_nodes_ready = false;
-    }
-    impl_->session->post_dht_stats();
-    auto stats_deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(400));
     std::vector<lt::sha1_hash> nids;
-    while (std::chrono::steady_clock::now() < stats_deadline) {
-        {
-            std::lock_guard<std::mutex> lock(impl_->mutex);
-            impl_->drain_alerts_locked();
-            if (!impl_->local_dht_nids.empty()) {
-                nids = impl_->local_dht_nids;
-                break;
-            }
+    {
+        std::unique_lock<std::mutex> lock(impl_->mutex);
+        impl_->drain_alerts_locked();
+        if (!impl_->local_dht_nids.empty()) {
+            nids = impl_->local_dht_nids;
         }
-        impl_->session->wait_for_alert(lt::milliseconds(25));
+    }
+    if (nids.empty()) {
+        impl_->session->post_dht_stats();
+        auto stats_deadline =
+            std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(400));
+        std::unique_lock<std::mutex> lock(impl_->mutex);
+        impl_->wait_until_locked(lock, stats_deadline, [&]() { return !impl_->local_dht_nids.empty(); });
+        nids = impl_->local_dht_nids;
     }
 
-    for (const auto& nid : nids) {
-        impl_->session->dht_live_nodes(nid);
-    }
     if (!nids.empty()) {
-        auto live_deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(400));
-        while (std::chrono::steady_clock::now() < live_deadline) {
-            {
-                std::lock_guard<std::mutex> lock(impl_->mutex);
-                impl_->drain_alerts_locked();
-                if (impl_->live_dht_nodes_ready) {
-                    for (const auto& ep : impl_->live_dht_nodes) {
-                        push_target(ep);
-                    }
-                    break;
-                }
+        auto live_waiter = std::make_shared<LiveNodesWaiter>();
+        {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            impl_->live_nodes_waiters.push_back(live_waiter);
+        }
+        auto live_cleanup = make_scope_exit([&]() {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            erase_waiter_from_vec(impl_->live_nodes_waiters, live_waiter);
+        });
+        for (const auto& nid : nids) {
+            impl_->session->dht_live_nodes(nid);
+        }
+        auto live_deadline =
+            std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(400));
+        std::unique_lock<std::mutex> lock(impl_->mutex);
+        if (impl_->wait_until_locked(lock, live_deadline, [&]() { return live_waiter->ready; })) {
+            for (const auto& ep : live_waiter->nodes) {
+                push_target(ep);
             }
-            impl_->session->wait_for_alert(lt::milliseconds(25));
         }
     }
 
@@ -1110,14 +1278,23 @@ DhtScrapeResult BridgeSession::dht_scrape_bep33_blocking(
             break;
         }
 
-        std::vector<uint64_t> pending_ids;
-        pending_ids.reserve(batch.size());
+        std::vector<std::pair<uint64_t, std::shared_ptr<DirectScrapeReply>>> pending;
+        pending.reserve(batch.size());
+        auto round_cleanup = make_scope_exit([&]() {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            for (const auto& entry : pending) {
+                impl_->direct_waiters.erase(entry.first);
+            }
+        });
+
         for (const auto& ep : batch) {
             uint64_t req_id = 0;
+            auto rep = std::make_shared<DirectScrapeReply>();
             {
                 std::lock_guard<std::mutex> lock(impl_->mutex);
                 req_id = impl_->next_direct_req_id++;
-                impl_->direct_replies.erase(req_id);
+                impl_->direct_waiters[req_id] = rep;
+                pending.emplace_back(req_id, std::move(rep));
             }
             lt::entry req(lt::entry::dictionary_t);
             req["q"] = "get_peers";
@@ -1129,43 +1306,31 @@ DhtScrapeResult BridgeSession::dht_scrape_bep33_blocking(
                 ep,
                 req,
                 lt::client_data_t(reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(req_id))));
-            pending_ids.push_back(req_id);
             result.nodes_queried += 1;
         }
 
         auto round_deadline = std::min(
             deadline,
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max<uint32_t>(500, timeout_ms / 2)));
-
-        while (std::chrono::steady_clock::now() < round_deadline) {
-            bool all_done = true;
-            {
-                std::lock_guard<std::mutex> lock(impl_->mutex);
-                impl_->drain_alerts_locked();
-                for (uint64_t req_id : pending_ids) {
-                    auto it = impl_->direct_replies.find(req_id);
-                    if (it == impl_->direct_replies.end() || !it->second.done) {
-                        all_done = false;
-                        break;
-                    }
-                }
-            }
-            if (all_done) {
-                break;
-            }
-            impl_->session->wait_for_alert(lt::milliseconds(30));
-        }
+            std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(std::max<uint32_t>(500, timeout_ms / 2)));
 
         std::vector<lt::udp::endpoint> next_frontier;
         {
-            std::lock_guard<std::mutex> lock(impl_->mutex);
-            impl_->drain_alerts_locked();
-            for (uint64_t req_id : pending_ids) {
-                auto it = impl_->direct_replies.find(req_id);
-                if (it == impl_->direct_replies.end()) {
+            std::unique_lock<std::mutex> lock(impl_->mutex);
+            impl_->wait_until_locked(lock, round_deadline, [&]() {
+                for (const auto& entry : pending) {
+                    if (!entry.second->done) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+            for (const auto& entry : pending) {
+                impl_->direct_waiters.erase(entry.first);
+                const DirectScrapeReply& rep = *entry.second;
+                if (!rep.done) {
                     continue;
                 }
-                const DirectScrapeReply& rep = it->second;
                 if (rep.responded) {
                     result.nodes_responded += 1;
                 }
@@ -1189,9 +1354,9 @@ DhtScrapeResult BridgeSession::dht_scrape_bep33_blocking(
                         next_frontier.push_back(closer);
                     }
                 }
-                impl_->direct_replies.erase(it);
             }
         }
+        round_cleanup.active = false;
         frontier = std::move(next_frontier);
     }
 
@@ -1252,11 +1417,17 @@ uint32_t BridgeSession::dht_put_mutable_bep44(rust::Slice<const uint8_t> public_
     }
     std::string salt_str(salt);
     std::string cache_key = mutable_cache_key(pk, salt_str);
+    auto waiter = std::make_shared<DhtPutWaiter>();
+    waiter->expected_seq = seq;
 
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->dht_put_cache.erase(cache_key);
+        impl_->dht_put_waiters[cache_key].push_back(waiter);
     }
+    auto cleanup = make_scope_exit([&]() {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        erase_waiter_from_map(impl_->dht_put_waiters, cache_key, waiter);
+    });
 
     impl_->session->dht_put_item(
         pk,
@@ -1271,18 +1442,9 @@ uint32_t BridgeSession::dht_put_mutable_bep44(rust::Slice<const uint8_t> public_
         salt_str);
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
-        {
-            std::lock_guard<std::mutex> lock(impl_->mutex);
-            impl_->drain_alerts_locked();
-            auto it = impl_->dht_put_cache.find(cache_key);
-            if (it != impl_->dht_put_cache.end() && it->second.seq == seq) {
-                return it->second.num_success;
-            }
-        }
-        impl_->session->wait_for_alert(lt::milliseconds(50));
-    }
-    return 0;
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    impl_->wait_until_locked(lock, deadline, [&]() { return waiter->done; });
+    return waiter->done ? waiter->num_success : 0;
 }
 
 DhtMutableItem BridgeSession::dht_get_mutable_bep44(rust::Slice<const uint8_t> public_key,
@@ -1301,57 +1463,39 @@ DhtMutableItem BridgeSession::dht_get_mutable_bep44(rust::Slice<const uint8_t> p
     }
     std::string salt_str(salt);
     std::string cache_key = mutable_cache_key(pk, salt_str);
+    auto waiter = std::make_shared<DhtMutableWaiter>();
 
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->dht_mutable_cache.erase(cache_key);
+        impl_->dht_mutable_waiters[cache_key].push_back(waiter);
     }
+    auto cleanup = make_scope_exit([&]() {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        erase_waiter_from_map(impl_->dht_mutable_waiters, cache_key, waiter);
+    });
 
     impl_->session->dht_get_item(pk, salt_str);
 
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
-        {
-            std::lock_guard<std::mutex> lock(impl_->mutex);
-            impl_->drain_alerts_locked();
-            auto it = impl_->dht_mutable_cache.find(cache_key);
-            if (it != impl_->dht_mutable_cache.end() && it->second.authoritative) {
-                DhtMutableItem out{};
-                out.found = it->second.found;
-                out.authoritative = it->second.authoritative;
-                out.seq = it->second.seq;
-                out.salt = rust::String::lossy(it->second.salt);
-                for (char c : it->second.key) {
-                    out.public_key.push_back(static_cast<uint8_t>(c));
-                }
-                for (char c : it->second.signature) {
-                    out.signature.push_back(static_cast<uint8_t>(c));
-                }
-                for (uint8_t b : it->second.bencoded_value) {
-                    out.bencoded_value.push_back(b);
-                }
-                return out;
-            }
-        }
-        impl_->session->wait_for_alert(lt::milliseconds(50));
-    }
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    impl_->wait_until_locked(
+        lock,
+        deadline,
+        [&]() { return waiter->has_value && waiter->best.authoritative; });
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->drain_alerts_locked();
-    auto it = impl_->dht_mutable_cache.find(cache_key);
     DhtMutableItem out{};
-    if (it != impl_->dht_mutable_cache.end() && it->second.found) {
+    if (waiter->has_value && waiter->best.found) {
         out.found = true;
-        out.authoritative = it->second.authoritative;
-        out.seq = it->second.seq;
-        out.salt = rust::String::lossy(it->second.salt);
-        for (char c : it->second.key) {
+        out.authoritative = waiter->best.authoritative;
+        out.seq = waiter->best.seq;
+        out.salt = rust::String::lossy(waiter->best.salt);
+        for (char c : waiter->best.key) {
             out.public_key.push_back(static_cast<uint8_t>(c));
         }
-        for (char c : it->second.signature) {
+        for (char c : waiter->best.signature) {
             out.signature.push_back(static_cast<uint8_t>(c));
         }
-        for (uint8_t b : it->second.bencoded_value) {
+        for (uint8_t b : waiter->best.bencoded_value) {
             out.bencoded_value.push_back(b);
         }
     }

@@ -427,7 +427,7 @@ fn tokenize_xml(fragment: &str) -> Vec<XmlTok> {
 fn parse_fb2_blocks(fragment: &str, id_to_sha: &HashMap<String, String>) -> Vec<Block> {
     let tokens = tokenize_xml(fragment);
     let mut pos = 0usize;
-    parse_fb2_block_stream(&tokens, &mut pos, None, id_to_sha)
+    parse_fb2_block_stream(&tokens, &mut pos, None, id_to_sha, 0)
 }
 
 fn parse_fb2_block_stream(
@@ -435,11 +435,18 @@ fn parse_fb2_block_stream(
     pos: &mut usize,
     stop_tag: Option<&str>,
     id_to_sha: &HashMap<String, String>,
+    depth: usize,
 ) -> Vec<Block> {
     let mut blocks = Vec::new();
+    let mut skipped_stop_depth = 0usize;
     while *pos < tokens.len() {
         match &tokens[*pos] {
             XmlTok::Close { name } if stop_tag == Some(name.as_str()) => {
+                if skipped_stop_depth > 0 {
+                    skipped_stop_depth -= 1;
+                    *pos += 1;
+                    continue;
+                }
                 *pos += 1;
                 break;
             }
@@ -451,7 +458,7 @@ fn parse_fb2_block_stream(
                 "title" => {
                     *pos += 1;
                     if !self_closing {
-                        let inlines = collect_fb2_inlines(tokens, pos, "title", id_to_sha);
+                        let inlines = collect_fb2_inlines(tokens, pos, "title", id_to_sha, depth);
                         if !inlines.is_empty() {
                             blocks.push(Block::Heading {
                                 level: 2,
@@ -464,7 +471,8 @@ fn parse_fb2_block_stream(
                 "subtitle" => {
                     *pos += 1;
                     if !self_closing {
-                        let inlines = collect_fb2_inlines(tokens, pos, "subtitle", id_to_sha);
+                        let inlines =
+                            collect_fb2_inlines(tokens, pos, "subtitle", id_to_sha, depth);
                         if !inlines.is_empty() {
                             blocks.push(Block::Heading {
                                 level: 3,
@@ -477,7 +485,7 @@ fn parse_fb2_block_stream(
                 "p" => {
                     *pos += 1;
                     if !self_closing {
-                        let inlines = collect_fb2_inlines(tokens, pos, "p", id_to_sha);
+                        let inlines = collect_fb2_inlines(tokens, pos, "p", id_to_sha, depth);
                         if !inlines.is_empty() {
                             if inlines.len() == 1 {
                                 if let Inline::InlineImage { asset_sha256, alt } = &inlines[0] {
@@ -500,7 +508,8 @@ fn parse_fb2_block_stream(
                 "text-author" => {
                     *pos += 1;
                     if !self_closing {
-                        let inlines = collect_fb2_inlines(tokens, pos, "text-author", id_to_sha);
+                        let inlines =
+                            collect_fb2_inlines(tokens, pos, "text-author", id_to_sha, depth);
                         if !inlines.is_empty() {
                             blocks.push(Block::Paragraph {
                                 c: vec![Inline::Emphasis { c: inlines }],
@@ -513,8 +522,19 @@ fn parse_fb2_block_stream(
                     let close_name = name.clone();
                     *pos += 1;
                     if !self_closing {
-                        let inner =
-                            parse_fb2_block_stream(tokens, pos, Some(&close_name), id_to_sha);
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if stop_tag == Some(close_name.as_str()) {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner = parse_fb2_block_stream(
+                            tokens,
+                            pos,
+                            Some(&close_name),
+                            id_to_sha,
+                            depth + 1,
+                        );
                         if !inner.is_empty() {
                             blocks.push(Block::BlockQuote { blocks: inner });
                         }
@@ -538,7 +558,9 @@ fn parse_fb2_block_stream(
                                 } if on == "title" => {
                                     *pos += 1;
                                     if !sc {
-                                        let t = collect_fb2_inlines(tokens, pos, "title", id_to_sha);
+                                        let t = collect_fb2_inlines(
+                                            tokens, pos, "title", id_to_sha, depth,
+                                        );
                                         if !t.is_empty() {
                                             poem_title = Some(t);
                                         }
@@ -566,7 +588,7 @@ fn parse_fb2_block_stream(
                                                     *pos += 1;
                                                     if !vsc {
                                                         let line = collect_fb2_inlines(
-                                                            tokens, pos, "v", id_to_sha,
+                                                            tokens, pos, "v", id_to_sha, depth,
                                                         );
                                                         if !line.is_empty() {
                                                             lines.push(line);
@@ -588,7 +610,9 @@ fn parse_fb2_block_stream(
                                 } if on == "v" => {
                                     *pos += 1;
                                     if !sc {
-                                        let line = collect_fb2_inlines(tokens, pos, "v", id_to_sha);
+                                        let line = collect_fb2_inlines(
+                                            tokens, pos, "v", id_to_sha, depth,
+                                        );
                                         if !line.is_empty() {
                                             stanzas.push(vec![line]);
                                         }
@@ -643,7 +667,7 @@ fn parse_fb2_block_stream(
                                                     *pos += 1;
                                                     if !csc {
                                                         cells.push(collect_fb2_inlines(
-                                                            tokens, pos, &tag, id_to_sha,
+                                                            tokens, pos, &tag, id_to_sha, depth,
                                                         ));
                                                     }
                                                 }
@@ -706,11 +730,18 @@ fn collect_fb2_inlines(
     pos: &mut usize,
     stop_tag: &str,
     id_to_sha: &HashMap<String, String>,
+    depth: usize,
 ) -> Vec<Inline> {
     let mut out = Vec::new();
+    let mut skipped_stop_depth = 0usize;
     while *pos < tokens.len() {
         match &tokens[*pos] {
             XmlTok::Close { name } if name == stop_tag => {
+                if skipped_stop_depth > 0 {
+                    skipped_stop_depth -= 1;
+                    *pos += 1;
+                    continue;
+                }
                 *pos += 1;
                 break;
             }
@@ -730,7 +761,14 @@ fn collect_fb2_inlines(
                     let tag = name.clone();
                     *pos += 1;
                     if !self_closing {
-                        let inner = collect_fb2_inlines(tokens, pos, &tag, id_to_sha);
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if tag == stop_tag {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner =
+                            collect_fb2_inlines(tokens, pos, &tag, id_to_sha, depth + 1);
                         if !inner.is_empty() {
                             out.push(Inline::Emphasis { c: inner });
                         }
@@ -740,7 +778,14 @@ fn collect_fb2_inlines(
                     let tag = name.clone();
                     *pos += 1;
                     if !self_closing {
-                        let inner = collect_fb2_inlines(tokens, pos, &tag, id_to_sha);
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if tag == stop_tag {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner =
+                            collect_fb2_inlines(tokens, pos, &tag, id_to_sha, depth + 1);
                         if !inner.is_empty() {
                             out.push(Inline::Strong { c: inner });
                         }
@@ -749,7 +794,14 @@ fn collect_fb2_inlines(
                 "code" => {
                     *pos += 1;
                     if !self_closing {
-                        let inner = collect_fb2_inlines(tokens, pos, "code", id_to_sha);
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if stop_tag == "code" {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner =
+                            collect_fb2_inlines(tokens, pos, "code", id_to_sha, depth + 1);
                         let mut txt = String::new();
                         crate::model::append_inlines_plain_text(&inner, &mut txt);
                         if !txt.is_empty() {
@@ -760,7 +812,14 @@ fn collect_fb2_inlines(
                 "sup" => {
                     *pos += 1;
                     if !self_closing {
-                        let inner = collect_fb2_inlines(tokens, pos, "sup", id_to_sha);
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if stop_tag == "sup" {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner =
+                            collect_fb2_inlines(tokens, pos, "sup", id_to_sha, depth + 1);
                         if !inner.is_empty() {
                             out.push(Inline::Superscript { c: inner });
                         }
@@ -769,7 +828,14 @@ fn collect_fb2_inlines(
                 "sub" => {
                     *pos += 1;
                     if !self_closing {
-                        let inner = collect_fb2_inlines(tokens, pos, "sub", id_to_sha);
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if stop_tag == "sub" {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner =
+                            collect_fb2_inlines(tokens, pos, "sub", id_to_sha, depth + 1);
                         if !inner.is_empty() {
                             out.push(Inline::Subscript { c: inner });
                         }
@@ -782,10 +848,16 @@ fn collect_fb2_inlines(
                         .unwrap_or_default();
                     let link_type = extract_attr_ci(attrs, "type").unwrap_or_default();
                     *pos += 1;
+                    if !*self_closing && depth >= super::MAX_AST_NESTING_DEPTH {
+                        if stop_tag == "a" {
+                            skipped_stop_depth += 1;
+                        }
+                        continue;
+                    }
                     let inner = if *self_closing {
                         vec![]
                     } else {
-                        collect_fb2_inlines(tokens, pos, "a", id_to_sha)
+                        collect_fb2_inlines(tokens, pos, "a", id_to_sha, depth + 1)
                     };
                     if link_type.eq_ignore_ascii_case("note") || href.starts_with('#') {
                         let fn_id = href.trim_start_matches('#').to_owned();

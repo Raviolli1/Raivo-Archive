@@ -9,13 +9,13 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,11 @@ use crate::canonical::{
 };
 use crate::error::ReaderCoreError;
 use crate::seeder::CachedBookEntry;
+
+const MAX_WIFI_SYNC_CONNECTIONS: usize = 32;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_HEADERS: usize = 64;
+const HTTP_HEADER_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Live status payload returned to the native UI so users see the exact LAN URL, OPDS URL, and PIN.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +42,66 @@ pub struct WifiSyncStatus {
     pub opds_url: String,
     pub pin: Option<String>,
     pub books_available: usize,
+}
+
+/// Public LAN DTO for `/api/books` omitting host filesystem paths (`file_path`, `v2_torrent_path`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WifiSyncBookDto {
+    file_sha256: String,
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
+    format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    year: Option<i64>,
+    size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    v2_infohash: Option<String>,
+}
+
+impl From<&CachedBookEntry> for WifiSyncBookDto {
+    fn from(b: &CachedBookEntry) -> Self {
+        Self {
+            file_sha256: b.file_sha256.clone(),
+            title: b.title.clone(),
+            author: b.author.clone(),
+            format: b.format.clone(),
+            language: b.language.clone(),
+            year: b.year,
+            size_bytes: b.size_bytes,
+            v2_infohash: b.v2_infohash.clone(),
+        }
+    }
+}
+
+struct ConnPermit(Arc<AtomicUsize>);
+
+impl ConnPermit {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Running local Wi-Fi Sync HTTP/1.1 + OPDS 1.2 server.
@@ -98,18 +163,31 @@ impl WifiSyncServer {
         let stop_bg = Arc::clone(&stop);
         let pin_bg = pin.clone();
         let assets_bg = tier2_assets_dir.map(Arc::new);
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                        let Some(permit) =
+                            ConnPermit::try_acquire(&active_conns, MAX_WIFI_SYNC_CONNECTIONS)
+                        else {
+                            let _ = write_simple_response(
+                                &mut stream,
+                                503,
+                                "Service Unavailable",
+                                "text/plain",
+                                b"Server busy",
+                            );
+                            continue;
+                        };
                         let books_req = Arc::clone(&books_bg);
                         let pin_req = pin_bg.clone();
                         let assets_req = assets_bg.clone();
                         thread::spawn(move || {
+                            let _permit = permit;
                             let _ = handle_http_request(
                                 stream,
                                 &books_req,
@@ -183,30 +261,133 @@ impl Drop for WifiSyncServer {
     }
 }
 
+enum HeadReadError {
+    Empty,
+    Timeout,
+    TooLarge,
+    Malformed,
+    Io(std::io::Error),
+}
+
+fn read_http_request_head(stream: &mut TcpStream) -> Result<Vec<u8>, HeadReadError> {
+    let deadline = Instant::now() + HTTP_HEADER_DEADLINE;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HeadReadError::Timeout);
+        }
+        let _ = stream.set_read_timeout(Some(deadline - now));
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Err(HeadReadError::Empty);
+                }
+                return Err(HeadReadError::Malformed);
+            }
+            Ok(n) => {
+                if buf.len().saturating_add(n) > MAX_HTTP_HEADER_BYTES {
+                    return Err(HeadReadError::TooLarge);
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    buf.truncate(end + 4);
+                    return Ok(buf);
+                }
+                if let Some(end) = buf.windows(2).position(|w| w == b"\n\n") {
+                    buf.truncate(end + 2);
+                    return Ok(buf);
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(HeadReadError::Timeout);
+            }
+            Err(e) => return Err(HeadReadError::Io(e)),
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
+    }
+    diff == 0
+}
+
 fn handle_http_request(
-    stream: TcpStream,
+    mut stream: TcpStream,
     books: &RwLock<HashMap<String, CachedBookEntry>>,
     expected_pin: Option<&str>,
     tier2_assets_dir: Option<&Path>,
 ) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
+    let raw_head = match read_http_request_head(&mut stream) {
+        Ok(b) => b,
+        Err(HeadReadError::Empty) => return Ok(()),
+        Err(HeadReadError::Timeout) => {
+            return write_simple_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                "text/plain",
+                b"Request Timeout",
+            );
+        }
+        Err(HeadReadError::TooLarge) => {
+            return write_simple_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain",
+                b"Request Header Fields Too Large",
+            );
+        }
+        Err(HeadReadError::Malformed) => {
+            return write_simple_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "text/plain",
+                b"Bad Request",
+            );
+        }
+        Err(HeadReadError::Io(e)) => return Err(e),
+    };
+
+    let mut lines = raw_head.lines();
+    let Some(Ok(request_line)) = lines.next() else {
+        return write_simple_response(&mut stream, 400, "Bad Request", "text/plain", b"Bad Request");
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return write_simple_response(reader.get_mut(), 400, "Bad Request", "text/plain", b"Bad Request");
+        return write_simple_response(&mut stream, 400, "Bad Request", "text/plain", b"Bad Request");
     }
     let method = parts[0];
     let target = parts[1];
 
     let mut headers: HashMap<String, String> = HashMap::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+    for line_res in lines {
+        let Ok(line) = line_res else {
+            return write_simple_response(&mut stream, 400, "Bad Request", "text/plain", b"Bad Request");
+        };
+        if line.is_empty() {
             break;
+        }
+        if headers.len() >= MAX_HTTP_HEADERS {
+            return write_simple_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain",
+                b"Too many headers",
+            );
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
@@ -215,7 +396,7 @@ fn handle_http_request(
 
     if method != "GET" && method != "HEAD" {
         return write_simple_response(
-            reader.get_mut(),
+            &mut stream,
             405,
             "Method Not Allowed",
             "text/plain",
@@ -228,27 +409,38 @@ fn handle_http_request(
 
     // Enforce optional 6-digit pairing PIN via ?pin=, X-Sync-Pin, or HTTP Basic Auth password
     if let Some(pin) = expected_pin {
-        let header_pin = headers.get("x-sync-pin").map(String::as_str);
+        let pin_bytes = pin.as_bytes();
+        let query_ok = query_pin
+            .as_deref()
+            .is_some_and(|v| constant_time_eq(v.as_bytes(), pin_bytes));
+        let header_ok = headers
+            .get("x-sync-pin")
+            .is_some_and(|v| constant_time_eq(v.as_bytes(), pin_bytes));
         let basic_ok = headers
             .get("authorization")
             .and_then(|v| v.strip_prefix("Basic "))
             .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
             .and_then(|raw| String::from_utf8(raw).ok())
-            .map(|cred| cred.ends_with(&format!(":{pin}")) || cred == pin)
+            .map(|cred| {
+                let candidate = match cred.split_once(':') {
+                    Some((_, pass)) => pass,
+                    None => cred.as_str(),
+                };
+                constant_time_eq(candidate.as_bytes(), pin_bytes)
+            })
             .unwrap_or(false);
 
-        if query_pin.as_deref() != Some(pin) && header_pin != Some(pin) && !basic_ok {
+        if !query_ok && !header_ok && !basic_ok {
             let body = b"Pairing PIN required. Append ?pin=XXXXXX or use HTTP Basic password = PIN.";
             let resp = format!(
                 "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Library Wi-Fi Sync (PIN)\"\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let s = reader.get_mut();
-            s.write_all(resp.as_bytes())?;
+            stream.write_all(resp.as_bytes())?;
             if method == "GET" {
-                s.write_all(body)?;
+                stream.write_all(body)?;
             }
-            return s.flush();
+            return stream.flush();
         }
     }
 
@@ -265,7 +457,7 @@ fn handle_http_request(
     if path == "/opds" || path == "/opds/" || path == "/opds.xml" {
         let xml = render_opds_feed(&list, &pin_suffix);
         return write_response(
-            reader.get_mut(),
+            &mut stream,
             method == "HEAD",
             200,
             "OK",
@@ -277,7 +469,7 @@ fn handle_http_request(
     if path == "/" || path == "/index.html" {
         let html = render_eink_portal(&list, &pin_suffix);
         return write_response(
-            reader.get_mut(),
+            &mut stream,
             method == "HEAD",
             200,
             "OK",
@@ -287,9 +479,10 @@ fn handle_http_request(
     }
 
     if path == "/api/books" {
-        let json = serde_json::to_vec_pretty(&list).unwrap_or_else(|_| b"[]".to_vec());
+        let dto_list: Vec<WifiSyncBookDto> = list.iter().map(WifiSyncBookDto::from).collect();
+        let json = serde_json::to_vec_pretty(&dto_list).unwrap_or_else(|_| b"[]".to_vec());
         return write_response(
-            reader.get_mut(),
+            &mut stream,
             method == "HEAD",
             200,
             "OK",
@@ -339,7 +532,7 @@ fn handle_http_request(
                                     body.len(),
                                     book.file_sha256
                                 );
-                                let s = reader.get_mut();
+                                let s = &mut stream;
                                 s.write_all(header.as_bytes())?;
                                 if method == "GET" {
                                     s.write_all(&body)?;
@@ -353,7 +546,7 @@ fn handle_http_request(
                                 epub_bytes.len(),
                                 book.file_sha256
                             );
-                            let s = reader.get_mut();
+                            let s = &mut stream;
                             s.write_all(header.as_bytes())?;
                             if method == "GET" {
                                 s.write_all(&epub_bytes)?;
@@ -372,7 +565,7 @@ fn handle_http_request(
                     "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\nContent-Disposition: attachment; filename=\"{safe_name}\"\r\nETag: \"{}\"\r\nConnection: close\r\n\r\n",
                     book.file_sha256
                 );
-                let s = reader.get_mut();
+                let s = &mut stream;
                 s.write_all(header.as_bytes())?;
                 if method == "GET" {
                     std::io::copy(&mut file, s)?;
@@ -380,10 +573,10 @@ fn handle_http_request(
                 return s.flush();
             }
         }
-        return write_simple_response(reader.get_mut(), 404, "Not Found", "text/plain", b"Book not found");
+        return write_simple_response(&mut stream, 404, "Not Found", "text/plain", b"Book not found");
     }
 
-    write_simple_response(reader.get_mut(), 404, "Not Found", "text/plain", b"Not Found")
+    write_simple_response(&mut stream, 404, "Not Found", "text/plain", b"Not Found")
 }
 
 fn is_canonical_rbk_entry(book: &CachedBookEntry) -> bool {
@@ -753,6 +946,77 @@ mod tests {
         assert!(String::from_utf8(html_body)
             .unwrap()
             .contains("On the Origin of Species"));
+
+        server.stop();
+    }
+
+    #[test]
+    fn wifi_sync_redacts_paths_uses_strict_basic_pin_and_caps_headers() {
+        let tmp = tempdir().unwrap();
+        let session = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        let mut cache = RollingCacheManager::open(tmp.path(), 50_000_000, false).unwrap();
+        let epub_bytes = build_minimal_epub_bytes(
+            "Test Book",
+            "Test Author",
+            &[("Ch 1", "<p>Body.</p>")],
+        );
+        let (entry, _) = cache
+            .store_and_promote(
+                &epub_bytes,
+                None,
+                "Test Book".into(),
+                Some("Test Author".into()),
+                "epub".into(),
+                Some("en".into()),
+                Some(2020),
+                "hot-v2".into(),
+                vec![],
+                &session,
+            )
+            .unwrap();
+
+        let server = WifiSyncServer::start("127.0.0.1", 0, true, vec![entry.clone()]).unwrap();
+        let st = server.status();
+        let pin = st.pin.clone().unwrap();
+
+        // /api/books omits absolute host filesystem paths
+        let (code, body) = http_get(&st.bind_addr, &format!("/api/books?pin={pin}"));
+        assert_eq!(code, 200);
+        let json_str = String::from_utf8(body).unwrap();
+        assert!(!json_str.contains("file_path"), "file_path leaked: {json_str}");
+        assert!(!json_str.contains("v2_torrent_path"), "v2_torrent_path leaked: {json_str}");
+        assert!(json_str.contains(&entry.file_sha256));
+
+        // Basic auth checks exact password after first ':', not ends_with(":{pin}")
+        let send_auth = |cred: &str| -> u16 {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+            let mut s = TcpStream::connect(&st.bind_addr).unwrap();
+            let req = format!(
+                "GET /api/books HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {b64}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            s.read_to_string(&mut raw).unwrap();
+            raw.lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(send_auth(&format!("user:{pin}")), 200);
+        assert_eq!(send_auth(&format!("user:prefix:{pin}")), 401);
+        assert_eq!(send_auth(&format!("prefix{pin}")), 401);
+
+        // Oversized header returns 431
+        let mut big = TcpStream::connect(&st.bind_addr).unwrap();
+        let req = format!("GET / HTTP/1.1\r\nX-Pad: {}", "A".repeat(MAX_HTTP_HEADER_BYTES + 64));
+        let _ = big.write_all(req.as_bytes());
+        let mut big_resp = String::new();
+        let _ = big.read_to_string(&mut big_resp);
+        assert!(big_resp.starts_with("HTTP/1.1 431 "), "got: {big_resp:?}");
 
         server.stop();
     }

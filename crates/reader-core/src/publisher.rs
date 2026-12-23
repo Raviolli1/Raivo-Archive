@@ -2925,7 +2925,7 @@ fn normalize_isbn_str(raw: &str) -> Option<String> {
         return Some(cleaned);
     }
     // Convert ISBN-10 -> ISBN-13 cleanly
-    if cleaned.len() == 10 && cleaned[..9].bytes().all(|b| b.is_ascii_digit()) {
+    if cleaned.is_ascii() && cleaned.len() == 10 && cleaned.as_bytes()[..9].iter().all(|b| b.is_ascii_digit()) {
         let prefix = format!("978{}", &cleaned[..9]);
         let mut sum = 0u32;
         for (i, b) in prefix.bytes().enumerate() {
@@ -3214,7 +3214,7 @@ fn render_curator_site_html(
                 escape_html(&url),
                 escape_html(&rel),
                 escape_html(&format_bytes_human(pin.byte_len)),
-                escape_html(&pin.artifact_sha256[..pin.artifact_sha256.len().min(12)]),
+                escape_html(&pin.artifact_sha256.chars().take(12).collect::<String>()),
             ));
         }
         rpk_endpoints_li = format!("{pack_links}{codec_links}");
@@ -3763,5 +3763,19 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|w| w.contains("Skipped unsafe Calibre path")));
+    }
+
+    #[test]
+    fn normalize_isbn_str_handles_multibyte_utf8() {
+        assert_eq!(normalize_isbn_str("12345678ā"), None);
+        assert_eq!(normalize_isbn_str("Āāēīūčģķļņšž"), None);
+        assert_eq!(
+            normalize_isbn_str("0-306-40615-2"),
+            Some("9780306406157".to_owned())
+        );
+        assert_eq!(
+            normalize_isbn_str("978-0-306-40615-7"),
+            Some("9780306406157".to_owned())
+        );
     }
 }

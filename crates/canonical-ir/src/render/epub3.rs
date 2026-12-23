@@ -104,7 +104,7 @@ pub fn render_epub3_bytes(
                 ));
                 continue;
             }
-            render_block_xhtml(block, &asset_files, &mut fn_refs, &mut body);
+            render_block_xhtml(block, &asset_files, &mut fn_refs, &mut body, 0);
         }
 
         // Emit chapter-referenced footnotes as semantic EPUB 3 `<aside epub:type="footnote">`
@@ -116,7 +116,7 @@ pub fn render_epub3_bytes(
                     escape_xml(fn_id)
                 ));
                 for nb in note_blocks {
-                    render_block_xhtml(nb, &asset_files, &mut dummy, &mut body);
+                    render_block_xhtml(nb, &asset_files, &mut dummy, &mut body, 0);
                 }
                 body.push_str("</aside>\n");
             }
@@ -271,12 +271,18 @@ pub fn render_epub3_bytes(
     Ok(zip.finish())
 }
 
+const MAX_EPUB_RENDER_DEPTH: usize = 64;
+
 fn render_block_xhtml(
     block: &Block,
     assets: &BTreeMap<String, EpubAssetFile>,
     fn_refs: &mut BTreeSet<String>,
     out: &mut String,
+    depth: usize,
 ) {
+    if depth >= MAX_EPUB_RENDER_DEPTH {
+        return;
+    }
     match block {
         Block::Heading { level, id, c } => {
             let lvl = (*level).clamp(1, 6);
@@ -285,7 +291,7 @@ fn render_block_xhtml(
             } else {
                 out.push_str(&format!("<h{lvl}>"));
             }
-            render_inlines_xhtml(c, assets, fn_refs, out);
+            render_inlines_xhtml(c, assets, fn_refs, out, depth + 1);
             out.push_str(&format!("</h{lvl}>\n"));
         }
         Block::Paragraph { c, align } => {
@@ -295,13 +301,13 @@ fn render_block_xhtml(
                 Some(TextAlign::Justify) => out.push_str("<p class=\"rbook-align-justify\">"),
                 Some(TextAlign::Start) | None => out.push_str("<p>"),
             }
-            render_inlines_xhtml(c, assets, fn_refs, out);
+            render_inlines_xhtml(c, assets, fn_refs, out, depth + 1);
             out.push_str("</p>\n");
         }
         Block::BlockQuote { blocks } => {
             out.push_str("<blockquote>\n");
             for b in blocks {
-                render_block_xhtml(b, assets, fn_refs, out);
+                render_block_xhtml(b, assets, fn_refs, out, depth + 1);
             }
             out.push_str("</blockquote>\n");
         }
@@ -309,14 +315,14 @@ fn render_block_xhtml(
             out.push_str("<div class=\"rbook-poem\">\n");
             if let Some(t) = title {
                 out.push_str("<h4 class=\"rbook-poem-title\">");
-                render_inlines_xhtml(t, assets, fn_refs, out);
+                render_inlines_xhtml(t, assets, fn_refs, out, depth + 1);
                 out.push_str("</h4>\n");
             }
             for stanza in stanzas {
                 out.push_str("<div class=\"rbook-stanza\">\n");
                 for line in stanza {
                     out.push_str("<p class=\"rbook-verse\">");
-                    render_inlines_xhtml(line, assets, fn_refs, out);
+                    render_inlines_xhtml(line, assets, fn_refs, out, depth + 1);
                     out.push_str("</p>\n");
                 }
                 out.push_str("</div>\n");
@@ -361,7 +367,7 @@ fn render_block_xhtml(
             out.push_str("<table class=\"rbook-table\">\n");
             if let Some(cap) = caption {
                 out.push_str("<caption>");
-                render_inlines_xhtml(cap, assets, fn_refs, out);
+                render_inlines_xhtml(cap, assets, fn_refs, out, depth + 1);
                 out.push_str("</caption>\n");
             }
             if !headers.is_empty() {
@@ -370,7 +376,7 @@ fn render_block_xhtml(
                     out.push_str("<tr>");
                     for cell in row {
                         out.push_str("<th>");
-                        render_inlines_xhtml(cell, assets, fn_refs, out);
+                        render_inlines_xhtml(cell, assets, fn_refs, out, depth + 1);
                         out.push_str("</th>");
                     }
                     out.push_str("</tr>\n");
@@ -383,7 +389,7 @@ fn render_block_xhtml(
                     out.push_str("<tr>");
                     for cell in row {
                         out.push_str("<td>");
-                        render_inlines_xhtml(cell, assets, fn_refs, out);
+                        render_inlines_xhtml(cell, assets, fn_refs, out, depth + 1);
                         out.push_str("</td>");
                     }
                     out.push_str("</tr>\n");
@@ -409,7 +415,7 @@ fn render_block_xhtml(
             for item_blocks in items {
                 out.push_str("<li>");
                 for b in item_blocks {
-                    render_block_xhtml(b, assets, fn_refs, out);
+                    render_block_xhtml(b, assets, fn_refs, out, depth + 1);
                 }
                 out.push_str("</li>\n");
             }
@@ -436,7 +442,7 @@ fn render_block_xhtml(
             }
             if let Some(cap) = caption {
                 out.push_str("<figcaption>");
-                render_inlines_xhtml(cap, assets, fn_refs, out);
+                render_inlines_xhtml(cap, assets, fn_refs, out, depth + 1);
                 out.push_str("</figcaption>");
             }
             out.push_str("</figure>\n");
@@ -456,18 +462,22 @@ fn render_inlines_xhtml(
     assets: &BTreeMap<String, EpubAssetFile>,
     fn_refs: &mut BTreeSet<String>,
     out: &mut String,
+    depth: usize,
 ) {
+    if depth >= MAX_EPUB_RENDER_DEPTH {
+        return;
+    }
     for inline in inlines {
         match inline {
             Inline::Text { v } => out.push_str(&escape_xml(v)),
             Inline::Emphasis { c } => {
                 out.push_str("<em>");
-                render_inlines_xhtml(c, assets, fn_refs, out);
+                render_inlines_xhtml(c, assets, fn_refs, out, depth + 1);
                 out.push_str("</em>");
             }
             Inline::Strong { c } => {
                 out.push_str("<strong>");
-                render_inlines_xhtml(c, assets, fn_refs, out);
+                render_inlines_xhtml(c, assets, fn_refs, out, depth + 1);
                 out.push_str("</strong>");
             }
             Inline::Code { v } => {
@@ -477,12 +487,12 @@ fn render_inlines_xhtml(
             }
             Inline::Superscript { c } => {
                 out.push_str("<sup>");
-                render_inlines_xhtml(c, assets, fn_refs, out);
+                render_inlines_xhtml(c, assets, fn_refs, out, depth + 1);
                 out.push_str("</sup>");
             }
             Inline::Subscript { c } => {
                 out.push_str("<sub>");
-                render_inlines_xhtml(c, assets, fn_refs, out);
+                render_inlines_xhtml(c, assets, fn_refs, out, depth + 1);
                 out.push_str("</sub>");
             }
             Inline::MathInline { source, .. } => {
@@ -501,10 +511,10 @@ fn render_inlines_xhtml(
             Inline::Link { href, c } => {
                 if let Some(safe) = sanitize_href(href) {
                     out.push_str(&format!("<a href=\"{}\">", escape_xml(safe)));
-                    render_inlines_xhtml(c, assets, fn_refs, out);
+                    render_inlines_xhtml(c, assets, fn_refs, out, depth + 1);
                     out.push_str("</a>");
                 } else {
-                    render_inlines_xhtml(c, assets, fn_refs, out);
+                    render_inlines_xhtml(c, assets, fn_refs, out, depth + 1);
                 }
             }
             Inline::InlineImage { asset_sha256, alt } => {

@@ -307,3 +307,114 @@ fn markdown_currency_guard_preserves_dollars_and_parses_real_math() {
     let plain = ingested.book.extract_plain_text();
     assert!(plain.contains("$100 or $200"), "currency prose corrupted: {plain}");
 }
+
+fn assert_survives_rbook_and_render(book: &canonical_ir::CanonicalBook) {
+    let rbk = canonical_ir::encode_rbook(book).unwrap();
+    let decoded = canonical_ir::decode_rbook(&rbk).unwrap();
+    let assets = std::collections::HashMap::new();
+    let html = canonical_ir::render_book_html_chapters(
+        &decoded,
+        &assets,
+        &canonical_ir::HtmlRenderOptions::default(),
+    );
+    assert!(!html.is_empty());
+    let epub3 = canonical_ir::render_epub3_bytes(&decoded, &assets).unwrap();
+    assert!(!epub3.is_empty());
+}
+
+#[test]
+fn deeply_nested_markdown_blocks_and_inlines_do_not_overflow() {
+    let md_quotes = format!("{}deep quote survives", "> ".repeat(5000));
+    let ingested_q = ingest_text_bytes(md_quotes.as_bytes(), "md", "Deep Quotes").unwrap();
+    let plain_q = ingested_q.book.extract_plain_text();
+    assert!(plain_q.contains("deep quote survives"), "got: {plain_q}");
+    assert_survives_rbook_and_render(&ingested_q.book);
+
+    let md_strong = format!("{}core{}", "**".repeat(2500), "**".repeat(2500));
+    let ingested_s = ingest_text_bytes(md_strong.as_bytes(), "md", "Deep Strong").unwrap();
+    assert!(ingested_s.book.extract_plain_text().contains("core"));
+    assert_survives_rbook_and_render(&ingested_s.book);
+
+    let md_em = format!("{}core{}", "*".repeat(2500), "*".repeat(2500));
+    let ingested_e = ingest_text_bytes(md_em.as_bytes(), "md", "Deep Em").unwrap();
+    assert!(ingested_e.book.extract_plain_text().contains("core"));
+    assert_survives_rbook_and_render(&ingested_e.book);
+
+    let md_links = format!(
+        "{}core{}",
+        "[".repeat(2500),
+        "](https://example.org)".repeat(2500)
+    );
+    let ingested_l = ingest_text_bytes(md_links.as_bytes(), "md", "Deep Links").unwrap();
+    assert!(ingested_l.book.extract_plain_text().contains("core"));
+    assert_survives_rbook_and_render(&ingested_l.book);
+}
+
+#[test]
+fn deeply_nested_epub_blocks_and_inlines_do_not_overflow() {
+    let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let opf = br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Deep EPUB</dc:title><dc:language>en</dc:language>
+  </metadata>
+  <manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#;
+    let ch1 = format!(
+        "<html><body>{}<p>{}EPUB deep text{}</p>{}</body></html>",
+        "<blockquote>".repeat(5000),
+        "<em>".repeat(5000),
+        "</em>".repeat(5000),
+        "</blockquote>".repeat(5000)
+    );
+    let epub = build_stored_zip(&[
+        ("META-INF/container.xml", container),
+        ("OEBPS/content.opf", opf),
+        ("OEBPS/ch1.xhtml", ch1.as_bytes()),
+    ]);
+
+    let ingested = ingest_epub_bytes(&epub, "Deep EPUB").unwrap();
+    let plain = ingested.book.extract_plain_text();
+    assert!(plain.contains("EPUB deep text"), "got: {plain}");
+    assert_survives_rbook_and_render(&ingested.book);
+}
+
+#[test]
+fn deeply_nested_fb2_blocks_and_inlines_do_not_overflow() {
+    let fb2 = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description><title-info><book-title>Deep FB2</book-title><lang>en</lang></title-info></description>
+  <body><section>{}<p>{}FB2 deep text{}</p>{}</section></body>
+</FictionBook>"#,
+        "<cite>".repeat(5000),
+        "<emphasis>".repeat(5000),
+        "</emphasis>".repeat(5000),
+        "</cite>".repeat(5000)
+    );
+
+    let ingested = canonical_ir::ingest_fb2_bytes(fb2.as_bytes(), "Deep FB2").unwrap();
+    let plain = ingested.book.extract_plain_text();
+    assert!(plain.contains("FB2 deep text"), "got: {plain}");
+    assert_survives_rbook_and_render(&ingested.book);
+}
+
+#[test]
+fn deeply_nested_pdf_pages_tree_does_not_overflow() {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    push_pdf_obj(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    // Linear 5,000-node /Pages chain terminating at a single leaf /Page (object 5002).
+    for id in 2u32..5002u32 {
+        let dict = format!("<< /Type /Pages /Kids [{} 0 R] /Count 1 >>", id + 1);
+        push_pdf_obj(&mut pdf, id, dict.as_bytes());
+    }
+    push_pdf_obj(&mut pdf, 5002, b"<< /Type /Page /Parent 5001 0 R >>");
+    pdf.extend_from_slice(b"trailer << /Root 1 0 R >>\n%%EOF\n");
+
+    let ingested = ingest_pdf_bytes(&pdf, "Deep PDF Pages").unwrap();
+    assert!(!ingested.book.chapters.is_empty());
+}

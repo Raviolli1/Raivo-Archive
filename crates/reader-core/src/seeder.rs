@@ -350,7 +350,8 @@ impl RollingCacheManager {
                     Some(n) => n.to_owned(),
                     None => continue,
                 };
-                let target_dir = self.cache_dir.join(&sha[..2]).join(&sha);
+                let shard_prefix: String = sha.chars().take(2).collect();
+                let target_dir = self.cache_dir.join(shard_prefix).join(&sha);
                 let target_path = target_dir.join(&file_name);
                 if entry.file_path == target_path {
                     continue;
@@ -411,6 +412,27 @@ impl RollingCacheManager {
         let evicted = self.enforce_rolling_budget(session)?;
         self.save_index()?;
         Ok(evicted)
+    }
+
+    /// Detaches every active background-seeding handle from `session` and clears `seed_handles`.
+    /// Must be invoked against the outgoing `LibtorrentSession` whenever the engine swaps sessions
+    /// so stale handle IDs are never passed to the new session and `restore_background_seeds`
+    /// re-attaches all local books cleanly.
+    pub fn detach_all_seeds(&mut self, session: &LibtorrentSession) {
+        for (sha, hid) in self.seed_handles.drain() {
+            let _ = session.remove_torrent(hid, false);
+            if let Some(book) = self.books.get_mut(&sha) {
+                book.seeding_active = false;
+            }
+        }
+        for book in self.books.values_mut() {
+            book.seeding_active = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_handle_for(&self, sha: &str) -> Option<i64> {
+        self.seed_handles.get(sha).copied()
     }
 
     /// Re-attaches all locally cached books with v2 `.torrent` files into the live `LibtorrentSession`.

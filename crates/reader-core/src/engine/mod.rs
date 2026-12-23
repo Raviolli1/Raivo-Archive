@@ -304,7 +304,7 @@ pub struct SwarmTelemetrySnapshot {
 pub(super) struct DownloadControl {
     pub(super) paused: AtomicBool,
     pub(super) cancelled: AtomicBool,
-    active_handle_id: Mutex<Option<i64>>,
+    active_handle: Mutex<Option<(Arc<LibtorrentSession>, i64)>>,
     last_active_state: Mutex<DownloadState>,
 }
 
@@ -313,7 +313,7 @@ impl DownloadControl {
         Self {
             paused: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
-            active_handle_id: Mutex::new(None),
+            active_handle: Mutex::new(None),
             last_active_state: Mutex::new(DownloadState::Queued),
         }
     }
@@ -326,12 +326,16 @@ impl DownloadControl {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    pub(super) fn set_active_handle(&self, handle_id: Option<i64>) {
-        *lock_unpoisoned(&self.active_handle_id) = handle_id;
+    pub(super) fn set_active_handle(&self, handle: Option<(Arc<LibtorrentSession>, i64)>) {
+        *lock_unpoisoned(&self.active_handle) = handle;
     }
 
-    pub(super) fn active_handle(&self) -> Option<i64> {
-        *lock_unpoisoned(&self.active_handle_id)
+    pub(super) fn active_handle(&self) -> Option<(Arc<LibtorrentSession>, i64)> {
+        lock_unpoisoned(&self.active_handle).clone()
+    }
+
+    pub(super) fn take_active_handle(&self) -> Option<(Arc<LibtorrentSession>, i64)> {
+        lock_unpoisoned(&self.active_handle).take()
     }
 
     pub(super) fn set_last_active_state(&self, state: DownloadState) {
@@ -495,7 +499,7 @@ impl ReaderEngine {
     }
 
     pub fn status_snapshot(&self) -> AppStatusSnapshot {
-        let settings = lock_unpoisoned(&self.settings).clone();
+        let settings = lock_unpoisoned(&self.settings).redacted_for_ui();
         let session = Arc::clone(&lock_unpoisoned(&self.session));
         let (cache_summary, effective_books_dir) = {
             let mut c = lock_unpoisoned(&self.cache);
@@ -563,6 +567,49 @@ impl ReaderEngine {
 
         let (privacy_changed, need_session_rebuild, books_dir_changed) = {
             let settings_guard = lock_unpoisoned(&self.settings);
+            if let PrivacyTransport::Socks5 {
+                host,
+                port,
+                username,
+                password,
+                ..
+            } = &mut new_settings.privacy_transport
+            {
+                let norm_user = username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                *username = norm_user;
+                match password {
+                    Some(p) if p.is_empty() => {
+                        // Explicit clear sentinel from UI/API.
+                        *password = None;
+                    }
+                    Some(_) => {}
+                    None => {
+                        if let PrivacyTransport::Socks5 {
+                            host: old_host,
+                            port: old_port,
+                            username: old_user,
+                            password: old_pass,
+                            ..
+                        } = &settings_guard.privacy_transport
+                        {
+                            let old_user_norm = old_user
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if old_host.trim().eq_ignore_ascii_case(host.trim())
+                                && *old_port == *port
+                                && old_user_norm == username.as_deref()
+                            {
+                                *password = old_pass.clone();
+                            }
+                        }
+                    }
+                }
+            }
             let privacy_changed = settings_guard.privacy_transport != new_settings.privacy_transport;
             let need_session_rebuild = settings_guard.upload_rate_limit_kbps
                 != new_settings.upload_rate_limit_kbps
@@ -572,35 +619,58 @@ impl ReaderEngine {
             (privacy_changed, need_session_rebuild, books_dir_changed)
         };
 
+        let fresh_session = if need_session_rebuild {
+            let cfg = build_session_config(&new_settings, self.loopback_mode);
+            Some(Arc::new(LibtorrentSession::new(&cfg)?))
+        } else {
+            None
+        };
+
+        let mut prev_books_dir = None;
         if books_dir_changed {
             let session = Arc::clone(&lock_unpoisoned(&self.session));
-            lock_unpoisoned(&self.cache)
-                .set_books_dir(&target_books_dir, false, &session)?;
+            let mut cache = lock_unpoisoned(&self.cache);
+            prev_books_dir = Some(cache.books_dir().to_path_buf());
+            cache.set_books_dir(&target_books_dir, false, &session)?;
         }
 
-        {
+        let save_res = {
             let mut settings_guard = lock_unpoisoned(&self.settings);
-            new_settings.save_atomic(&self.settings_path)?;
-            *settings_guard = new_settings.clone();
+            new_settings.save_atomic(&self.settings_path).map(|()| {
+                *settings_guard = new_settings.clone();
+            })
+        };
+        if let Err(err) = save_res {
+            if let Some(prev) = prev_books_dir {
+                let session = Arc::clone(&lock_unpoisoned(&self.session));
+                let _ = lock_unpoisoned(&self.cache).set_books_dir(&prev, false, &session);
+            }
+            return Err(err);
         }
 
         if privacy_changed {
             lock_unpoisoned(&self.shard_cache).clear();
         }
 
-        if need_session_rebuild {
-            let cfg = build_session_config(&new_settings, self.loopback_mode);
-            let fresh_session = Arc::new(LibtorrentSession::new(&cfg)?);
-            let mut s_guard = lock_unpoisoned(&self.session);
-            *s_guard = Arc::clone(&fresh_session);
-            drop(s_guard);
-            let mut c_guard = lock_unpoisoned(&self.cache);
-            c_guard.set_policy(
-                new_settings.rolling_cache_budget_bytes,
-                new_settings.background_seeding_enabled,
-                &fresh_session,
-            )?;
-            c_guard.restore_background_seeds(&fresh_session);
+        if let Some(fresh_session) = fresh_session {
+            // Consistent lock ordering across engine: `self.session` -> `self.cache`.
+            // Swapping the session and migrating seed handles together ensures no caller
+            // observes `fresh_session` paired with stale handle IDs from `old_session`.
+            let old_session = {
+                let mut s_guard = lock_unpoisoned(&self.session);
+                let old_session = std::mem::replace(&mut *s_guard, Arc::clone(&fresh_session));
+                let mut c_guard = lock_unpoisoned(&self.cache);
+                c_guard.detach_all_seeds(&old_session);
+                c_guard.set_policy(
+                    new_settings.rolling_cache_budget_bytes,
+                    new_settings.background_seeding_enabled,
+                    &fresh_session,
+                )?;
+                old_session
+            };
+            if privacy_changed {
+                old_session.pause();
+            }
         } else {
             let session = Arc::clone(&lock_unpoisoned(&self.session));
             lock_unpoisoned(&self.cache).set_policy(
@@ -719,11 +789,15 @@ impl ReaderEngine {
     /// Returns `Ok(Some(proxy_addr))` for SOCKS5/Tor, `Ok(None)` for Clearnet/WireGuard,
     /// or `Err` (fail-closed) when `I2pSam` is active and clearnet HTTP/HTTPS is prohibited.
     fn resolve_http_proxy_policy(&self) -> Result<Option<String>, ReaderCoreError> {
-        match &lock_unpoisoned(&self.settings).privacy_transport {
+        let transport = &lock_unpoisoned(&self.settings).privacy_transport;
+        match transport {
             PrivacyTransport::Clearnet { .. } | PrivacyTransport::WireGuardInterface { .. } => {
                 Ok(None)
             }
-            PrivacyTransport::Socks5 { host, port, .. } => Ok(Some(format!("{host}:{port}"))),
+            PrivacyTransport::Socks5 { .. } => transport
+                .socks5h_proxy_url()
+                .map(Some)
+                .ok_or_else(|| ReaderCoreError::DownloadFailed("SOCKS5 proxy host cannot be empty".into())),
             PrivacyTransport::I2pSam { .. } => Err(ReaderCoreError::DownloadFailed(
                 "clearnet HTTP/HTTPS requests are disabled while I2P SAM privacy isolation is active"
                     .into(),

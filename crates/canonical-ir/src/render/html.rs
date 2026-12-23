@@ -185,6 +185,8 @@ pub fn render_standalone_html(
     out
 }
 
+const MAX_HTML_RENDER_DEPTH: usize = 64;
+
 fn render_single_chapter(
     book: &CanonicalBook,
     index: usize,
@@ -199,7 +201,7 @@ fn render_single_chapter(
     for block in &chapter.blocks {
         append_block_plain_text(block, &mut plain);
         plain.push('\n');
-        render_block_html(block, assets, opts, &mut referenced_footnotes, &mut html);
+        render_block_html(block, assets, opts, &mut referenced_footnotes, &mut html, 0);
     }
 
     // Append chapter-local footnotes if any references resolve in `book.footnotes`
@@ -213,7 +215,7 @@ fn render_single_chapter(
         for (id, note_blocks) in resolved_notes {
             html.push_str(&format!("<li id=\"fn-{}\">", escape_xml(id)));
             for nb in note_blocks {
-                render_block_html(nb, assets, opts, &mut dummy, &mut html);
+                render_block_html(nb, assets, opts, &mut dummy, &mut html, 0);
             }
             html.push_str("</li>\n");
         }
@@ -235,7 +237,11 @@ fn render_block_html(
     opts: &HtmlRenderOptions,
     fn_refs: &mut BTreeSet<String>,
     out: &mut String,
+    depth: usize,
 ) {
+    if depth >= MAX_HTML_RENDER_DEPTH {
+        return;
+    }
     match block {
         Block::Heading { level, id, c } => {
             let lvl = (*level).clamp(1, 6);
@@ -244,7 +250,7 @@ fn render_block_html(
             } else {
                 out.push_str(&format!("<h{lvl}>"));
             }
-            render_inlines_html(c, assets, opts, fn_refs, out);
+            render_inlines_html(c, assets, opts, fn_refs, out, depth + 1);
             out.push_str(&format!("</h{lvl}>\n"));
         }
         Block::Paragraph { c, align } => {
@@ -254,13 +260,13 @@ fn render_block_html(
                 Some(TextAlign::Justify) => out.push_str("<p class=\"rbook-align-justify\">"),
                 Some(TextAlign::Start) | None => out.push_str("<p>"),
             }
-            render_inlines_html(c, assets, opts, fn_refs, out);
+            render_inlines_html(c, assets, opts, fn_refs, out, depth + 1);
             out.push_str("</p>\n");
         }
         Block::BlockQuote { blocks } => {
             out.push_str("<blockquote>\n");
             for b in blocks {
-                render_block_html(b, assets, opts, fn_refs, out);
+                render_block_html(b, assets, opts, fn_refs, out, depth + 1);
             }
             out.push_str("</blockquote>\n");
         }
@@ -268,14 +274,14 @@ fn render_block_html(
             out.push_str("<div class=\"rbook-poem\">\n");
             if let Some(t) = title {
                 out.push_str("<h4 class=\"rbook-poem-title\">");
-                render_inlines_html(t, assets, opts, fn_refs, out);
+                render_inlines_html(t, assets, opts, fn_refs, out, depth + 1);
                 out.push_str("</h4>\n");
             }
             for stanza in stanzas {
                 out.push_str("<div class=\"rbook-stanza\">\n");
                 for line in stanza {
                     out.push_str("<p class=\"rbook-verse\">");
-                    render_inlines_html(line, assets, opts, fn_refs, out);
+                    render_inlines_html(line, assets, opts, fn_refs, out, depth + 1);
                     out.push_str("</p>\n");
                 }
                 out.push_str("</div>\n");
@@ -319,7 +325,7 @@ fn render_block_html(
             out.push_str("<table class=\"rbook-table\">\n");
             if let Some(cap) = caption {
                 out.push_str("<caption>");
-                render_inlines_html(cap, assets, opts, fn_refs, out);
+                render_inlines_html(cap, assets, opts, fn_refs, out, depth + 1);
                 out.push_str("</caption>\n");
             }
             if !headers.is_empty() {
@@ -328,7 +334,7 @@ fn render_block_html(
                     out.push_str("<tr>");
                     for cell in row {
                         out.push_str("<th>");
-                        render_inlines_html(cell, assets, opts, fn_refs, out);
+                        render_inlines_html(cell, assets, opts, fn_refs, out, depth + 1);
                         out.push_str("</th>");
                     }
                     out.push_str("</tr>\n");
@@ -341,7 +347,7 @@ fn render_block_html(
                     out.push_str("<tr>");
                     for cell in row {
                         out.push_str("<td>");
-                        render_inlines_html(cell, assets, opts, fn_refs, out);
+                        render_inlines_html(cell, assets, opts, fn_refs, out, depth + 1);
                         out.push_str("</td>");
                     }
                     out.push_str("</tr>\n");
@@ -367,7 +373,7 @@ fn render_block_html(
             for item_blocks in items {
                 out.push_str("<li>");
                 for b in item_blocks {
-                    render_block_html(b, assets, opts, fn_refs, out);
+                    render_block_html(b, assets, opts, fn_refs, out, depth + 1);
                 }
                 out.push_str("</li>\n");
             }
@@ -403,7 +409,7 @@ fn render_block_html(
             }
             if let Some(cap) = caption {
                 out.push_str("<figcaption>");
-                render_inlines_html(cap, assets, opts, fn_refs, out);
+                render_inlines_html(cap, assets, opts, fn_refs, out, depth + 1);
                 out.push_str("</figcaption>");
             }
             out.push_str("</figure>\n");
@@ -456,18 +462,22 @@ fn render_inlines_html(
     opts: &HtmlRenderOptions,
     fn_refs: &mut BTreeSet<String>,
     out: &mut String,
+    depth: usize,
 ) {
+    if depth >= MAX_HTML_RENDER_DEPTH {
+        return;
+    }
     for inline in inlines {
         match inline {
             Inline::Text { v } => out.push_str(&escape_xml(v)),
             Inline::Emphasis { c } => {
                 out.push_str("<em>");
-                render_inlines_html(c, assets, opts, fn_refs, out);
+                render_inlines_html(c, assets, opts, fn_refs, out, depth + 1);
                 out.push_str("</em>");
             }
             Inline::Strong { c } => {
                 out.push_str("<strong>");
-                render_inlines_html(c, assets, opts, fn_refs, out);
+                render_inlines_html(c, assets, opts, fn_refs, out, depth + 1);
                 out.push_str("</strong>");
             }
             Inline::Code { v } => {
@@ -477,12 +487,12 @@ fn render_inlines_html(
             }
             Inline::Superscript { c } => {
                 out.push_str("<sup>");
-                render_inlines_html(c, assets, opts, fn_refs, out);
+                render_inlines_html(c, assets, opts, fn_refs, out, depth + 1);
                 out.push_str("</sup>");
             }
             Inline::Subscript { c } => {
                 out.push_str("<sub>");
-                render_inlines_html(c, assets, opts, fn_refs, out);
+                render_inlines_html(c, assets, opts, fn_refs, out, depth + 1);
                 out.push_str("</sub>");
             }
             Inline::MathInline { syntax, source } => {
@@ -505,10 +515,10 @@ fn render_inlines_html(
                         "<a href=\"{}\" rel=\"noopener noreferrer\">",
                         escape_xml(safe)
                     ));
-                    render_inlines_html(c, assets, opts, fn_refs, out);
+                    render_inlines_html(c, assets, opts, fn_refs, out, depth + 1);
                     out.push_str("</a>");
                 } else {
-                    render_inlines_html(c, assets, opts, fn_refs, out);
+                    render_inlines_html(c, assets, opts, fn_refs, out, depth + 1);
                 }
             }
             Inline::InlineImage { asset_sha256, alt } => {

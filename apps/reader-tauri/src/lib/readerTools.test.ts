@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   computeReadingPercent,
@@ -5,6 +8,7 @@ import {
   findBestAnnotationOffset,
   foldSearchText,
   normalizeForSearchWithMap,
+  readerModalInstanceKey,
   searchBookChapters,
 } from './readerTools';
 import type { EpubChapter, ReadingProgress } from './types';
@@ -162,5 +166,38 @@ describe('readerTools computeReadingPercent', () => {
       updated_at: 100,
     };
     expect(computeReadingPercent(legacyProg)).toBe(5);
+  });
+});
+
+describe('readerModalInstanceKey & App.svelte keying guard', () => {
+  it('distinguishes books by sha256, local vs rpk source, and rpk editionId', () => {
+    const kA = readerModalInstanceKey({ file_sha256: 'AAAA' }, null);
+    const kB = readerModalInstanceKey({ file_sha256: 'BBBB' }, null);
+    const kALocalLower = readerModalInstanceKey({ file_sha256: ' aaaa ' }, null);
+    const kARpk1 = readerModalInstanceKey(
+      { file_sha256: 'AAAA' },
+      { rpkPath: '/packs/one.rpk', editionId: 'ed-1' }
+    );
+    const kARpk2 = readerModalInstanceKey(
+      { file_sha256: 'AAAA' },
+      { rpkPath: '/packs/one.rpk', editionId: 'ed-2' }
+    );
+
+    expect(kA).toBe(kALocalLower);
+    expect(kA).not.toBe(kB);
+    expect(kA).not.toBe(kARpk1);
+    expect(kARpk1).not.toBe(kARpk2);
+  });
+
+  it('keeps <ReaderModal> wrapped in {#key readerModalInstanceKey(...)} in App.svelte', () => {
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const appPath = path.resolve(thisDir, '../App.svelte');
+    const source = fs.readFileSync(appPath, 'utf8');
+    expect(source).toMatch(
+      /\{#key\s+readerModalInstanceKey\(\s*openReaderBook\s*,\s*openReaderRpk\s*\)\}\s*<ReaderModal\b/
+    );
+    expect(source).toMatch(
+      /\{#key\s+editingMetaBook\.file_sha256\s*\}\s*<BookMetadataModal\b/
+    );
   });
 });

@@ -158,11 +158,17 @@ pub fn extract_openable_file_path(raw: &str, cwd: Option<&Path>) -> Option<Strin
     {
         return None;
     }
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("raivo://") {
+    if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("raivo://"))
+    {
         return None;
     }
 
-    let candidate: PathBuf = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    let candidate: PathBuf = if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
         let parsed = tauri::Url::parse(trimmed).ok()?;
         parsed.to_file_path().ok()?
     } else {
@@ -210,7 +216,7 @@ where
         if s.is_empty() {
             continue;
         }
-        if s.len() >= 8 && s[..8].eq_ignore_ascii_case("raivo://") {
+        if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("raivo://")) {
             if !deep_links.iter().any(|existing| existing == s) {
                 deep_links.push(s.to_owned());
             }
@@ -260,5 +266,34 @@ pub(crate) fn enqueue_and_emit_open_files(app: &tauri::AppHandle, files: Vec<Str
     if !granted_files.is_empty() {
         let _ = app.emit("raivo-open-files", &granted_files);
         focus_main_window(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_arg_helpers_handle_multibyte_utf8_without_panicking() {
+        for input in [
+            "Āāēīūčģķļņšž",
+            "Lāčplēsis.epub",
+            "русскийязык.pdf",
+            "中文测试日期.rbk",
+            "🔥📚🎉✨🚀",
+        ] {
+            let _ = extract_openable_file_path(input, None);
+        }
+        let (links, files) = collect_launch_items_from_args(
+            [
+                "Āāēīūčģķļņšž",
+                "Lāčplēsis.epub",
+                "🔥📚🎉✨🚀",
+                "RAIVO://subscribe?alias=Test",
+            ],
+            None,
+        );
+        assert_eq!(links, vec!["RAIVO://subscribe?alias=Test".to_owned()]);
+        assert!(files.is_empty());
     }
 }

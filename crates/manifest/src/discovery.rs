@@ -279,11 +279,10 @@ pub fn parse_raivo_uri(raw: &str) -> Result<RaivoLink, ManifestError> {
         .strip_prefix("raivo://")
         .or_else(|| trimmed.strip_prefix("RAIVO://"))
         .or_else(|| {
-            if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("raivo://") {
-                Some(&trimmed[8..])
-            } else {
-                None
-            }
+            trimmed
+                .get(..8)
+                .filter(|p| p.eq_ignore_ascii_case("raivo://"))
+                .map(|_| &trimmed[8..])
         })
         .ok_or_else(|| ManifestError::InvalidManifestField {
             field: "uri",
@@ -745,5 +744,22 @@ mod tests {
         .unwrap();
         srv.join().unwrap();
         assert_eq!(fetched, pack);
+    }
+
+    #[test]
+    fn parse_raivo_uri_handles_multibyte_utf8_without_panicking() {
+        for input in [
+            "Āāēīūčģķļņšž",
+            "Lāčplēsis.epub",
+            "русскийязык",
+            "中文测试日期",
+            "🔥📚🎉✨🚀",
+            "raivoĀ://subscribe?foo=bar",
+        ] {
+            assert!(
+                parse_raivo_uri(input).is_err(),
+                "expected Err (not panic) for {input:?}"
+            );
+        }
     }
 }

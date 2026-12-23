@@ -139,6 +139,8 @@
   let scrollRatio = $state<number>(0);
   let scrollSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let restoredInitialScroll = false;
+  let mounted = true;
+  let loadedBookSha: string | null = null;
 
   const renderedChapterHtml = $derived(
     epub && epub.chapters[chapterIndex]
@@ -377,7 +379,9 @@
     return null;
   }
 
-  async function persistProgress(explicitScroll?: number) {
+  async function persistProgress(explicitScroll?: number, targetShaOverride?: string) {
+    const targetSha = targetShaOverride ?? loadedBookSha;
+    if (!targetSha || loading || error) return;
     try {
       const curScroll = explicitScroll !== undefined ? explicitScroll : scrollRatio;
       const totalChapters = mode === 'reflowable' && epub ? epub.chapters.length : null;
@@ -388,7 +392,7 @@
             ? cbz.page_count
             : null;
       await saveReadingProgress({
-        file_sha256: book.file_sha256,
+        file_sha256: targetSha,
         chapter_index: chapterIndex,
         pdf_page: mode === 'cbz' ? cbzPage : pdfPage,
         scroll_ratio: curScroll,
@@ -598,7 +602,8 @@
   }
 
   async function commitSelectionHighlight(color: HighlightColor, noteText: string) {
-    if (!selectionPopover || savingAnnotation) return;
+    const targetSha = loadedBookSha;
+    if (!mounted || !targetSha || !selectionPopover || savingAnnotation) return;
     const isPdfSel = mode === 'pdf' && selectionPopover.pageNumber != null;
     if (!isPdfSel && !epub) return;
     savingAnnotation = true;
@@ -606,7 +611,7 @@
     try {
       const saved = isPdfSel
         ? await saveBookAnnotation({
-            file_sha256: book.file_sha256,
+            file_sha256: targetSha,
             chapter_index: 0,
             chapter_title: t('modal.reader.page_label', {
               page: selectionPopover.pageNumber ?? pdfPage,
@@ -620,7 +625,7 @@
             pdf_rects: selectionPopover.pdfRects ?? [],
           })
         : await saveBookAnnotation({
-            file_sha256: book.file_sha256,
+            file_sha256: targetSha,
             chapter_index: chapterIndex,
             chapter_title: epub?.chapters[chapterIndex]?.title ?? `Chapter ${chapterIndex + 1}`,
             quote: selectionPopover.quote,
@@ -631,15 +636,18 @@
             page_number: null,
             pdf_rects: [],
           });
-      annotations = await listBookAnnotations(book.file_sha256);
+      const updated = await listBookAnnotations(targetSha);
+      if (!mounted) return;
+      annotations = updated;
       activeAnnotationId = saved.id;
       selectionPopover = null;
       window.getSelection()?.removeAllRanges();
       mediaNotice = t('modal.reader.highlight_saved');
     } catch (err) {
+      if (!mounted) return;
       mediaError = err instanceof Error ? err.message : String(err);
     } finally {
-      savingAnnotation = false;
+      if (mounted) savingAnnotation = false;
     }
   }
 
@@ -650,13 +658,14 @@
   }
 
   async function saveEditedAnnotation(ann: BookAnnotation) {
-    if (savingAnnotation) return;
+    const targetSha = loadedBookSha;
+    if (!mounted || !targetSha || savingAnnotation) return;
     savingAnnotation = true;
     mediaError = null;
     try {
       await saveBookAnnotation({
         id: ann.id,
-        file_sha256: book.file_sha256,
+        file_sha256: targetSha,
         chapter_index: ann.chapter_index,
         chapter_title: ann.chapter_title,
         quote: ann.quote,
@@ -667,25 +676,33 @@
         page_number: ann.page_number ?? null,
         pdf_rects: ann.pdf_rects ?? [],
       });
-      annotations = await listBookAnnotations(book.file_sha256);
+      const updated = await listBookAnnotations(targetSha);
+      if (!mounted) return;
+      annotations = updated;
       editingAnnotationId = null;
       mediaNotice = t('modal.reader.highlight_saved');
     } catch (err) {
+      if (!mounted) return;
       mediaError = err instanceof Error ? err.message : String(err);
     } finally {
-      savingAnnotation = false;
+      if (mounted) savingAnnotation = false;
     }
   }
 
   async function removeAnnotation(annId: string) {
+    const targetSha = loadedBookSha;
+    if (!mounted || !targetSha) return;
     mediaError = null;
     try {
-      await deleteBookAnnotation(book.file_sha256, annId);
-      annotations = await listBookAnnotations(book.file_sha256);
+      await deleteBookAnnotation(targetSha, annId);
+      const updated = await listBookAnnotations(targetSha);
+      if (!mounted) return;
+      annotations = updated;
       if (activeAnnotationId === annId) activeAnnotationId = null;
       if (editingAnnotationId === annId) editingAnnotationId = null;
       mediaNotice = t('modal.reader.highlight_deleted');
     } catch (err) {
+      if (!mounted) return;
       mediaError = err instanceof Error ? err.message : String(err);
     }
   }
@@ -1374,6 +1391,10 @@
   }
 
   onMount(async () => {
+    const targetSha = book.file_sha256;
+    const targetMode = mode;
+    const targetRpk = rpkSource;
+
     window.addEventListener('keydown', handleKeydown);
     ttsController = new ReaderTtsController({
       onState: (snap) => {
@@ -1390,40 +1411,54 @@
     error = null;
     try {
       const [saved, savedAnnotations] = await Promise.all([
-        getReadingProgress(book.file_sha256),
-        listBookAnnotations(book.file_sha256).catch(() => [] as BookAnnotation[]),
+        getReadingProgress(targetSha),
+        listBookAnnotations(targetSha).catch(() => [] as BookAnnotation[]),
       ]);
+      if (!mounted) return;
       annotations = savedAnnotations;
 
-      if (mode === 'pdf') {
-        const b64 = await readPdfBase64(book.file_sha256);
+      if (targetMode === 'pdf') {
+        const b64 = await readPdfBase64(targetSha);
+        if (!mounted) return;
         const binary = atob(b64);
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i++) {
           bytes[i] = binary.charCodeAt(i);
         }
         const pdfjsLib = await getPdfJs();
-        pdfDoc = await pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise;
+        if (!mounted) return;
+        const loadedDoc = await pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise;
+        if (!mounted) {
+          void loadedDoc.destroy();
+          return;
+        }
+        pdfDoc = loadedDoc;
         pdfTotalPages = pdfDoc.numPages;
         const startPage =
           saved && saved.pdf_page >= 1 && saved.pdf_page <= pdfTotalPages ? saved.pdf_page : 1;
+        loadedBookSha = targetSha;
         loading = false;
         await new Promise((r) => setTimeout(r, 0));
+        if (!mounted) return;
         await renderPdfPage(startPage);
+        if (!mounted) return;
         // Kick off lightweight background text indexing for instant PDF Ctrl+F search.
         void indexAllPdfPages();
-      } else if (mode === 'cbz') {
+      } else if (targetMode === 'cbz') {
         showToc = false;
-        const parsed = await inspectCbzBook(book.file_sha256);
+        const parsed = await inspectCbzBook(targetSha);
+        if (!mounted) return;
         cbz = parsed;
         const startPage =
           saved && saved.pdf_page >= 1 && saved.pdf_page <= parsed.page_count ? saved.pdf_page : 1;
+        loadedBookSha = targetSha;
         loading = false;
         await renderCbzPage(startPage);
-      } else if (mode === 'reflowable') {
-        const parsed = rpkSource
-          ? await openRpkBook(rpkSource.rpkPath, rpkSource.editionId)
-          : await openReadableBook(book.file_sha256);
+      } else if (targetMode === 'reflowable') {
+        const parsed = targetRpk
+          ? await openRpkBook(targetRpk.rpkPath, targetRpk.editionId)
+          : await openReadableBook(targetSha);
+        if (!mounted) return;
         epub = parsed;
         chapterIndex =
           saved && saved.chapter_index < parsed.chapters.length ? saved.chapter_index : 0;
@@ -1432,24 +1467,29 @@
             ? Math.max(0, Math.min(1, saved.scroll_ratio))
             : 0;
         scrollRatio = initialRatio;
+        loadedBookSha = targetSha;
         loading = false;
         await new Promise((r) => setTimeout(r, 20));
+        if (!mounted) return;
         if (readerStageEl && !restoredInitialScroll && initialRatio > 0) {
           const maxScroll = Math.max(0, readerStageEl.scrollHeight - readerStageEl.clientHeight);
           readerStageEl.scrollTop = Math.round(maxScroll * initialRatio);
           restoredInitialScroll = true;
         }
-        await persistProgress(initialRatio);
+        await persistProgress(initialRatio, targetSha);
       } else {
+        loadedBookSha = targetSha;
         loading = false;
       }
     } catch (err) {
+      if (!mounted) return;
       error = err instanceof Error ? err.message : String(err);
       loading = false;
     }
   });
 
   onDestroy(() => {
+    mounted = false;
     window.removeEventListener('keydown', handleKeydown);
     pdfIndexCancelled = true;
     ttsController?.stop();
@@ -1473,7 +1513,9 @@
     if (scrollSaveTimer) {
       clearTimeout(scrollSaveTimer);
       scrollSaveTimer = null;
-      void persistProgress();
+      if (loadedBookSha && !loading && !error) {
+        void persistProgress(undefined, loadedBookSha);
+      }
     }
     cbzPageCache.clear();
     if (pdfDoc) {

@@ -179,7 +179,7 @@ CREATE OR REPLACE MACRO normalize_text_key(raw) AS (
                             ),
                             'ß', 'ss'
                         ),
-                        '[^a-z0-9]+',
+                        '[^\p{L}\p{N}]+',
                         ' ',
                         'g'
                     ),
@@ -194,7 +194,7 @@ CREATE OR REPLACE MACRO normalize_text_key(raw) AS (
 );
 
 -- Extract a normalized primary-author surname key handling both
--- "Last, First" and "First Middle Last" plus multi-author lists (`;`, ` and `, `&`).
+-- "Last, First" and "First Middle Last" plus multi-author lists (`;`, ` and `, `&`, and CJK separators).
 CREATE OR REPLACE MACRO normalize_author_key(raw) AS (
     CASE
         WHEN raw IS NULL OR trim(CAST(raw AS VARCHAR)) = '' THEN NULL
@@ -202,7 +202,12 @@ CREATE OR REPLACE MACRO normalize_author_key(raw) AS (
             CASE
                 WHEN strpos(
                     split_part(
-                        regexp_replace(trim(CAST(raw AS VARCHAR)), '\s+(and|&)\s+', ';', 'i'),
+                        regexp_replace(
+                            replace(replace(replace(trim(CAST(raw AS VARCHAR)), '，', ','), '；', ';'), '、', ';'),
+                            '\s+(and|&)\s+',
+                            ';',
+                            'i'
+                        ),
                         ';',
                         1
                     ),
@@ -211,7 +216,12 @@ CREATE OR REPLACE MACRO normalize_author_key(raw) AS (
                 THEN normalize_text_key(
                     split_part(
                         split_part(
-                            regexp_replace(trim(CAST(raw AS VARCHAR)), '\s+(and|&)\s+', ';', 'i'),
+                            regexp_replace(
+                                replace(replace(replace(trim(CAST(raw AS VARCHAR)), '，', ','), '；', ';'), '、', ';'),
+                                '\s+(and|&)\s+',
+                                ';',
+                                'i'
+                            ),
                             ';',
                             1
                         ),
@@ -224,7 +234,12 @@ CREATE OR REPLACE MACRO normalize_author_key(raw) AS (
                         string_split(
                             normalize_text_key(
                                 split_part(
-                                    regexp_replace(trim(CAST(raw AS VARCHAR)), '\s+(and|&)\s+', ';', 'i'),
+                                    regexp_replace(
+                                        replace(replace(replace(trim(CAST(raw AS VARCHAR)), '，', ','), '；', ';'), '、', ';'),
+                                        '\s+(and|&)\s+',
+                                        ';',
+                                        'i'
+                                    ),
                                     ';',
                                     1
                                 )

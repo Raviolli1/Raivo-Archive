@@ -161,13 +161,15 @@ def _source_relation_sql(
     if fmt == "csv":
         return f"read_csv_auto({quoted}, union_by_name=true, all_varchar=false)"
     if fmt == "sqlite":
-        # Load SQLite table via Python stdlib sqlite3 -> Arrow/PyTable to work even in offline VMs
-        # without requiring downloading DuckDB's remote sqlite_scanner extension!
+        # Stream SQLite table via Python stdlib sqlite3 -> bounded Arrow batches -> DuckDB temp table
+        # so multi-million-row SQLite dumps never OOM via fetchall() and work offline without sqlite_scanner.
         db_path = Path(path_spec)
         if not db_path.is_file():
             raise FileNotFoundError(f"SQLite database not found: {db_path}")
         import pyarrow as pa
 
+        tbl_name = f"_sqlite_{staging_prefix}"
+        batch_reg = f"_sqlite_batch_{staging_prefix}"
         scon = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             cur = scon.cursor()
@@ -183,18 +185,86 @@ def _source_relation_sql(
                 table_name = tables[0]
             else:
                 table_name = sqlite_table
-            cur.execute(f"SELECT * FROM {_sql_ident(table_name)}")
-            col_names = [desc[0] for desc in cur.description]
-            rows = cur.fetchall()
+
+            info_rows = cur.execute(f"PRAGMA table_info({_sql_ident(table_name)})").fetchall()
+            if not info_rows:
+                raise ValueError(f"Table '{table_name}' not found or has no columns in SQLite DB: {db_path}")
+
+            col_specs = [(row[1], _sqlite_duckdb_type(row[2])) for row in info_rows]
+            col_defs = ", ".join(f"{_sql_ident(name)} {dtype}" for name, dtype in col_specs)
+            con.execute(f"CREATE OR REPLACE TEMP TABLE {_sql_ident(tbl_name)} ({col_defs})")
+
+            select_cols = ", ".join(_sql_ident(name) for name, _ in col_specs)
+            insert_cols = ", ".join(
+                f"CAST({_sql_ident(name)} AS BLOB)"
+                if dtype == "BLOB"
+                else f"TRY_CAST({_sql_ident(name)} AS {dtype})"
+                for name, dtype in col_specs
+            )
+            cur.execute(f"SELECT {select_cols} FROM {_sql_ident(table_name)}")
+
+            while True:
+                rows = cur.fetchmany(SQLITE_FETCH_BATCH_SIZE)
+                if not rows:
+                    break
+                columns = {
+                    name: _coerce_sqlite_column(
+                        [row[i] for row in rows], dtype, pa
+                    )
+                    for i, (name, dtype) in enumerate(col_specs)
+                }
+                batch_table = pa.table(columns)
+                con.register(batch_reg, batch_table)
+                try:
+                    con.execute(
+                        f"INSERT INTO {_sql_ident(tbl_name)} SELECT {insert_cols} FROM {_sql_ident(batch_reg)}"
+                    )
+                finally:
+                    con.unregister(batch_reg)
         finally:
             scon.close()
 
-        columns = {name: [row[i] for row in rows] for i, name in enumerate(col_names)}
-        arrow_table = pa.table(columns)
-        reg_name = f"_sqlite_{staging_prefix}"
-        con.register(reg_name, arrow_table)
-        return _sql_ident(reg_name)
+        return _sql_ident(tbl_name)
     raise AssertionError(f"Unhandled format: {fmt}")
+
+
+SQLITE_FETCH_BATCH_SIZE = 50_000
+
+
+def _sqlite_duckdb_type(declared_type: str | None) -> str:
+    upper = (declared_type or "").upper()
+    if "BLOB" in upper:
+        return "BLOB"
+    if any(tok in upper for tok in ("REAL", "FLOA", "DOUB")):
+        return "DOUBLE"
+    if "INT" in upper:
+        return "BIGINT"
+    return "VARCHAR"
+
+
+def _coerce_sqlite_column(values: list[object], duckdb_type: str, pa_mod: object) -> object:
+    if duckdb_type == "BLOB":
+        coerced = [
+            None
+            if v is None
+            else (bytes(v) if isinstance(v, (bytes, bytearray, memoryview)) else str(v).encode("utf-8"))
+            for v in values
+        ]
+        return pa_mod.array(coerced, type=pa_mod.binary())
+    if duckdb_type == "BIGINT" and all(v is None or (isinstance(v, int) and not isinstance(v, bool)) for v in values):
+        return pa_mod.array(values, type=pa_mod.int64())
+    if duckdb_type == "DOUBLE" and all(v is None or isinstance(v, (int, float)) for v in values):
+        return pa_mod.array(
+            [None if v is None else float(v) for v in values],
+            type=pa_mod.float64(),
+        )
+    coerced_str = [
+        None
+        if v is None
+        else (v.decode("utf-8", errors="replace") if isinstance(v, (bytes, bytearray)) else str(v))
+        for v in values
+    ]
+    return pa_mod.array(coerced_str, type=pa_mod.string())
 
 
 def _reconcile_view(

@@ -429,7 +429,10 @@ pub fn parse_magnet_uri_entry(magnet: &str) -> Option<SwarmTrackerEntry> {
     let fallback_name = infohash_v2
         .as_deref()
         .or(infohash_v1.as_deref())
-        .map(|h| format!("torrent_{}", &h[..12.min(h.len())]))
+        .map(|h| {
+            let short_h: String = h.chars().take(12).collect();
+            format!("torrent_{short_h}")
+        })
         .unwrap_or_else(|| "unnamed_torrent".to_string());
 
     Some(SwarmTrackerEntry {
@@ -655,7 +658,8 @@ fn parse_json_object_entry(
     }
     if entry.name.is_empty() {
         let ih = entry.primary_infohash().unwrap_or("unknown");
-        entry.name = format!("torrent_{}", &ih[..12.min(ih.len())]);
+        let short_ih: String = ih.chars().take(12).collect();
+        entry.name = format!("torrent_{short_ih}");
     }
 
     if let Some(sz) = get_u64(&[

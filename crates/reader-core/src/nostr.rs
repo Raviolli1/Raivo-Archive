@@ -329,12 +329,18 @@ impl NostrIdentityStore {
     }
 
     pub fn view(&self) -> NostrIdentityView {
-        let short = if self.pubkey_hex.len() >= 16 {
-            format!(
-                "{}…{}",
-                &self.pubkey_hex[..8],
-                &self.pubkey_hex[self.pubkey_hex.len() - 6..]
-            )
+        let short = if self.pubkey_hex.chars().count() >= 16 {
+            let head: String = self.pubkey_hex.chars().take(8).collect();
+            let tail: String = self
+                .pubkey_hex
+                .chars()
+                .rev()
+                .take(6)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("{head}…{tail}")
         } else {
             self.pubkey_hex.clone()
         };
@@ -931,7 +937,10 @@ pub fn parse_curator_directory_event(event: &NostrEvent) -> Option<CuratorInvite
 
     let mut invite: CuratorInvite = if trimmed.starts_with('{') {
         serde_json::from_str(trimmed).ok()?
-    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("raivo://") {
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("raivo://"))
+    {
         match parse_raivo_uri(trimmed).ok()? {
             RaivoLink::Subscribe(inv) => inv,
             RaivoLink::PackUrl { .. } | RaivoLink::PackInline(_) => return None,
@@ -2021,5 +2030,39 @@ mod tests {
             "expected at least one BIP-340 verified live NIP-35 book torrent from wss://relay.ditto.pub"
         );
         assert!(hits.iter().all(|h| h.sources[0].source_kind == "nostr"));
+    }
+
+    #[test]
+    fn nostr_utf8_multibyte_inputs_do_not_panic() {
+        let sk = [7u8; 32];
+        for content in [
+            "Āāēīūčģķļņšž",
+            "Lāčplēsis.epub",
+            "русскийязык",
+            "中文测试日期",
+            "🔥📚🎉✨🚀",
+        ] {
+            let ev = sign_nostr_event(
+                &sk,
+                NOSTR_DIRECTORY_KIND,
+                vec![vec!["d".into(), format!("{RAIVO_DIRECTORY_D_PREFIX}test")]],
+                content.to_owned(),
+                1_760_000_000,
+            )
+            .unwrap();
+            assert!(
+                parse_curator_directory_event(&ev).is_none(),
+                "expected None (not panic) for {content:?}"
+            );
+        }
+
+        let corrupted_id = NostrIdentityStore {
+            schema_version: 1,
+            secret_key_hex: hex::encode(sk),
+            pubkey_hex: "Āāēīūčģķļņšžрусский".to_owned(),
+        };
+        let view = corrupted_id.view();
+        assert!(!view.short_pubkey.is_empty());
+        assert_eq!(view.pubkey_hex, corrupted_id.pubkey_hex);
     }
 }

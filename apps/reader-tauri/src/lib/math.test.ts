@@ -96,4 +96,36 @@ describe('offline KaTeX math renderer', () => {
       '<div class="rbook-facsimile-banner" data-facsimile-page="3">Low OCR confidence</div>';
     expect(renderMathInChapterHtml(html)).toBe(html);
   });
+
+  it('bounds deeply nested Typst expressions and oversized equations without stack overflow', () => {
+    for (const expr of [
+      'sqrt('.repeat(5000) + 'x' + ')'.repeat(5000),
+      'frac(1, '.repeat(5000) + 'x' + ')'.repeat(5000),
+      '_('.repeat(5000) + 'x' + ')'.repeat(5000),
+    ]) {
+      // Direct typstMathToLatex must never throw RangeError
+      const tex = typstMathToLatex(expr);
+      expect(typeof tex).toBe('string');
+
+      // Short deep nesting (< 16 KiB) tests the depth guard specifically
+      const deepShort = 'sqrt('.repeat(64) + 'x' + ')'.repeat(64);
+      const renderedDeep = renderEquationToHtml(deepShort, 'typst', true);
+      expect(renderedDeep.ok).toBe(false);
+      expect(renderedDeep.error).toBe('Typst math nesting depth exceeded');
+
+      // Check whichever guard triggers first based on input length (5000 × `_(...)` is 15,001 chars < 16 KiB)
+      const renderedHuge = renderEquationToHtml(expr, 'typst', true);
+      expect(renderedHuge.ok).toBe(false);
+      expect(renderedHuge.error).toBe(
+        expr.length > 16_384
+          ? 'Math expression exceeds maximum length'
+          : 'Typst math nesting depth exceeded'
+      );
+
+      const chapterHtml = `<div class="rbook-math-block" data-math-syntax="typst">${deepShort}</div>`;
+      const outHtml = renderMathInChapterHtml(chapterHtml);
+      expect(outHtml).toContain('rbook-math-fallback');
+      expect(outHtml).toContain('Typst math nesting depth exceeded');
+    }
+  });
 });

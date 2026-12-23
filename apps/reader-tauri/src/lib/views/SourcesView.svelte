@@ -23,6 +23,7 @@
   } from '../backend';
   import { formatBytes, governanceLabel, shortHash } from '../format';
   import { createTranslator, type UiLocaleCode } from '../i18n';
+  import { parseOptionalInt } from '../numericInput';
   import type {
     CuratorImportPreview,
     CuratorSubscription,
@@ -109,10 +110,10 @@
   // Swarm Tracker / Magnet Feed importer state
   let swarmInput = $state<string>('');
   let swarmAlias = $state<string>('');
-  let swarmMinSeeders = $state<string>('');
-  let swarmMaxSeeders = $state<string>('');
+  let swarmMinSeeders = $state<number | null>(null);
+  let swarmMaxSeeders = $state<number | null>(null);
   let swarmMatchQuery = $state<string>('');
-  let swarmLimit = $state<string>('2500');
+  let swarmLimit = $state<number | null>(2500);
   let swarmRarestFirst = $state<boolean>(true);
   let swarmBusy = $state<boolean>(false);
   let swarmPreview = $state<SwarmTrackerPreview | null>(null);
@@ -441,19 +442,13 @@
 
 
   function buildSwarmTrackerReq() {
-    const parseOptInt = (raw: string): number | null => {
-      const t = raw.trim();
-      if (!t) return null;
-      const n = Number(t);
-      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
-    };
     return {
       input: swarmInput.trim(),
       alias: swarmAlias.trim() || null,
-      min_seeders: parseOptInt(swarmMinSeeders),
-      max_seeders: parseOptInt(swarmMaxSeeders),
+      min_seeders: parseOptionalInt(swarmMinSeeders, { min: 0 }),
+      max_seeders: parseOptionalInt(swarmMaxSeeders, { min: 0 }),
       match_query: swarmMatchQuery.trim() || null,
-      limit: parseOptInt(swarmLimit),
+      limit: parseOptionalInt(swarmLimit, { min: 0 }),
       sort_rarest_first: swarmRarestFirst,
     };
   }

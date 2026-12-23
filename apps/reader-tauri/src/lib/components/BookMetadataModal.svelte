@@ -1,6 +1,7 @@
 <script lang="ts">
   import { updateBookMetadata } from '../backend';
   import { createTranslator, type UiLocaleCode } from '../i18n';
+  import { hasNumericInput, parseOptionalFloat, parseOptionalInt } from '../numericInput';
   import type { CachedBookEntry, ReadingStatus } from '../types';
 
   interface Props {
@@ -17,13 +18,13 @@
   let title = $state('');
   let author = $state('');
   let language = $state('');
-  let yearStr = $state('');
+  let yearValue = $state<number | null>(null);
   let readingStatus = $state<ReadingStatus>('unread');
   let selectedShelves = $state<string[]>([]);
   let newShelfName = $state('');
   let tagsText = $state('');
   let seriesName = $state('');
-  let seriesIndexStr = $state('');
+  let seriesIndexValue = $state<number | null>(null);
   let isbn13 = $state('');
   let doi = $state('');
   let saving = $state(false);
@@ -33,12 +34,12 @@
     title = book.title;
     author = book.author ?? '';
     language = book.language ?? '';
-    yearStr = book.year != null ? String(book.year) : '';
+    yearValue = book.year ?? null;
     readingStatus = book.reading_status ?? 'unread';
     selectedShelves = [...(book.shelves ?? [])];
     tagsText = (book.tags ?? []).join(', ');
     seriesName = book.series_name ?? '';
-    seriesIndexStr = book.series_index != null ? String(book.series_index) : '';
+    seriesIndexValue = book.series_index ?? null;
     isbn13 = book.isbn13 ?? '';
     doi = book.doi ?? '';
   });
@@ -88,13 +89,8 @@
     saving = true;
     error = null;
     try {
-      const parsedYear = yearStr.trim() ? Number.parseInt(yearStr.trim(), 10) : null;
-      const validYear = parsedYear !== null && Number.isFinite(parsedYear) ? parsedYear : null;
-      const parsedSeriesIdx = seriesIndexStr.trim()
-        ? Number.parseFloat(seriesIndexStr.trim())
-        : null;
-      const validSeriesIdx =
-        parsedSeriesIdx !== null && Number.isFinite(parsedSeriesIdx) ? parsedSeriesIdx : null;
+      const validYear = parseOptionalInt(yearValue);
+      const validSeriesIdx = parseOptionalFloat(seriesIndexValue);
       const parsedTags = tagsText
         .split(',')
         .map((s) => s.trim())
@@ -106,13 +102,13 @@
         author: author.trim(),
         language: language.trim(),
         year: validYear,
-        clear_year: yearStr.trim() === '',
+        clear_year: !hasNumericInput(yearValue),
         reading_status: readingStatus,
         shelves: selectedShelves,
         tags: parsedTags,
         series_name: seriesName.trim(),
         series_index: seriesName.trim() ? validSeriesIdx : null,
-        clear_series_index: !seriesName.trim() || seriesIndexStr.trim() === '',
+        clear_series_index: !seriesName.trim() || !hasNumericInput(seriesIndexValue),
         isbn13: isbn13.trim(),
         doi: doi.trim(),
       });
@@ -176,7 +172,7 @@
         </div>
         <div class="field">
           <label for="meta-year">{t('modal.meta.field_year')}</label>
-          <input id="meta-year" type="number" min="1" max="2200" bind:value={yearStr} />
+          <input id="meta-year" type="number" min="1" max="2200" bind:value={yearValue} />
         </div>
       </div>
 
@@ -187,7 +183,7 @@
         </div>
         <div class="field">
           <label for="meta-series-idx">{t('modal.meta.field_series_index')}</label>
-          <input id="meta-series-idx" type="number" step="0.5" min="0" bind:value={seriesIndexStr} />
+          <input id="meta-series-idx" type="number" step="0.5" min="0" bind:value={seriesIndexValue} />
         </div>
       </div>
 

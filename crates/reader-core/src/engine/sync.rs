@@ -132,7 +132,8 @@ impl ReaderEngine {
                 .iter()
                 .filter_map(|s| s.curator_id().ok())
                 .collect();
-            for invite in backup.curators {
+            for mut invite in backup.curators {
+                invite.local_shard_dir = None;
                 let Ok(cid) = invite.canonical_id() else {
                     continue;
                 };

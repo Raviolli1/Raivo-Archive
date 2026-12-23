@@ -104,6 +104,8 @@
   let i2pSamPort = $state<number>(7656);
   let socksHost = $state<string>('127.0.0.1');
   let socksPort = $state<number>(9050);
+  let socksUsername = $state<string>('');
+  let socksPassword = $state<string>('');
   let wgInterface = $state<string>('wg0');
   let offlineSqlitePath = $state<string>('');
 
@@ -121,6 +123,8 @@
     } else if (s.privacy_transport.mode === 'socks5') {
       socksHost = s.privacy_transport.host;
       socksPort = s.privacy_transport.port;
+      socksUsername = s.privacy_transport.username ?? '';
+      socksPassword = '';
     } else if (s.privacy_transport.mode === 'wire_guard_interface') {
       wgInterface = s.privacy_transport.interface;
     }
@@ -348,8 +352,8 @@
         mode: 'socks5',
         host: socksHost.trim() || '127.0.0.1',
         port: Number(socksPort) || 9050,
-        username: null,
-        password: null,
+        username: socksUsername.trim() || null,
+        password: socksPassword.length > 0 ? socksPassword : null,
         enable_dht: false,
       };
     } else if (privacyMode === 'wire_guard_interface') {
@@ -633,6 +637,26 @@
               <div class="field">
                 <label for="set-socks-port">SOCKS5 Port</label>
                 <input id="set-socks-port" type="number" bind:value={socksPort} />
+              </div>
+              <div class="field">
+                <label for="set-socks-user">SOCKS5 Username (optional)</label>
+                <input
+                  id="set-socks-user"
+                  dir="ltr"
+                  autocomplete="off"
+                  bind:value={socksUsername}
+                />
+              </div>
+              <div class="field">
+                <label for="set-socks-pass">SOCKS5 Password (optional)</label>
+                <input
+                  id="set-socks-pass"
+                  type="password"
+                  dir="ltr"
+                  autocomplete="new-password"
+                  placeholder="Leave blank to keep saved password"
+                  bind:value={socksPassword}
+                />
               </div>
             {:else if privacyMode === 'wire_guard_interface'}
               <div class="field">

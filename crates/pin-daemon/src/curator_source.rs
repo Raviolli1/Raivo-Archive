@@ -115,7 +115,7 @@ pub fn parse_curator_specs_with_policy(
         PrivacyTransport::Clearnet { .. } | PrivacyTransport::WireGuardInterface { .. } => {
             (true, clean_proxy)
         }
-        PrivacyTransport::Socks5 { host, port, .. } => (false, Some(format!("{host}:{port}"))),
+        PrivacyTransport::Socks5 { .. } => (false, transport.socks5h_proxy_url()),
         PrivacyTransport::I2pSam { .. } => (false, clean_proxy),
     };
 
@@ -304,8 +304,8 @@ impl CuratorCatalogResolver {
                 PrivacyTransport::WireGuardInterface { enable_dht, .. } => {
                     (*enable_dht, true, clean_proxy)
                 }
-                PrivacyTransport::Socks5 { host, port, .. } => {
-                    (false, false, Some(format!("{host}:{port}")))
+                PrivacyTransport::Socks5 { .. } => {
+                    (false, false, self.transport.socks5h_proxy_url())
                 }
                 PrivacyTransport::I2pSam { .. } => (false, false, clean_proxy),
             };

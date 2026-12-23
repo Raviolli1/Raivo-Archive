@@ -125,6 +125,15 @@ impl ReaderSettings {
         Ok(cfg)
     }
 
+    /// Returns a copy safe to expose to UI IPC responses without plaintext SOCKS5 passwords.
+    pub fn redacted_for_ui(&self) -> Self {
+        let mut copy = self.clone();
+        if let PrivacyTransport::Socks5 { password, .. } = &mut copy.privacy_transport {
+            *password = None;
+        }
+        copy
+    }
+
     pub fn save_atomic(&self, path: &Path) -> Result<(), ReaderCoreError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -132,8 +141,64 @@ impl ReaderSettings {
             }
         }
         let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp, &bytes)?;
+        }
         fs::rename(&tmp, path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_atomic_sets_0600_and_redacted_for_ui_strips_socks5_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader_settings.json");
+        let mut settings = ReaderSettings::loopback_defaults();
+        settings.privacy_transport = PrivacyTransport::Socks5 {
+            host: "127.0.0.1".into(),
+            port: 9050,
+            username: Some("alice".into()),
+            password: Some("s3cr3t!".into()),
+            enable_dht: false,
+        };
+        settings.save_atomic(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "reader_settings.json must be mode 0600");
+        }
+
+        let redacted = settings.redacted_for_ui();
+        match redacted.privacy_transport {
+            PrivacyTransport::Socks5 {
+                username, password, ..
+            } => {
+                assert_eq!(username.as_deref(), Some("alice"));
+                assert_eq!(password, None);
+            }
+            other => panic!("unexpected transport: {other:?}"),
+        }
     }
 }

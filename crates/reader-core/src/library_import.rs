@@ -407,10 +407,7 @@ pub fn is_supported_import_path(path: &Path) -> bool {
 
 fn parse_year_prefix(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 4 {
-        return None;
-    }
-    let y: i64 = s[..4].parse().ok()?;
+    let y: i64 = s.get(..4)?.parse().ok()?;
     (1000..=2100).contains(&y).then_some(y)
 }
 
@@ -743,5 +740,24 @@ mod tests {
             warnings.iter().any(|w| w.contains("Skipped unsafe Calibre path")),
             "expected unsafe path warnings, got: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn parse_year_prefix_handles_multibyte_utf8() {
+        for input in [
+            "Āāēīūčģķ",
+            "русскийязык",
+            "中文测试日期",
+            "🔥📚🎉✨🚀",
+            "19ā4",
+        ] {
+            assert_eq!(
+                parse_year_prefix(input),
+                None,
+                "expected None (not panic) for {input:?}"
+            );
+        }
+        assert_eq!(parse_year_prefix("1984-01-01"), Some(1984));
+        assert_eq!(parse_year_prefix("2026"), Some(2026));
     }
 }

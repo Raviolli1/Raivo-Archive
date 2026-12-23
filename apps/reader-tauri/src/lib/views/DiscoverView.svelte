@@ -9,6 +9,12 @@
     shortCatalogLanguageName,
     type UiLocaleCode,
   } from '../i18n';
+  import {
+    formatNumericInput,
+    hasNumericInput,
+    parseOptionalFloat,
+    parseOptionalInt,
+  } from '../numericInput';
   import type {
     CachedBookEntry,
     CatalogDocument,
@@ -91,14 +97,14 @@
   // Faceted search filters, sorting & pagination
   let filterFormat = $state<string>('');
   let filterLanguage = $state<string>('');
-  let filterYearMin = $state<string>('');
-  let filterYearMax = $state<string>('');
+  let filterYearMin = $state<number | null>(null);
+  let filterYearMax = $state<number | null>(null);
   let filterStemOnly = $state<boolean>(false);
   let filterCurator = $state<string>('');
   let filterIsbn13 = $state<string>('');
   let filterDoi = $state<string>('');
-  let filterMinSizeMb = $state<string>('');
-  let filterMaxSizeMb = $state<string>('');
+  let filterMinSizeMb = $state<number | null>(null);
+  let filterMaxSizeMb = $state<number | null>(null);
   let filterP2pOnly = $state<boolean>(false);
   let showMoreFilters = $state<boolean>(false);
   let sortBy = $state<SearchSort>('relevance');
@@ -167,8 +173,8 @@
   const activeAdvancedFilterCount = $derived(
     (filterIsbn13.trim() ? 1 : 0) +
       (filterDoi.trim() ? 1 : 0) +
-      (filterMinSizeMb.trim() ? 1 : 0) +
-      (filterMaxSizeMb.trim() ? 1 : 0) +
+      (hasNumericInput(filterMinSizeMb) ? 1 : 0) +
+      (hasNumericInput(filterMaxSizeMb) ? 1 : 0) +
       (filterP2pOnly ? 1 : 0)
   );
 
@@ -200,13 +206,13 @@
         },
       });
     }
-    if (filterYearMin.trim() || filterYearMax.trim()) {
+    if (hasNumericInput(filterYearMin) || hasNumericInput(filterYearMax)) {
       chips.push({
         id: 'years',
-        label: `${t('discover.years')}: ${filterYearMin.trim() || '…'}–${filterYearMax.trim() || '…'}`,
+        label: `${t('discover.years')}: ${formatNumericInput(filterYearMin) || '…'}–${formatNumericInput(filterYearMax) || '…'}`,
         clear: () => {
-          filterYearMin = '';
-          filterYearMax = '';
+          filterYearMin = null;
+          filterYearMax = null;
           resetPageAndSearch();
         },
       });
@@ -251,13 +257,13 @@
         },
       });
     }
-    if (filterMinSizeMb.trim() || filterMaxSizeMb.trim()) {
+    if (hasNumericInput(filterMinSizeMb) || hasNumericInput(filterMaxSizeMb)) {
       chips.push({
         id: 'size',
-        label: `${t('discover.size_label')}: ${filterMinSizeMb.trim() || '0'}–${filterMaxSizeMb.trim() || '∞'}`,
+        label: `${t('discover.size_label')}: ${formatNumericInput(filterMinSizeMb) || '0'}–${formatNumericInput(filterMaxSizeMb) || '∞'}`,
         clear: () => {
-          filterMinSizeMb = '';
-          filterMaxSizeMb = '';
+          filterMinSizeMb = null;
+          filterMaxSizeMb = null;
           resetPageAndSearch();
         },
       });
@@ -334,14 +340,14 @@
     queryText = '';
     filterFormat = '';
     filterLanguage = '';
-    filterYearMin = '';
-    filterYearMax = '';
+    filterYearMin = null;
+    filterYearMax = null;
     filterStemOnly = false;
     filterCurator = '';
     filterIsbn13 = '';
     filterDoi = '';
-    filterMinSizeMb = '';
-    filterMaxSizeMb = '';
+    filterMinSizeMb = null;
+    filterMaxSizeMb = null;
     filterP2pOnly = false;
     sortBy = 'relevance';
     currentPage = 1;
@@ -367,10 +373,10 @@
   async function runSearch() {
     searching = true;
     try {
-      const parsedMin = filterYearMin.trim() ? Number.parseInt(filterYearMin, 10) : null;
-      const parsedMax = filterYearMax.trim() ? Number.parseInt(filterYearMax, 10) : null;
-      const parsedMinMb = filterMinSizeMb.trim() ? Number.parseFloat(filterMinSizeMb) : null;
-      const parsedMaxMb = filterMaxSizeMb.trim() ? Number.parseFloat(filterMaxSizeMb) : null;
+      const parsedMin = parseOptionalInt(filterYearMin);
+      const parsedMax = parseOptionalInt(filterYearMax);
+      const parsedMinMb = parseOptionalFloat(filterMinSizeMb, { min: 0 });
+      const parsedMaxMb = parseOptionalFloat(filterMaxSizeMb, { min: 0 });
       searchResult = await searchCatalog({
         text: queryText,
         format: filterFormat || null,
@@ -378,16 +384,10 @@
         isbn13: filterIsbn13.trim() || null,
         doi: filterDoi.trim() || null,
         is_stem: filterStemOnly ? true : null,
-        year_min: Number.isFinite(parsedMin) ? parsedMin : null,
-        year_max: Number.isFinite(parsedMax) ? parsedMax : null,
-        min_filesize:
-          parsedMinMb !== null && Number.isFinite(parsedMinMb) && parsedMinMb >= 0
-            ? Math.round(parsedMinMb * 1024 * 1024)
-            : null,
-        max_filesize:
-          parsedMaxMb !== null && Number.isFinite(parsedMaxMb) && parsedMaxMb >= 0
-            ? Math.round(parsedMaxMb * 1024 * 1024)
-            : null,
+        year_min: parsedMin,
+        year_max: parsedMax,
+        min_filesize: parsedMinMb !== null ? Math.round(parsedMinMb * 1024 * 1024) : null,
+        max_filesize: parsedMaxMb !== null ? Math.round(parsedMaxMb * 1024 * 1024) : null,
         sort_by: sortBy,
         p2p_only: filterP2pOnly ? true : null,
         curator_alias: filterCurator || null,

@@ -66,6 +66,7 @@
     type UiLocaleCode,
   } from './lib/i18n';
   import { extractLibraryTaxonomies } from './lib/libraryTools';
+  import { readerModalInstanceKey } from './lib/readerTools';
   import BookMetadataModal from './lib/components/BookMetadataModal.svelte';
   import CuratorImportModal from './lib/components/CuratorImportModal.svelte';
   import DownloadQueuePanel from './lib/components/DownloadQueuePanel.svelte';
@@ -1416,17 +1417,19 @@
 </div>
 
 {#if openReaderBook}
-  <ReaderModal
-    book={openReaderBook}
-    rpkSource={openReaderRpk}
-    locale={activeLocale}
-    onclose={() => {
-      openReaderBook = null;
-      openReaderRpk = null;
-      void refreshReadingMetadata();
-    }}
-    onopenwifi={() => (showWifiModal = true)}
-  />
+  {#key readerModalInstanceKey(openReaderBook, openReaderRpk)}
+    <ReaderModal
+      book={openReaderBook}
+      rpkSource={openReaderRpk}
+      locale={activeLocale}
+      onclose={() => {
+        openReaderBook = null;
+        openReaderRpk = null;
+        void refreshReadingMetadata();
+      }}
+      onopenwifi={() => (showWifiModal = true)}
+    />
+  {/key}
 {/if}
 
 {#if selectedDetailHit}
@@ -1526,15 +1529,17 @@
 {/if}
 
 {#if editingMetaBook}
-  <BookMetadataModal
-    book={editingMetaBook}
-    availableShelves={availableShelves}
-    locale={activeLocale}
-    onclose={() => {
-      editingMetaBook = null;
-    }}
-    onsaved={(updated) => void handleMetadataSaved(updated)}
-  />
+  {#key editingMetaBook.file_sha256}
+    <BookMetadataModal
+      book={editingMetaBook}
+      availableShelves={availableShelves}
+      locale={activeLocale}
+      onclose={() => {
+        editingMetaBook = null;
+      }}
+      onsaved={(updated) => void handleMetadataSaved(updated)}
+    />
+  {/key}
 {/if}
 
 {#if dragDropActive}

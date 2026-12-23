@@ -288,9 +288,17 @@ impl CuratorSubscriptionStore {
             let Some(ref manifest) = sub.latest_manifest else {
                 continue;
             };
+            let voucher_is_local_only = sub.local_shard_dir.is_some()
+                && sub.mirror_urls.is_empty()
+                && sub.nostr_relays.is_empty();
             for rec in &manifest.payload.recommended_curators {
                 let Ok(cid) = rec.governance.canonical_id() else {
                     continue;
+                };
+                let trusted_local_dir = if voucher_is_local_only {
+                    rec.local_shard_dir.clone()
+                } else {
+                    None
                 };
                 if let Some(entry) = merged.get_mut(&cid) {
                     if !entry.recommended_by.iter().any(|r| r == &sub.alias) {
@@ -299,8 +307,8 @@ impl CuratorSubscriptionStore {
                     if entry.description.is_none() && rec.description.is_some() {
                         entry.description = rec.description.clone();
                     }
-                    if entry.local_shard_dir.is_none() && rec.local_shard_dir.is_some() {
-                        entry.local_shard_dir = rec.local_shard_dir.clone();
+                    if entry.local_shard_dir.is_none() && trusted_local_dir.is_some() {
+                        entry.local_shard_dir = trusted_local_dir;
                     }
                     for r in &rec.nostr_relays {
                         if !entry.nostr_relays.iter().any(|x| x == r) {
@@ -323,7 +331,7 @@ impl CuratorSubscriptionStore {
                             suggested_priority: rec.suggested_priority,
                             nostr_relays: rec.nostr_relays.clone(),
                             mirror_urls: rec.mirror_urls.clone(),
-                            local_shard_dir: rec.local_shard_dir.clone(),
+                            local_shard_dir: trusted_local_dir,
                             recommended_by: vec![sub.alias.clone()],
                             already_subscribed: subscribed_ids.contains(&cid),
                         },

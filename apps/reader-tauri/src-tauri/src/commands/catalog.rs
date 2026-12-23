@@ -193,7 +193,10 @@ pub(crate) async fn preview_curator_input(
         if trimmed.is_empty() {
             return Err("Paste a raivo:// invite link, a Curator Pack URL, or Curator Pack JSON.".into());
         }
-        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("raivo://") {
+        if trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("raivo://"))
+        {
             match parse_raivo_uri(trimmed).map_err(|e| e.to_string())? {
                 RaivoLink::Subscribe(mut invite) => {
                     invite.local_shard_dir = None;

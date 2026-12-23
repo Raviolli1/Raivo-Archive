@@ -49,7 +49,7 @@ FROM (
         local_header_offset,
         row_number() OVER (
             PARTITION BY lower(file_sha256)
-            ORDER BY container_type ASC, compression_flag ASC, (end_piece - start_piece) ASC, torrent_name ASC
+            ORDER BY container_type ASC, compression_flag ASC, CASE WHEN end_piece >= start_piece THEN CAST(end_piece AS BIGINT) - CAST(start_piece AS BIGINT) ELSE 9223372036854775807 END ASC, torrent_name ASC
         ) AS rn
     FROM raw_container_offsets
     WHERE file_sha256 IS NOT NULL
@@ -86,7 +86,7 @@ FROM (
         local_header_offset,
         row_number() OVER (
             PARTITION BY lower(file_md5)
-            ORDER BY container_type ASC, compression_flag ASC, (end_piece - start_piece) ASC, torrent_name ASC
+            ORDER BY container_type ASC, compression_flag ASC, CASE WHEN end_piece >= start_piece THEN CAST(end_piece AS BIGINT) - CAST(start_piece AS BIGINT) ELSE 9223372036854775807 END ASC, torrent_name ASC
         ) AS rn
     FROM raw_container_offsets
     WHERE file_md5 IS NOT NULL
@@ -99,9 +99,10 @@ CREATE OR REPLACE TEMP TABLE deduped_files AS
 WITH keyed AS (
     SELECT
         coalesce(
-            'sha256:' || file_sha256,
-            'md5:' || file_md5,
-            'rec:' || source_record_id
+            'sha256:' || nullif(trim(file_sha256), ''),
+            'md5:' || nullif(trim(file_md5), ''),
+            'rec:' || nullif(trim(source_record_id), ''),
+            'anon:' || CAST(row_number() OVER () AS VARCHAR)
         ) AS file_identity,
         *
     FROM staged_catalog

@@ -258,13 +258,18 @@ struct ChunkedFileHandle {
 
 impl HasLen for ChunkedFileHandle {
     fn len(&self) -> usize {
-        self.entry.size as usize
+        usize::try_from(self.entry.size).unwrap_or(usize::MAX)
     }
 }
 
 impl FileHandle for ChunkedFileHandle {
     fn read_bytes(&self, byte_range: Range<usize>) -> io::Result<OwnedBytes> {
-        let file_len = self.entry.size as usize;
+        let file_len = usize::try_from(self.entry.size).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("virtual file size {} overflows usize", self.entry.size),
+            )
+        })?;
         if byte_range.start > byte_range.end || byte_range.end > file_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -296,19 +301,44 @@ impl FileHandle for ChunkedFileHandle {
                 )
             })?;
             let chunk_bytes = self.inner.get_verified_chunk(digest)?;
-            let chunk_global_start = chunk_idx * self.chunk_size;
+            let chunk_global_start = chunk_idx.checked_mul(self.chunk_size).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("chunk offset overflow for chunk index {chunk_idx}"),
+                )
+            })?;
             let slice_start = byte_range.start.saturating_sub(chunk_global_start);
-            let slice_end = (byte_range.end - chunk_global_start).min(chunk_bytes.len());
-            if slice_start > slice_end {
+            let expected_end = byte_range
+                .end
+                .checked_sub(chunk_global_start)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("chunk range underflow for chunk index {chunk_idx}"),
+                    )
+                })?
+                .min(self.chunk_size);
+            if chunk_bytes.len() < expected_end || slice_start > expected_end {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     format!(
-                        "chunk {chunk_idx} ({digest}) is shorter ({} bytes) than requested offset {slice_start}",
+                        "chunk {chunk_idx} ({digest}) is shorter ({} bytes) than required range {slice_start}..{expected_end}",
                         chunk_bytes.len()
                     ),
                 ));
             }
-            out.extend_from_slice(&chunk_bytes[slice_start..slice_end]);
+            out.extend_from_slice(&chunk_bytes[slice_start..expected_end]);
+        }
+        if out.len() != byte_range.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "short read assembling virtual range {:?}: got {} bytes, expected {}",
+                    byte_range,
+                    out.len(),
+                    byte_range.len()
+                ),
+            ));
         }
 
         Ok(OwnedBytes::new(out))
@@ -317,6 +347,15 @@ impl FileHandle for ChunkedFileHandle {
 
 impl Directory for ChunkedVfsDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        if self.inner.manifest.chunk_size == 0 {
+            return Err(OpenReadError::IoError {
+                io_error: Arc::new(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "manifest chunk_size must be > 0",
+                )),
+                filepath: path.to_path_buf(),
+            });
+        }
         let key = VfsInner::normalize_key(path);
         let entry = self
             .inner
@@ -325,10 +364,28 @@ impl Directory for ChunkedVfsDirectory {
             .get(&key)
             .cloned()
             .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))?;
+        if usize::try_from(entry.size).is_err() {
+            return Err(OpenReadError::IoError {
+                io_error: Arc::new(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("virtual file size {} overflows usize", entry.size),
+                )),
+                filepath: path.to_path_buf(),
+            });
+        }
+        let chunk_size = usize::try_from(self.inner.manifest.chunk_size).map_err(|_| {
+            OpenReadError::IoError {
+                io_error: Arc::new(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "manifest chunk_size overflows usize",
+                )),
+                filepath: path.to_path_buf(),
+            }
+        })?;
         Ok(Arc::new(ChunkedFileHandle {
             inner: Arc::clone(&self.inner),
             entry,
-            chunk_size: self.inner.manifest.chunk_size as usize,
+            chunk_size,
         }))
     }
 
@@ -516,5 +573,84 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vfs_rejects_zero_chunk_size_and_short_chunks_cleanly() {
+        #[derive(Debug)]
+        struct ShortChunkFetcher(Vec<u8>);
+        impl ChunkFetcher for ShortChunkFetcher {
+            fn fetch_chunk(&self, _chunk_sha256: &str) -> Result<Vec<u8>, FetchError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let short_data = b"short".to_vec();
+        let short_digest = hex::encode(Sha256::digest(&short_data));
+
+        // 1. chunk_size == 0 must fail cleanly at get_file_handle without div-by-zero panic.
+        let mut files = BTreeMap::new();
+        files.insert(
+            "meta.json".to_owned(),
+            ChunkedFileEntry {
+                size: 5,
+                file_sha256: short_digest.clone(),
+                chunks: vec![short_digest.clone()],
+            },
+        );
+        let zero_manifest = ShardIndexManifest {
+            schema_version: SHARD_MANIFEST_VERSION,
+            shard_id: "zero".to_owned(),
+            is_delta: false,
+            base_shard_id: None,
+            chunk_size: 0,
+            document_count: 1,
+            total_index_bytes: 5,
+            unique_chunks: 1,
+            files: files.clone(),
+            tombstones: Vec::new(),
+            chunks_v2_infohash: None,
+            chunks_v1_infohash: None,
+        };
+        let vfs_zero = ChunkedVfsDirectory::new(
+            zero_manifest,
+            Arc::new(ShortChunkFetcher(short_data.clone())),
+            16,
+            None,
+        );
+        assert!(vfs_zero.get_file_handle(Path::new("meta.json")).is_err());
+
+        // 2. Short chunk (5 bytes returned when 16 bytes requested) must return UnexpectedEof, not silent short read.
+        let mut files_short = BTreeMap::new();
+        files_short.insert(
+            "meta.json".to_owned(),
+            ChunkedFileEntry {
+                size: 16,
+                file_sha256: short_digest.clone(),
+                chunks: vec![short_digest],
+            },
+        );
+        let short_manifest = ShardIndexManifest {
+            schema_version: SHARD_MANIFEST_VERSION,
+            shard_id: "short".to_owned(),
+            is_delta: false,
+            base_shard_id: None,
+            chunk_size: 16,
+            document_count: 1,
+            total_index_bytes: 16,
+            unique_chunks: 1,
+            files: files_short,
+            tombstones: Vec::new(),
+            chunks_v2_infohash: None,
+            chunks_v1_infohash: None,
+        };
+        let vfs_short = ChunkedVfsDirectory::new(
+            short_manifest,
+            Arc::new(ShortChunkFetcher(short_data)),
+            16,
+            None,
+        );
+        let err = vfs_short.atomic_read(Path::new("meta.json")).unwrap_err();
+        assert!(matches!(err, OpenReadError::IoError { .. }), "expected IoError, got {err:?}");
     }
 }

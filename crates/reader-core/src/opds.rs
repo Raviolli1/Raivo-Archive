@@ -392,13 +392,18 @@ fn inspect_opds_document(
 
     if search_template.is_none() {
         if let Some(osd_url) = opensearch_desc_url {
+            let osd_auth = if opds_auth_allowed_for_url(base_url, &osd_url) {
+                auth
+            } else {
+                None
+            };
             if let Ok(osd_bytes) = fetch_url_bytes_with_auth(
                 &osd_url,
                 socks5_proxy,
                 timeout.min(Duration::from_secs(8)),
                 MAX_OPENSEARCH_BYTES,
                 Some("application/opensearchdescription+xml, application/xml, text/xml"),
-                auth,
+                osd_auth,
             ) {
                 let osd_xml = String::from_utf8_lossy(&osd_bytes);
                 if let Some(tpl) = parse_opensearch_template(&osd_url, &osd_xml) {
@@ -446,7 +451,11 @@ pub fn search_opds_catalog(
         _ => (sub.url.clone(), !effective_query.is_empty()),
     };
 
-    let auth = make_basic_auth(sub.username.as_deref(), sub.password.as_deref());
+    let auth = if opds_auth_allowed_for_url(&sub.url, &fetch_url) {
+        make_basic_auth(sub.username.as_deref(), sub.password.as_deref())
+    } else {
+        None
+    };
     let bytes = fetch_url_bytes_with_auth(
         &fetch_url,
         socks5_proxy,
@@ -1484,6 +1493,38 @@ fn make_basic_auth<'a>(
     Some((u, p))
 }
 
+/// Returns `true` only when `target_url` shares the exact host (case-insensitive) as
+/// `catalog_url` and either matches scheme + effective port or upgrades `http:80` to `https:443`.
+/// HTTPS-to-HTTP downgrades and cross-origin targets are always rejected.
+pub fn opds_auth_allowed_for_url(catalog_url: &str, target_url: &str) -> bool {
+    let Ok(cat) = reqwest::Url::parse(catalog_url.trim()) else {
+        return false;
+    };
+    let Ok(tgt) = reqwest::Url::parse(target_url.trim()) else {
+        return false;
+    };
+    if !matches!(cat.scheme(), "http" | "https") || !matches!(tgt.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(cat_host) = cat.host_str() else {
+        return false;
+    };
+    let Some(tgt_host) = tgt.host_str() else {
+        return false;
+    };
+    if !cat_host.eq_ignore_ascii_case(tgt_host) {
+        return false;
+    }
+    if cat.scheme().eq_ignore_ascii_case(tgt.scheme()) {
+        return cat.port_or_known_default() == tgt.port_or_known_default();
+    }
+    // Permit only default-port HTTP -> HTTPS upgrade; reject HTTPS -> HTTP downgrade.
+    cat.scheme().eq_ignore_ascii_case("http")
+        && tgt.scheme().eq_ignore_ascii_case("https")
+        && cat.port_or_known_default() == Some(80)
+        && tgt.port_or_known_default() == Some(443)
+}
+
 fn build_opds_work_id(catalog_id: &str, raw_id: Option<&str>, title: &str, idx: usize) -> String {
     let mut hasher = Sha256::new();
     hasher.update(catalog_id.as_bytes());
@@ -1618,8 +1659,8 @@ fn normalize_language_code(raw: &str) -> String {
         "rus" | "russian" => "ru".to_owned(),
         "zho" | "chi" | "chinese" => "zh".to_owned(),
         "jpn" | "japanese" => "ja".to_owned(),
-        other if other.len() <= 8 => other.to_owned(),
-        other => other[..8].to_owned(),
+        other if other.chars().count() <= 8 => other.to_owned(),
+        other => other.chars().take(8).collect(),
     }
 }
 
@@ -2005,5 +2046,46 @@ mod tests {
         assert!(merged[0].sources[0].v1_infohash.is_some());
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn normalize_language_code_handles_multibyte_utf8() {
+        assert_eq!(normalize_language_code("Āāēīūčģķļņšž"), "Āāēīūčģķ");
+        assert_eq!(normalize_language_code("русскийязык"), "русскийя");
+        assert_eq!(normalize_language_code("中文测试日期一二三四"), "中文测试日期一二");
+        assert_eq!(normalize_language_code("🔥📚🎉✨🚀🎯📖📕📘"), "🔥📚🎉✨🚀🎯📖📕");
+        assert_eq!(normalize_language_code("latviešu"), "latviešu");
+    }
+
+    #[test]
+    fn opds_auth_allowed_for_url_enforces_origin_and_blocks_downgrade() {
+        assert!(opds_auth_allowed_for_url(
+            "https://books.example/opds",
+            "https://books.example/dl/1.epub"
+        ));
+        assert!(opds_auth_allowed_for_url(
+            "https://books.example:443/opds",
+            "https://BOOKS.EXAMPLE/dl/1.epub"
+        ));
+        assert!(opds_auth_allowed_for_url(
+            "http://books.example/opds",
+            "https://books.example/dl/1.epub"
+        ));
+        assert!(!opds_auth_allowed_for_url(
+            "https://books.example/opds",
+            "http://books.example/dl/1.epub"
+        ));
+        assert!(!opds_auth_allowed_for_url(
+            "https://books.example/opds",
+            "https://cdn.example/dl/1.epub"
+        ));
+        assert!(!opds_auth_allowed_for_url(
+            "https://books.example:8443/opds",
+            "https://books.example/dl/1.epub"
+        ));
+        assert!(!opds_auth_allowed_for_url(
+            "http://books.example:8080/opds",
+            "https://books.example/dl/1.epub"
+        ));
     }
 }

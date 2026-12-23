@@ -873,4 +873,169 @@ mod tests {
         );
         assert!(st.name.contains("book_"));
     }
+
+    #[test]
+    fn concurrent_read_piece_blocking_same_and_distinct_pieces_no_races() {
+        let dir = tempdir().unwrap();
+        let seed_dir = dir.path().join("seed");
+        let read_dir = dir.path().join("read");
+        fs::create_dir_all(&seed_dir).unwrap();
+        fs::create_dir_all(&read_dir).unwrap();
+
+        let piece_len = 16_384usize;
+        let payload: Vec<u8> = (0..(10 * piece_len))
+            .map(|i| ((i * 29 + 7) % 251) as u8)
+            .collect();
+        let file_path = seed_dir.join("concurrent.bin");
+        fs::write(&file_path, &payload).unwrap();
+
+        let created = create_torrent(&file_path, piece_len as i32, true, vec![], "concurrent-test")
+            .unwrap();
+        let seeder = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        let reader = std::sync::Arc::new(LibtorrentSession::new(&loopback_session_config()).unwrap());
+
+        let sh = seeder
+            .add_torrent_bytes(&created.torrent_bytes, &seed_dir, true, false, false)
+            .unwrap();
+        seeder.wait_for_seeding(sh, Duration::from_secs(5)).unwrap();
+
+        let rh = reader
+            .add_torrent_bytes(&created.torrent_bytes, &read_dir, false, false, false)
+            .unwrap();
+        reader
+            .connect_peer(rh, "127.0.0.1", seeder.listen_port())
+            .unwrap();
+        reader.wait_for_seeding(rh, Duration::from_secs(10)).unwrap();
+
+        let targets = [4u32, 4, 4, 4, 0, 1, 2, 3];
+        let mut handles = Vec::new();
+        for piece in targets {
+            let r = std::sync::Arc::clone(&reader);
+            let expected = payload[(piece as usize) * piece_len..((piece as usize) + 1) * piece_len]
+                .to_vec();
+            handles.push(std::thread::spawn(move || {
+                let got = r
+                    .read_piece_blocking(rh, piece, Duration::from_secs(5))
+                    .expect("concurrent read_piece_blocking must succeed");
+                assert_eq!(got, expected, "piece {piece} bytes mismatch");
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn high_piece_count_transfer_does_not_saturate_alert_queue_or_drop_read_piece() {
+        let dir = tempdir().unwrap();
+        let seed_dir = dir.path().join("seed");
+        let read_dir = dir.path().join("read");
+        fs::create_dir_all(&seed_dir).unwrap();
+        fs::create_dir_all(&read_dir).unwrap();
+
+        let piece_len = 16_384usize;
+        let num_pieces = 200usize;
+        let payload: Vec<u8> = (0..(num_pieces * piece_len))
+            .map(|i| ((i * 13 + 5) % 253) as u8)
+            .collect();
+        let file_path = seed_dir.join("many_pieces.bin");
+        fs::write(&file_path, &payload).unwrap();
+
+        let created = create_torrent(&file_path, piece_len as i32, true, vec![], "many-pieces")
+            .unwrap();
+        assert_eq!(created.num_pieces as usize, num_pieces);
+
+        let seeder = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        let reader = LibtorrentSession::new(&loopback_session_config()).unwrap();
+
+        let sh = seeder
+            .add_torrent_bytes(&created.torrent_bytes, &seed_dir, true, false, false)
+            .unwrap();
+        seeder.wait_for_seeding(sh, Duration::from_secs(10)).unwrap();
+
+        let rh = reader
+            .add_torrent_bytes(&created.torrent_bytes, &read_dir, false, false, false)
+            .unwrap();
+        reader
+            .connect_peer(rh, "127.0.0.1", seeder.listen_port())
+            .unwrap();
+        reader.wait_for_seeding(rh, Duration::from_secs(15)).unwrap();
+
+        for piece in [0u32, 100, 199] {
+            let got = reader
+                .read_piece_blocking(rh, piece, Duration::from_secs(5))
+                .expect("read_piece_blocking must not time out after 200-piece transfer");
+            assert_eq!(
+                got,
+                &payload[(piece as usize) * piece_len..((piece as usize) + 1) * piece_len]
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_dht_scrape_and_bep44_waiters_do_not_clobber_each_other() {
+        let cfg = loopback_dht_session_config();
+        let mut nodes: Vec<LibtorrentSession> = (0..4)
+            .map(|_| LibtorrentSession::new(&cfg).unwrap())
+            .collect();
+        let ports: Vec<u16> = nodes.iter().map(LibtorrentSession::listen_port).collect();
+
+        for (i, node) in nodes.iter().enumerate() {
+            for (j, &p) in ports.iter().enumerate() {
+                if i != j {
+                    node.add_dht_node("127.0.0.1", p).unwrap();
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(800));
+
+        let active_v2_ih = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff";
+        let empty_v2_ih = "ffeeddccbbaa0099887766554433221100998877665544332211ffeeddccbbaa";
+        nodes[1]
+            .dht_announce(active_v2_ih, ports[1], true)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+
+        let extra: Vec<String> = ports
+            .iter()
+            .take(3)
+            .map(|p| format!("127.0.0.1:{p}"))
+            .collect();
+
+        let shared_node = std::sync::Arc::new(nodes.pop().unwrap());
+        let _peer_nodes = nodes;
+        let mut threads = Vec::new();
+        for ih in [active_v2_ih, active_v2_ih, empty_v2_ih, empty_v2_ih] {
+            let n = std::sync::Arc::clone(&shared_node);
+            let extra_c = extra.clone();
+            let expect_active = ih == active_v2_ih;
+            threads.push(std::thread::spawn(move || {
+                let res = n
+                    .dht_scrape_bep33_blocking(ih, &extra_c, Duration::from_secs(5))
+                    .unwrap();
+                assert!(
+                    res.nodes_responded >= 1,
+                    "expected >=1 DHT node response for {ih}, got {res:?}"
+                );
+                let ones: u32 = res.bfsd.iter().map(|b| b.count_ones()).sum();
+                if expect_active {
+                    assert!(res.has_bfsd && ones >= 2, "expected active BFsd, got {res:?}");
+                } else {
+                    assert_eq!(ones, 0, "expected empty BFsd, got {res:?}");
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let n = std::sync::Arc::clone(&shared_node);
+            threads.push(std::thread::spawn(move || {
+                let item = n
+                    .dht_get_mutable_bep44(&[0x42u8; 32], "raivo-concurrent", Duration::from_millis(600))
+                    .unwrap();
+                assert!(!item.found);
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
 }

@@ -316,7 +316,21 @@ function splitTopLevel(s: string, sep: string): string[] {
   return parts;
 }
 
-function replaceTypstCalls(input: string): string {
+const MAX_TYPST_DEPTH = 32;
+const MAX_EQUATION_LENGTH = 16_384;
+
+function replaceTypstCalls(
+  input: string,
+  depth = 0,
+  throwOnDepthLimit = false
+): string {
+  if (depth >= MAX_TYPST_DEPTH) {
+    if (throwOnDepthLimit) {
+      throw new Error('Typst math nesting depth exceeded');
+    }
+    return input;
+  }
+
   let out = '';
   let i = 0;
   while (i < input.length) {
@@ -338,7 +352,7 @@ function replaceTypstCalls(input: string): string {
     if ((input[i] === '_' || input[i] === '^') && input[i + 1] === '(') {
       const close = findMatchingCloseParen(input, i + 1);
       if (close !== -1) {
-        const inner = replaceTypstCalls(input.slice(i + 2, close));
+        const inner = replaceTypstCalls(input.slice(i + 2, close), depth + 1, throwOnDepthLimit);
         out += `${input[i]}{${inner}}`;
         i = close + 1;
         continue;
@@ -360,35 +374,37 @@ function replaceTypstCalls(input: string): string {
           if (name === 'frac') {
             const args = splitTopLevel(rawArgStr, ',');
             if (args.length === 2) {
-              out += `\\frac{${replaceTypstCalls(args[0])}}{${replaceTypstCalls(args[1])}}`;
+              out += `\\frac{${replaceTypstCalls(args[0], depth + 1, throwOnDepthLimit)}}{${replaceTypstCalls(args[1], depth + 1, throwOnDepthLimit)}}`;
               i = close + 1;
               continue;
             }
           } else if (name === 'root') {
             const args = splitTopLevel(rawArgStr, ',');
             if (args.length === 2) {
-              out += `\\sqrt[${replaceTypstCalls(args[0])}]{${replaceTypstCalls(args[1])}}`;
+              out += `\\sqrt[${replaceTypstCalls(args[0], depth + 1, throwOnDepthLimit)}]{${replaceTypstCalls(args[1], depth + 1, throwOnDepthLimit)}}`;
               i = close + 1;
               continue;
             }
           } else if (name === 'binom') {
             const args = splitTopLevel(rawArgStr, ',');
             if (args.length === 2) {
-              out += `\\binom{${replaceTypstCalls(args[0])}}{${replaceTypstCalls(args[1])}}`;
+              out += `\\binom{${replaceTypstCalls(args[0], depth + 1, throwOnDepthLimit)}}{${replaceTypstCalls(args[1], depth + 1, throwOnDepthLimit)}}`;
               i = close + 1;
               continue;
             }
           } else if (name === 'mat') {
             const rows = splitTopLevel(rawArgStr, ';').map((row) =>
               splitTopLevel(row, ',')
-                .map((cell) => replaceTypstCalls(cell))
+                .map((cell) => replaceTypstCalls(cell, depth + 1, throwOnDepthLimit))
                 .join(' & ')
             );
             out += `\\begin{pmatrix} ${rows.join(' \\\\ ')} \\end{pmatrix}`;
             i = close + 1;
             continue;
           } else if (name === 'cases') {
-            const lines = splitTopLevel(rawArgStr, ',').map((line) => replaceTypstCalls(line));
+            const lines = splitTopLevel(rawArgStr, ',').map((line) =>
+              replaceTypstCalls(line, depth + 1, throwOnDepthLimit)
+            );
             out += `\\begin{cases} ${lines.join(' \\\\ ')} \\end{cases}`;
             i = close + 1;
             continue;
@@ -398,7 +414,9 @@ function replaceTypstCalls(input: string): string {
             i = close + 1;
             continue;
           } else if (Object.prototype.hasOwnProperty.call(TYPST_UNARY_FUNCS, name)) {
-            out += TYPST_UNARY_FUNCS[name](replaceTypstCalls(rawArgStr));
+            out += TYPST_UNARY_FUNCS[name](
+              replaceTypstCalls(rawArgStr, depth + 1, throwOnDepthLimit)
+            );
             i = close + 1;
             continue;
           }
@@ -416,12 +434,15 @@ function replaceTypstCalls(input: string): string {
  * Translates common Typst math notation into KaTeX-compatible LaTeX while leaving already-valid
  * LaTeX backslash commands untouched.
  */
-export function typstMathToLatex(raw: string): string {
+export function typstMathToLatex(
+  raw: string,
+  opts?: { throwOnDepthLimit?: boolean }
+): string {
   let s = stripOuterMathDelimiters(raw);
   if (!s) return s;
 
   // 1. Structural calls, quoted strings, and parenthesized sub/superscripts
-  s = replaceTypstCalls(s);
+  s = replaceTypstCalls(s, 0, opts?.throwOnDepthLimit ?? false);
 
   // 2. Protect `\text{...}` and `\operatorname{...}` payloads during token replacements
   const protectedChunks: string[] = [];
@@ -483,6 +504,14 @@ export function renderEquationToHtml(
   if (!cleaned) {
     return { ok: false, html: '', normalizedTex: '', error: 'Empty math expression' };
   }
+  if (cleaned.length > MAX_EQUATION_LENGTH) {
+    return {
+      ok: false,
+      html: escapeHtmlAttr(cleaned),
+      normalizedTex: cleaned,
+      error: 'Math expression exceeds maximum length',
+    };
+  }
   if (syntax === 'mathml') {
     return {
       ok: false,
@@ -492,8 +521,10 @@ export function renderEquationToHtml(
     };
   }
 
-  const normalizedTex = syntax === 'typst' ? typstMathToLatex(cleaned) : cleaned;
+  let normalizedTex = cleaned;
   try {
+    normalizedTex =
+      syntax === 'typst' ? typstMathToLatex(cleaned, { throwOnDepthLimit: true }) : cleaned;
     let untrustedHit = false;
     const html = katex.renderToString(normalizedTex, {
       displayMode,

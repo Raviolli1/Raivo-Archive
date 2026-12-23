@@ -533,12 +533,79 @@ fn is_onion_host(host: &str) -> bool {
     norm == "onion" || norm.ends_with(".onion")
 }
 
+fn redact_proxy_for_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("***");
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(Some("***"));
+            }
+            return parsed.to_string();
+        }
+        return trimmed.to_owned();
+    }
+    if let Some((_, rhs)) = trimmed.rsplit_once('@') {
+        return format!("***@{rhs}");
+    }
+    trimmed.to_owned()
+}
+
+fn percent_decode_component(input: &str, transport_label: &str) -> Result<String, ManifestError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ManifestError::Transport {
+                    transport: transport_label.to_owned(),
+                    message: "truncated percent-encoding in proxy credentials".into(),
+                });
+            }
+            let nibble = |b: u8| -> Result<u8, ManifestError> {
+                match b {
+                    b'0'..=b'9' => Ok(b - b'0'),
+                    b'a'..=b'f' => Ok(b - b'a' + 10),
+                    b'A'..=b'F' => Ok(b - b'A' + 10),
+                    _ => Err(ManifestError::Transport {
+                        transport: transport_label.to_owned(),
+                        message: "invalid hex digit in proxy credentials".into(),
+                    }),
+                }
+            };
+            let hi = nibble(bytes[i + 1])?;
+            let lo = nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ManifestError::Transport {
+        transport: transport_label.to_owned(),
+        message: "non-UTF-8 percent-encoded proxy credentials".into(),
+    })
+}
+
+fn auth_origin_matches(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    let host_a = a.host_str().map(|h| h.to_ascii_lowercase());
+    let host_b = b.host_str().map(|h| h.to_ascii_lowercase());
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && host_a.is_some()
+        && host_a == host_b
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NormalizedProxy {
     reqwest_url: String,
     is_socks5h: bool,
-    /// Bare `host:port` when unauthenticated `socks5h` (used by raw RFC 1928 `open_tcp_or_socks5h`).
+    /// `host:port` (IPv6 bracketed) for raw RFC 1928 / RFC 1929 `open_tcp_or_socks5h`.
     raw_socks5_addr: Option<String>,
+    /// Decoded optional `(username, password)` for RFC 1929 SOCKS5 auth.
+    socks5_auth: Option<(String, String)>,
 }
 
 impl NormalizedProxy {
@@ -546,10 +613,11 @@ impl NormalizedProxy {
         let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
+        let redacted = redact_proxy_for_error(trimmed);
         if trimmed.contains('\\') {
             return Err(ManifestError::Transport {
                 transport: transport_label.to_owned(),
-                message: format!("invalid proxy '{trimmed}': backslashes are not allowed"),
+                message: format!("invalid proxy '{redacted}': backslashes are not allowed"),
             });
         }
         let (reqwest_url, is_socks5h) = if let Some(rest) = trimmed
@@ -580,7 +648,7 @@ impl NormalizedProxy {
         } else if trimmed.contains("://") {
             return Err(ManifestError::Transport {
                 transport: transport_label.to_owned(),
-                message: format!("unsupported proxy scheme in '{trimmed}'"),
+                message: format!("unsupported proxy scheme in '{redacted}'"),
             });
         } else {
             (format!("socks5h://{trimmed}"), true)
@@ -588,19 +656,33 @@ impl NormalizedProxy {
 
         let parsed = reqwest::Url::parse(&reqwest_url).map_err(|e| ManifestError::Transport {
             transport: transport_label.to_owned(),
-            message: format!("invalid proxy '{trimmed}': {e}"),
+            message: format!("invalid proxy '{redacted}': {e}"),
         })?;
         let Some(host) = parsed.host_str() else {
             return Err(ManifestError::Transport {
                 transport: transport_label.to_owned(),
-                message: format!("proxy '{trimmed}' is missing a host"),
+                message: format!("proxy '{redacted}' is missing a host"),
             });
         };
-        let raw_socks5_addr = if is_socks5h
-            && parsed.username().is_empty()
-            && parsed.password().is_none()
+        let host_fmt = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        let raw_socks5_addr = if is_socks5h {
+            parsed.port().map(|p| format!("{host_fmt}:{p}"))
+        } else {
+            None
+        };
+        let socks5_auth = if is_socks5h
+            && (!parsed.username().is_empty() || parsed.password().is_some())
         {
-            parsed.port().map(|p| format!("{host}:{p}"))
+            let user = percent_decode_component(parsed.username(), transport_label)?;
+            let pass = match parsed.password() {
+                Some(p) => percent_decode_component(p, transport_label)?,
+                None => String::new(),
+            };
+            Some((user, pass))
         } else {
             None
         };
@@ -608,6 +690,7 @@ impl NormalizedProxy {
             reqwest_url,
             is_socks5h,
             raw_socks5_addr,
+            socks5_auth,
         }))
     }
 }
@@ -654,32 +737,41 @@ fn build_guarded_http_client(
     proxy: Option<&NormalizedProxy>,
     timeout: Duration,
     user_agent: &str,
+    follow_redirects: bool,
 ) -> Result<reqwest::blocking::Client, ManifestError> {
-    let has_socks5h = proxy.is_some_and(|p| p.is_socks5h);
-    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many HTTP redirects");
-        }
-        let target = attempt.url();
-        if !matches!(target.scheme(), "http" | "https") {
-            return attempt.error("refusing HTTP redirect to non-http/https scheme");
-        }
-        if !has_socks5h && target.host_str().is_some_and(is_onion_host) {
-            return attempt.error(
-                "refusing HTTP redirect to .onion host without a SOCKS5h proxy (DNS leak protection)",
-            );
-        }
-        attempt.follow()
-    });
+    let redirect_policy = if follow_redirects {
+        let has_socks5h = proxy.is_some_and(|p| p.is_socks5h);
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many HTTP redirects");
+            }
+            let target = attempt.url();
+            if !matches!(target.scheme(), "http" | "https") {
+                return attempt.error("refusing HTTP redirect to non-http/https scheme");
+            }
+            if !has_socks5h && target.host_str().is_some_and(is_onion_host) {
+                return attempt.error(
+                    "refusing HTTP redirect to .onion host without a SOCKS5h proxy (DNS leak protection)",
+                );
+            }
+            attempt.follow()
+        })
+    } else {
+        reqwest::redirect::Policy::none()
+    };
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .redirect(redirect_policy)
         .user_agent(user_agent);
     if let Some(p) = proxy {
-        let reqwest_proxy = reqwest::Proxy::all(&p.reqwest_url).map_err(|e| ManifestError::Transport {
-            transport: transport_label.to_owned(),
-            message: format!("invalid SOCKS5h proxy '{}': {e}", p.reqwest_url),
-        })?;
+        let reqwest_proxy =
+            reqwest::Proxy::all(&p.reqwest_url).map_err(|e| ManifestError::Transport {
+                transport: transport_label.to_owned(),
+                message: format!(
+                    "invalid SOCKS5h proxy '{}': {e}",
+                    redact_proxy_for_error(&p.reqwest_url)
+                ),
+            })?;
         builder = builder.proxy(reqwest_proxy);
     }
     builder.build().map_err(|e| ManifestError::Transport {
@@ -722,6 +814,7 @@ pub fn fetch_http_bytes(
             proxy.as_ref(),
             timeout,
             "raivo-archive/0.2",
+            true,
         )?;
         let resp = client
             .get(parsed_url)
@@ -762,8 +855,8 @@ pub fn fetch_http_bytes(
         });
     }
 
-    let raw_proxy = proxy.as_ref().and_then(|p| p.raw_socks5_addr.as_deref());
-    let mut stream = open_tcp_or_socks5h(&parsed.host, parsed.port, raw_proxy, timeout)?;
+    let mut stream =
+        open_tcp_or_socks5h_with_proxy(&parsed.host, parsed.port, proxy.as_ref(), timeout)?;
 
     let host_header = if parsed.port == 80 {
         parsed.host.clone()
@@ -806,6 +899,91 @@ pub fn fetch_url_bytes(
     fetch_url_bytes_with_auth(url, socks5_proxy, timeout, max_bytes, accept, None)
 }
 
+fn send_get_with_auth_redirects(
+    parsed_url: reqwest::Url,
+    proxy: Option<&NormalizedProxy>,
+    timeout: Duration,
+    user_agent: &str,
+    accept: Option<&str>,
+    basic_auth: Option<(&str, Option<&str>)>,
+    transport_label: &str,
+) -> Result<reqwest::blocking::Response, ManifestError> {
+    if basic_auth.is_none() {
+        let client = build_guarded_http_client(transport_label, proxy, timeout, user_agent, true)?;
+        let mut req = client.get(parsed_url);
+        if let Some(acc) = accept {
+            req = req.header(reqwest::header::ACCEPT, acc);
+        }
+        return req.send().map_err(|e| ManifestError::Transport {
+            transport: transport_label.to_owned(),
+            message: format!("HTTP request failed: {}", format_reqwest_error(&e)),
+        });
+    }
+
+    let client = build_guarded_http_client(transport_label, proxy, timeout, user_agent, false)?;
+    let initial_url = parsed_url.clone();
+    let mut current_url = parsed_url;
+    let mut current_auth = basic_auth;
+
+    for hop in 0..=10 {
+        let mut req = client.get(current_url.clone());
+        if let Some(acc) = accept {
+            req = req.header(reqwest::header::ACCEPT, acc);
+        }
+        if let Some((user, pass)) = current_auth {
+            req = req.basic_auth(user, pass);
+        }
+        let resp = req.send().map_err(|e| ManifestError::Transport {
+            transport: transport_label.to_owned(),
+            message: format!("HTTP request failed: {}", format_reqwest_error(&e)),
+        })?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop == 10 {
+                return Err(ManifestError::Transport {
+                    transport: transport_label.to_owned(),
+                    message: "too many HTTP redirects".into(),
+                });
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| ManifestError::Transport {
+                    transport: transport_label.to_owned(),
+                    message: format!("HTTP redirect {status} missing valid Location header"),
+                })?;
+            let joined = current_url
+                .join(loc)
+                .map_err(|e| ManifestError::Transport {
+                    transport: transport_label.to_owned(),
+                    message: format!("invalid redirect Location '{loc}': {e}"),
+                })?;
+            let next_url = parse_and_guard_http_url(joined.as_str(), proxy)?;
+            if (initial_url.scheme() == "https" || current_url.scheme() == "https")
+                && next_url.scheme() == "http"
+            {
+                return Err(ManifestError::Transport {
+                    transport: transport_label.to_owned(),
+                    message: "refusing HTTPS-to-HTTP redirect downgrade on authenticated request"
+                        .into(),
+                });
+            }
+            if !auth_origin_matches(&initial_url, &next_url) {
+                current_auth = None;
+            }
+            current_url = next_url;
+            continue;
+        }
+        return Ok(resp);
+    }
+
+    Err(ManifestError::Transport {
+        transport: transport_label.to_owned(),
+        message: "too many HTTP redirects".into(),
+    })
+}
+
 /// Downloads arbitrary binary, JSON, or XML bytes over `http://` or `https://` with optional
 /// HTTP Basic Auth credentials (for authenticated OPDS 1.2/2.0 catalogs such as Calibre-Web,
 /// Kavita, Komga, or Standard Ebooks Patrons), optional `SOCKS5h` proxy, and `.onion` DNS-leak guard.
@@ -820,19 +998,15 @@ pub fn fetch_url_bytes_with_auth(
     let trimmed = url.trim();
     let proxy = NormalizedProxy::parse(socks5_proxy, trimmed)?;
     let parsed_url = parse_and_guard_http_url(trimmed, proxy.as_ref())?;
-    let client = build_guarded_http_client(trimmed, proxy.as_ref(), timeout, "raivo-archive/0.5")?;
-
-    let mut req = client.get(parsed_url);
-    if let Some(acc) = accept {
-        req = req.header(reqwest::header::ACCEPT, acc);
-    }
-    if let Some((user, pass)) = basic_auth {
-        req = req.basic_auth(user, pass);
-    }
-    let resp = req.send().map_err(|e| ManifestError::Transport {
-        transport: trimmed.to_owned(),
-        message: format!("HTTP request failed: {}", format_reqwest_error(&e)),
-    })?;
+    let resp = send_get_with_auth_redirects(
+        parsed_url,
+        proxy.as_ref(),
+        timeout,
+        "raivo-archive/0.5",
+        accept,
+        basic_auth,
+        trimmed,
+    )?;
     if !resp.status().is_success() {
         return Err(ManifestError::Transport {
             transport: trimmed.to_owned(),
@@ -872,19 +1046,15 @@ pub fn fetch_url_bytes_with_progress(
     let trimmed = url.trim();
     let proxy = NormalizedProxy::parse(socks5_proxy, trimmed)?;
     let parsed_url = parse_and_guard_http_url(trimmed, proxy.as_ref())?;
-    let client = build_guarded_http_client(trimmed, proxy.as_ref(), timeout, "raivo-archive/0.14")?;
-
-    let mut req = client.get(parsed_url);
-    if let Some(acc) = accept {
-        req = req.header(reqwest::header::ACCEPT, acc);
-    }
-    if let Some((user, pass)) = basic_auth {
-        req = req.basic_auth(user, pass);
-    }
-    let mut resp = req.send().map_err(|e| ManifestError::Transport {
-        transport: trimmed.to_owned(),
-        message: format!("HTTP request failed: {}", format_reqwest_error(&e)),
-    })?;
+    let mut resp = send_get_with_auth_redirects(
+        parsed_url,
+        proxy.as_ref(),
+        timeout,
+        "raivo-archive/0.14",
+        accept,
+        basic_auth,
+        trimmed,
+    )?;
     if !resp.status().is_success() {
         return Err(ManifestError::Transport {
             transport: trimmed.to_owned(),
@@ -963,7 +1133,8 @@ pub fn fetch_url_range_bytes(
     let trimmed = url.trim();
     let proxy = NormalizedProxy::parse(socks5_proxy, trimmed)?;
     let parsed_url = parse_and_guard_http_url(trimmed, proxy.as_ref())?;
-    let client = build_guarded_http_client(trimmed, proxy.as_ref(), timeout, "raivo-archive/0.12")?;
+    let client =
+        build_guarded_http_client(trimmed, proxy.as_ref(), timeout, "raivo-archive/0.12", true)?;
 
     let range_header = format!("bytes={range_start}-{range_end_inclusive}");
     let resp = client
@@ -1537,6 +1708,7 @@ fn connect_tcp_with_timeout(
 
 /// Opens a TCP connection either directly or via an RFC 1928 `SOCKS5h` proxy (`ATYP = 0x03`,
 /// remote hostname resolution so `.onion` addresses never touch local DNS).
+#[cfg(test)]
 fn open_tcp_or_socks5h(
     target_host: &str,
     target_port: u16,
@@ -1544,15 +1716,24 @@ fn open_tcp_or_socks5h(
     timeout: Duration,
 ) -> Result<TcpStream, ManifestError> {
     let normalized = NormalizedProxy::parse(socks5_proxy, target_host)?;
-    let raw_proxy = match normalized.as_ref() {
-        None => None,
+    open_tcp_or_socks5h_with_proxy(target_host, target_port, normalized.as_ref(), timeout)
+}
+
+fn open_tcp_or_socks5h_with_proxy(
+    target_host: &str,
+    target_port: u16,
+    normalized: Option<&NormalizedProxy>,
+    timeout: Duration,
+) -> Result<TcpStream, ManifestError> {
+    let (raw_proxy, socks5_auth) = match normalized {
+        None => (None, None),
         Some(p) if p.is_socks5h => {
             if let Some(ref addr) = p.raw_socks5_addr {
-                Some(addr.as_str())
+                (Some(addr.as_str()), p.socks5_auth.as_ref())
             } else {
                 return Err(ManifestError::Transport {
                     transport: target_host.to_owned(),
-                    message: "raw SOCKS5h tunnel requires unauthenticated host:port proxy".into(),
+                    message: "SOCKS5h proxy URL is missing an explicit port".into(),
                 });
             }
         }
@@ -1588,18 +1769,67 @@ fn open_tcp_or_socks5h(
             stream.set_read_timeout(Some(timeout))?;
             stream.set_write_timeout(Some(timeout))?;
 
-            // 1. SOCKS5 greeting: VER=5, NMETHODS=1, NO_AUTH=0
-            stream.write_all(&[0x05, 0x01, 0x00])?;
+            // 1. SOCKS5 greeting: offer NO_AUTH (0x00) and USERNAME/PASSWORD (0x02) when auth is configured.
+            let greeting: &[u8] = if socks5_auth.is_some() {
+                &[0x05, 0x02, 0x00, 0x02]
+            } else {
+                &[0x05, 0x01, 0x00]
+            };
+            stream.write_all(greeting)?;
             let mut resp = [0u8; 2];
             stream.read_exact(&mut resp)?;
-            if resp != [0x05, 0x00] {
+            if resp[0] != 0x05 {
                 return Err(ManifestError::Transport {
                     transport: format!("socks5h://{proxy_addr}"),
-                    message: format!(
-                        "SOCKS5h proxy rejected no-auth handshake: {:02x?}",
-                        resp
-                    ),
+                    message: format!("SOCKS5h proxy returned invalid version 0x{:02x}", resp[0]),
                 });
+            }
+            match resp[1] {
+                0x00 => {}
+                0x02 => {
+                    let Some((user, pass)) = socks5_auth else {
+                        return Err(ManifestError::Transport {
+                            transport: format!("socks5h://{proxy_addr}"),
+                            message: "SOCKS5h proxy requires username/password authentication"
+                                .into(),
+                        });
+                    };
+                    let u_bytes = user.as_bytes();
+                    let p_bytes = pass.as_bytes();
+                    if u_bytes.len() > 255 || p_bytes.len() > 255 {
+                        return Err(ManifestError::Transport {
+                            transport: format!("socks5h://{proxy_addr}"),
+                            message: "SOCKS5h username or password exceeds 255-byte RFC 1929 limit"
+                                .into(),
+                        });
+                    }
+                    let mut auth_pkt = Vec::with_capacity(3 + u_bytes.len() + p_bytes.len());
+                    auth_pkt.push(0x01);
+                    auth_pkt.push(u_bytes.len() as u8);
+                    auth_pkt.extend_from_slice(u_bytes);
+                    auth_pkt.push(p_bytes.len() as u8);
+                    auth_pkt.extend_from_slice(p_bytes);
+                    stream.write_all(&auth_pkt)?;
+                    let mut auth_resp = [0u8; 2];
+                    stream.read_exact(&mut auth_resp)?;
+                    if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
+                        return Err(ManifestError::Transport {
+                            transport: format!("socks5h://{proxy_addr}"),
+                            message: format!(
+                                "SOCKS5h proxy rejected credentials (status 0x{:02x})",
+                                auth_resp[1]
+                            ),
+                        });
+                    }
+                }
+                method => {
+                    return Err(ManifestError::Transport {
+                        transport: format!("socks5h://{proxy_addr}"),
+                        message: format!(
+                            "SOCKS5h proxy selected unacceptable auth method 0x{method:02x}"
+                        ),
+                    });
+                }
             }
 
             // 2. CONNECT with ATYP=0x03 (DOMAINNAME) -> remote DNS inside Tor/arti!
@@ -1808,8 +2038,8 @@ impl WsClient {
                 message: "refusing to connect to .onion WebSocket without a SOCKS5h proxy (DNS leak protection)".into(),
             });
         }
-        let raw_proxy = proxy.as_ref().and_then(|p| p.raw_socks5_addr.as_deref());
-        let tcp = open_tcp_or_socks5h(&parsed.host, parsed.port, raw_proxy, timeout)?;
+        let tcp =
+            open_tcp_or_socks5h_with_proxy(&parsed.host, parsed.port, proxy.as_ref(), timeout)?;
         let mut stream = if use_tls {
             let connector = TlsConnector::new().map_err(|e| ManifestError::Transport {
                 transport: trimmed.to_owned(),
@@ -2789,5 +3019,208 @@ mod tests {
             "redirect must be blocked in fetch_url_range_bytes, got: {e3}"
         );
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn authenticated_socks5h_tunnel_negotiates_rfc1929_and_redacts_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut greet = [0u8; 4];
+            s.read_exact(&mut greet).unwrap();
+            assert_eq!(greet, [0x05, 0x02, 0x00, 0x02]);
+            s.write_all(&[0x05, 0x02]).unwrap();
+
+            let mut auth_head = [0u8; 2];
+            s.read_exact(&mut auth_head).unwrap();
+            assert_eq!(auth_head[0], 0x01);
+            let mut user = vec![0u8; usize::from(auth_head[1])];
+            s.read_exact(&mut user).unwrap();
+            let mut plen = [0u8; 1];
+            s.read_exact(&mut plen).unwrap();
+            let mut pass = vec![0u8; usize::from(plen[0])];
+            s.read_exact(&mut pass).unwrap();
+            assert_eq!(String::from_utf8(user).unwrap(), "u:1");
+            assert_eq!(String::from_utf8(pass).unwrap(), "p+w");
+            s.write_all(&[0x01, 0x00]).unwrap();
+
+            let mut req_head = [0u8; 5];
+            s.read_exact(&mut req_head).unwrap();
+            assert_eq!(&req_head[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let mut rest = vec![0u8; usize::from(req_head[4]) + 2];
+            s.read_exact(&mut rest).unwrap();
+            assert_eq!(&rest[..rest.len() - 2], b"example.onion");
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+                .unwrap();
+        });
+
+        let proxy_url = format!("socks5h://u%3A1:p%2Bw@{addr}");
+        let stream =
+            open_tcp_or_socks5h("example.onion", 80, Some(&proxy_url), Duration::from_secs(2))
+                .unwrap();
+        drop(stream);
+        srv.join().unwrap();
+
+        let bad_err = NormalizedProxy::parse(
+            Some("socks5h://alice:ULTRASECRET@bad\\host:1080"),
+            "test",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!bad_err.contains("ULTRASECRET"), "password leaked in error: {bad_err}");
+
+        // (a) fetch_http_bytes preserves RFC 1929 auth through open_tcp_or_socks5h_with_proxy
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_srv = thread::spawn(move || {
+            let (mut s, _) = http_listener.accept().unwrap();
+            let mut greet = [0u8; 4];
+            s.read_exact(&mut greet).unwrap();
+            assert_eq!(greet, [0x05, 0x02, 0x00, 0x02]);
+            s.write_all(&[0x05, 0x02]).unwrap();
+            let mut auth_head = [0u8; 2];
+            s.read_exact(&mut auth_head).unwrap();
+            let mut user = vec![0u8; usize::from(auth_head[1])];
+            s.read_exact(&mut user).unwrap();
+            let mut plen = [0u8; 1];
+            s.read_exact(&mut plen).unwrap();
+            let mut pass = vec![0u8; usize::from(plen[0])];
+            s.read_exact(&mut pass).unwrap();
+            assert_eq!(String::from_utf8(user).unwrap(), "u:1");
+            assert_eq!(String::from_utf8(pass).unwrap(), "p+w");
+            s.write_all(&[0x01, 0x00]).unwrap();
+            let mut req_head = [0u8; 5];
+            s.read_exact(&mut req_head).unwrap();
+            assert_eq!(&req_head[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let mut rest = vec![0u8; usize::from(req_head[4]) + 2];
+            s.read_exact(&mut rest).unwrap();
+            assert_eq!(&rest[..rest.len() - 2], b"example.onion");
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+                .unwrap();
+            let mut http_req = [0u8; 512];
+            let _ = s.read(&mut http_req);
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            )
+            .unwrap();
+        });
+        let http_proxy_url = format!("socks5h://u%3A1:p%2Bw@{http_addr}");
+        let body = fetch_http_bytes(
+            "http://example.onion/m.json",
+            Some(&http_proxy_url),
+            Duration::from_secs(2),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(body, br#"{"ok":true}"#);
+        http_srv.join().unwrap();
+
+        // (b) WsClient::connect must fail closed on a non-SOCKS5h http:// proxy
+        let ws_err = WsClient::connect(
+            "ws://127.0.0.1:9999/",
+            Some("http://127.0.0.1:8080"),
+            Duration::from_secs(1),
+        )
+        .err()
+        .expect("WsClient::connect must reject non-SOCKS5h proxy")
+        .to_string();
+        assert!(
+            ws_err.contains("refusing non-SOCKS5h proxy"),
+            "unexpected WsClient proxy error: {ws_err}"
+        );
+    }
+
+    #[test]
+    fn fetch_url_bytes_with_auth_keeps_same_origin_and_strips_cross_origin_redirects() {
+        use std::sync::{Arc, Mutex};
+
+        let target_auth: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let target_auth_srv = Arc::clone(&target_auth);
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_srv = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = target.accept() {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let auth = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                        .map(|l| l.to_owned());
+                    target_auth_srv.lock().unwrap().push(auth);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                }
+            }
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_srv = thread::spawn(move || {
+            // Request 1: same-origin redirect -> /final
+            if let Ok((mut s, _)) = origin.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+            // Request 1 follow-up: /final checks Authorization is kept
+            if let Ok((mut s, _)) = origin.accept() {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let has_auth = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("authorization: basic "));
+                let body = if has_auth { "same-ok" } else { "missing" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+            // Request 2: cross-origin redirect -> target_addr (different port = different origin)
+            if let Ok((mut s, _)) = origin.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let body_same = fetch_url_bytes_with_auth(
+            &format!("http://{origin_addr}/same"),
+            None,
+            Duration::from_secs(3),
+            1024,
+            None,
+            Some(("alice", Some("pw"))),
+        )
+        .unwrap();
+        assert_eq!(body_same, b"same-ok");
+
+        let body_cross = fetch_url_bytes_with_auth(
+            &format!("http://{origin_addr}/cross"),
+            None,
+            Duration::from_secs(3),
+            1024,
+            None,
+            Some(("alice", Some("pw"))),
+        )
+        .unwrap();
+        assert_eq!(body_cross, b"ok");
+        assert_eq!(target_auth.lock().unwrap()[0], None, "Basic Auth must be stripped cross-origin");
+
+        // Trigger second connection so target_srv exits cleanly.
+        let _ = fetch_url_bytes(&format!("http://{target_addr}/done"), None, Duration::from_secs(2), 1024, None);
+
+        origin_srv.join().unwrap();
+        target_srv.join().unwrap();
     }
 }

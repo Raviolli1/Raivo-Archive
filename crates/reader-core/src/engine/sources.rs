@@ -362,8 +362,9 @@ impl ReaderEngine {
     /// Subscribes to a curator from a validated [`CuratorInvite`].
     pub fn subscribe_invite(
         &self,
-        invite: CuratorInvite,
+        mut invite: CuratorInvite,
     ) -> Result<Vec<CuratorSubscription>, ReaderCoreError> {
+        invite.local_shard_dir = None;
         let sub = invite.to_subscription()?;
         let cid = sub.curator_id()?;
         let mut store = lock_unpoisoned(&self.subscriptions);
@@ -405,7 +406,9 @@ impl ReaderEngine {
                     continue;
                 }
             }
-            store.upsert(invite.to_subscription()?)?;
+            let mut sanitized = invite.clone();
+            sanitized.local_shard_dir = None;
+            store.upsert(sanitized.to_subscription()?)?;
             invalidate_ids.push(cid);
             imported += 1;
         }
@@ -424,11 +427,15 @@ impl ReaderEngine {
     /// Downloads and validates a remote [`CuratorPack`] JSON URL, respecting configured SOCKS5 proxy.
     pub fn fetch_curator_pack_url(&self, url: &str) -> Result<CuratorPack, ReaderCoreError> {
         let socks5_proxy = self.resolve_http_proxy_policy()?;
-        Ok(fetch_curator_pack_from_url(
+        let mut pack = fetch_curator_pack_from_url(
             url,
             socks5_proxy.as_deref(),
             Duration::from_secs(15),
-        )?)
+        )?;
+        for inv in &mut pack.curators {
+            inv.local_shard_dir = None;
+        }
+        Ok(pack)
     }
 
     /// Generates a clickable `raivo://subscribe?...` invite link for an existing subscribed curator.
@@ -471,15 +478,43 @@ impl ReaderEngine {
         &self,
         canonical_id: &str,
     ) -> Result<Vec<CuratorSubscription>, ReaderCoreError> {
-        let recs = self.list_recommended_curators();
-        let rec = recs
-            .into_iter()
-            .find(|r| r.canonical_id == canonical_id)
-            .ok_or_else(|| {
-                ReaderCoreError::InvalidRequest(format!(
-                    "recommended curator '{canonical_id}' not found in verified manifests"
-                ))
-            })?;
+        let (rec, all_vouchers_local_only) = {
+            let store = lock_unpoisoned(&self.subscriptions);
+            let recs = store.recommended_curators();
+            let rec = recs
+                .into_iter()
+                .find(|r| r.canonical_id == canonical_id)
+                .ok_or_else(|| {
+                    ReaderCoreError::InvalidRequest(format!(
+                        "recommended curator '{canonical_id}' not found in verified manifests"
+                    ))
+                })?;
+            let all_local = !rec.recommended_by.is_empty()
+                && rec.recommended_by.iter().all(|alias| {
+                    store.subscriptions.iter().any(|s| {
+                        s.alias == *alias
+                            && s.local_shard_dir.is_some()
+                            && s.mirror_urls.is_empty()
+                            && s.nostr_relays.is_empty()
+                    })
+                });
+            (rec, all_local)
+        };
+
+        let trusted_local_dir = if all_vouchers_local_only {
+            rec.local_shard_dir.as_deref().and_then(|raw| {
+                let canon_root = std::fs::canonicalize(&self.data_dir).ok()?;
+                let canon_target = std::fs::canonicalize(raw).ok()?;
+                if canon_target.starts_with(&canon_root) && canon_target != canon_root {
+                    Some(canon_target.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
         let invite = CuratorInvite {
             alias: rec.alias,
             governance: rec.governance,
@@ -488,9 +523,19 @@ impl ReaderEngine {
             dht_salt: BEP44_DEFAULT_SALT.to_owned(),
             nostr_relays: rec.nostr_relays,
             mirror_urls: rec.mirror_urls,
-            local_shard_dir: rec.local_shard_dir,
+            local_shard_dir: trusted_local_dir,
         };
-        self.subscribe_invite(invite)
+        if invite.local_shard_dir.is_some() {
+            let sub = invite.to_subscription()?;
+            let cid = sub.curator_id()?;
+            let mut store = lock_unpoisoned(&self.subscriptions);
+            store.upsert(sub)?;
+            store.save_atomic(&self.subs_path)?;
+            lock_unpoisoned(&self.shard_cache).remove(&cid);
+            Ok(store.subscriptions.clone())
+        } else {
+            self.subscribe_invite(invite)
+        }
     }
 
     /// Synchronizes all enabled remote curator subscriptions (resolving Ed25519 / M-of-N signed
@@ -737,14 +782,20 @@ impl ReaderEngine {
         self.data_dir.join("shard_cache").join(slug)
     }
 
-    pub(super) fn opds_credentials_for(&self, catalog_id: Option<&str>) -> (Option<String>, Option<String>) {
+    pub(super) fn opds_credentials_for(
+        &self,
+        catalog_id: Option<&str>,
+        target_url: &str,
+    ) -> (Option<String>, Option<String>) {
         let Some(cid) = catalog_id else {
             return (None, None);
         };
         let store = lock_unpoisoned(&self.opds_catalogs);
         match store.find(cid) {
-            Some(c) => (c.username.clone(), c.password.clone()),
-            None => (None, None),
+            Some(c) if crate::opds::opds_auth_allowed_for_url(&c.url, target_url) => {
+                (c.username.clone(), c.password.clone())
+            }
+            _ => (None, None),
         }
     }
 

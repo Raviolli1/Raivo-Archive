@@ -57,9 +57,8 @@ impl ReaderEngine {
         if let Some(ctrl) = control {
             ctrl.paused.store(true, Ordering::SeqCst);
             ctrl.set_last_active_state(job.state.clone());
-            if let Some(hid) = ctrl.active_handle() {
-                let session = Arc::clone(&lock_unpoisoned(&self.session));
-                let _ = session.pause_torrent(hid);
+            if let Some((owner_session, hid)) = ctrl.active_handle() {
+                let _ = owner_session.pause_torrent(hid);
             }
         }
         job.state = DownloadState::Paused;
@@ -83,9 +82,8 @@ impl ReaderEngine {
         }
         let restored = if let Some(ctrl) = control {
             ctrl.paused.store(false, Ordering::SeqCst);
-            if let Some(hid) = ctrl.active_handle() {
-                let session = Arc::clone(&lock_unpoisoned(&self.session));
-                let _ = session.resume_torrent(hid);
+            if let Some((owner_session, hid)) = ctrl.active_handle() {
+                let _ = owner_session.resume_torrent(hid);
             }
             ctrl.last_active_state()
         } else {
@@ -104,9 +102,8 @@ impl ReaderEngine {
         if let Some(ctrl) = control {
             ctrl.cancelled.store(true, Ordering::SeqCst);
             ctrl.paused.store(false, Ordering::SeqCst);
-            if let Some(hid) = ctrl.active_handle() {
-                let session = Arc::clone(&lock_unpoisoned(&self.session));
-                let _ = session.remove_torrent(hid, true);
+            if let Some((owner_session, hid)) = ctrl.take_active_handle() {
+                let _ = owner_session.remove_torrent(hid, true);
             }
         }
         let mut jobs = lock_unpoisoned(&self.downloads);
@@ -644,7 +641,7 @@ impl ReaderEngine {
                     .iter()
                     .find(|m| m.oa_pdf_url.as_deref().map(str::trim) == Some(trimmed))
                     .and_then(|m| m.opds_catalog_id.as_deref());
-                let (u, p) = self.opds_credentials_for(matching_opds_id);
+                let (u, p) = self.opds_credentials_for(matching_opds_id, trimmed);
 
                 match self.download_via_open_access_url_with_auth(
                     trimmed,
@@ -745,13 +742,12 @@ impl ReaderEngine {
                 }
             }
 
-            let (auth_user, auth_pass) =
-                self.opds_credentials_for(mirror.opds_catalog_id.as_deref());
-
             // 6c. Alternate direct open-access / OPDS acquisition URL
             if let Some(ref alt_url) = mirror.oa_pdf_url {
                 let trimmed = alt_url.trim();
                 if !trimmed.is_empty() && req.doc.oa_pdf_url.as_deref().map(str::trim) != Some(trimmed) {
+                    let (auth_user, auth_pass) =
+                        self.opds_credentials_for(mirror.opds_catalog_id.as_deref(), trimmed);
                     self.enter_download_phase(job, control, DownloadState::FetchingOpenAccess, 78.0)?;
                     match self.download_via_open_access_url_with_auth(
                         trimmed,
@@ -778,24 +774,28 @@ impl ReaderEngine {
             if let Some(ref entry_url) = mirror.opds_entry_url {
                 let trimmed_entry = entry_url.trim();
                 if !trimmed_entry.is_empty() {
+                    let (entry_user, entry_pass) =
+                        self.opds_credentials_for(mirror.opds_catalog_id.as_deref(), trimmed_entry);
                     self.enter_download_phase(job, control, DownloadState::FetchingOpenAccess, 80.0)?;
                     match self.resolve_http_proxy_policy().and_then(|proxy| {
                         resolve_opds_acquisition_url(
                             trimmed_entry,
                             expected_fmt,
-                            auth_user.as_deref(),
-                            auth_pass.as_deref(),
+                            entry_user.as_deref(),
+                            entry_pass.as_deref(),
                             proxy.as_deref(),
                             Duration::from_secs(12),
                         )
                     }) {
                         Ok((resolved_url, resolved_fmt)) => {
+                            let (dl_user, dl_pass) = self
+                                .opds_credentials_for(mirror.opds_catalog_id.as_deref(), &resolved_url);
                             match self.download_via_open_access_url_with_auth(
                                 &resolved_url,
                                 expected_sha,
                                 &resolved_fmt,
-                                auth_user.as_deref(),
-                                auth_pass.as_deref(),
+                                dl_user.as_deref(),
+                                dl_pass.as_deref(),
                                 Some((job, control)),
                             ) {
                                 Ok(bytes) => return Ok((bytes, "opds-promoted".to_owned())),
@@ -828,7 +828,7 @@ impl ReaderEngine {
         job: &mut DownloadJob,
         control: &Arc<DownloadControl>,
     ) -> Result<(), ReaderCoreError> {
-        control.set_active_handle(Some(handle_id));
+        control.set_active_handle(Some((Arc::clone(session), handle_id)));
         let mut active_deadline = Instant::now() + timeout;
         let mut was_paused = false;
         loop {

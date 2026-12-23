@@ -16,10 +16,10 @@ use clap::{Parser, ValueEnum};
 use manifest::{parse_human_size_bytes, SwarmTrackerFilter, BEP44_DEFAULT_SALT};
 use pin_daemon::{
     load_candidates_from_path, parse_byte_budget, parse_curator_specs_with_policy, BalancerConfig,
-    CuratorCatalogResolver, KillSwitchSupervisor, PinBackendConfig, PinDaemon, PinDaemonConfig,
-    PinDaemonError, PrivacyHealthStatus, PrivacyTransport, QbittorrentBackendConfig,
-    QbittorrentDriver, SwarmCandidate, SwarmTrackerCatalogResolver, WatchDirDriver,
-    DEFAULT_QBIT_TAG,
+    CuratorCatalogResolver, KillSwitchDecision, KillSwitchSupervisor, PinBackendConfig, PinDaemon,
+    PinDaemonConfig, PinDaemonError, PrivacyHealthStatus, PrivacyTransport,
+    QbittorrentBackendConfig, QbittorrentDriver, SwarmCandidate, SwarmTrackerCatalogResolver,
+    WatchDirDriver, DEFAULT_QBIT_TAG,
 };
 use tracing::{error, info, warn};
 use web_ui::{DashboardSnapshot, SharedDashboardState, WebUiServer};
@@ -440,7 +440,7 @@ fn main() -> Result<()> {
 
     let transport = build_transport(&cli, has_external_backend)?;
     let effective_pack_proxy = match &transport {
-        PrivacyTransport::Socks5 { host, port, .. } => Some(format!("{host}:{port}")),
+        PrivacyTransport::Socks5 { .. } => transport.socks5h_proxy_url(),
         _ => manifest_proxy.clone(),
     };
     let backend = build_backend(&cli, effective_pack_proxy.clone())?;
@@ -705,80 +705,93 @@ fn main() -> Result<()> {
     // Continuous daemon loop (with 3s live telemetry refresh when `--web-ui` is enabled)
     let cycle_interval = Duration::from_secs(cli.interval_secs.max(1));
     loop {
-        match collect_cycle_candidates(
-            catalog_path.as_ref(),
-            curator_resolver.as_ref(),
-            tracker_resolver.as_ref(),
-            &daemon,
-        ) {
-            Ok(candidates) if !candidates.is_empty() => {
-                let scraper = daemon.create_scraper(&candidates);
-                match daemon.run_rebalance_cycle(&candidates, scraper.as_ref()) {
-                    Ok(rep) => {
-                        info!(
-                            pinned = rep.active_pins.len(),
-                            new_pins = rep.plan.pin.len(),
-                            evicted = rep.plan.evict.len(),
-                            used_bytes = rep.total_pinned_bytes,
-                            "completed rebalance cycle"
-                        );
-                        if let Some(ref state) = dashboard_state {
-                            let live = daemon.live_shard_statuses();
-                            if let Ok(mut guard) = state.write() {
-                                guard.record_cycle_success(&rep, live);
+        if let KillSwitchDecision::Tripped { reason } = daemon.enforce_privacy_kill_switch() {
+            error!(%reason, "privacy kill-switch tripped before rebalance cycle; skipping cycle");
+            if let Some(ref state) = dashboard_state {
+                let live = daemon.live_shard_statuses();
+                if let Ok(mut guard) = state.write() {
+                    guard.apply_live_shards(live);
+                    guard.record_cycle_error(&reason, true);
+                }
+            }
+        } else {
+            match collect_cycle_candidates(
+                catalog_path.as_ref(),
+                curator_resolver.as_ref(),
+                tracker_resolver.as_ref(),
+                &daemon,
+            ) {
+                Ok(candidates) if !candidates.is_empty() => {
+                    let scraper = daemon.create_scraper(&candidates);
+                    match daemon.run_rebalance_cycle(&candidates, scraper.as_ref()) {
+                        Ok(rep) => {
+                            info!(
+                                pinned = rep.active_pins.len(),
+                                new_pins = rep.plan.pin.len(),
+                                evicted = rep.plan.evict.len(),
+                                used_bytes = rep.total_pinned_bytes,
+                                "completed rebalance cycle"
+                            );
+                            if let Some(ref state) = dashboard_state {
+                                let live = daemon.live_shard_statuses();
+                                if let Ok(mut guard) = state.write() {
+                                    guard.record_cycle_success(&rep, live);
+                                }
                             }
                         }
-                    }
-                    Err(err) => {
-                        let kill_tripped = matches!(err, PinDaemonError::KillSwitchTripped(_));
-                        error!(%err, "rebalance cycle halted (kill-switch or backend error)");
-                        if let Some(ref state) = dashboard_state {
-                            if let Ok(mut guard) = state.write() {
-                                guard.record_cycle_error(&err.to_string(), kill_tripped);
+                        Err(err) => {
+                            let kill_tripped = matches!(err, PinDaemonError::KillSwitchTripped(_));
+                            error!(%err, "rebalance cycle halted (kill-switch or backend error)");
+                            if let Some(ref state) = dashboard_state {
+                                if let Ok(mut guard) = state.write() {
+                                    guard.record_cycle_error(&err.to_string(), kill_tripped);
+                                }
                             }
                         }
                     }
                 }
-            }
-            Ok(_) => {
-                warn!("no shard candidates resolved in this cycle; retrying after interval");
-                if let Some(ref state) = dashboard_state {
-                    let live = daemon.live_shard_statuses();
-                    if let Ok(mut guard) = state.write() {
-                        guard.apply_live_shards(live);
-                        guard.record_cycle_error(
-                            "no shard candidates resolved in latest cycle",
-                            false,
-                        );
+                Ok(_) => {
+                    warn!("no shard candidates resolved in this cycle; retrying after interval");
+                    if let Some(ref state) = dashboard_state {
+                        let live = daemon.live_shard_statuses();
+                        if let Ok(mut guard) = state.write() {
+                            guard.apply_live_shards(live);
+                            guard.record_cycle_error(
+                                "no shard candidates resolved in latest cycle",
+                                false,
+                            );
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                error!(%err, "failed to resolve pin candidates");
-                if let Some(ref state) = dashboard_state {
-                    if let Ok(mut guard) = state.write() {
-                        guard.record_cycle_error(&err.to_string(), false);
+                Err(err) => {
+                    error!(%err, "failed to resolve pin candidates");
+                    if let Some(ref state) = dashboard_state {
+                        if let Ok(mut guard) = state.write() {
+                            guard.record_cycle_error(&err.to_string(), false);
+                        }
                     }
                 }
             }
         }
 
-        if let Some(ref state) = dashboard_state {
-            let next_cycle = Instant::now() + cycle_interval;
-            let tick = Duration::from_secs(3);
-            loop {
-                let now = Instant::now();
-                if now >= next_cycle {
-                    break;
-                }
-                std::thread::sleep(tick.min(next_cycle - now));
+        let next_cycle = Instant::now() + cycle_interval;
+        let tick = Duration::from_secs(3);
+        loop {
+            let now = Instant::now();
+            if now >= next_cycle {
+                break;
+            }
+            std::thread::sleep(tick.min(next_cycle - now));
+            let ks = daemon.enforce_privacy_kill_switch();
+            if let Some(ref state) = dashboard_state {
                 let live = daemon.live_shard_statuses();
                 if let Ok(mut guard) = state.write() {
                     guard.apply_live_shards(live);
+                    if let KillSwitchDecision::Tripped { reason } = ks {
+                        guard.record_cycle_error(&reason, true);
+                    }
                 }
             }
-        } else {
-            std::thread::sleep(cycle_interval);
         }
     }
 }

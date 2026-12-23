@@ -41,6 +41,8 @@ pub enum ParquetIoError {
     Schema(#[from] SchemaError),
     #[error("corrupt piece_sha1_blob length {0}: not a multiple of 20 bytes")]
     InvalidPieceHashBlob(usize),
+    #[error("parquet schema mismatch: {0}")]
+    SchemaMismatch(String),
 }
 
 /// Returns the canonical Arrow schema for `container_offsets.parquet`.
@@ -261,37 +263,62 @@ pub fn read_records_parquet(path: &Path) -> Result<Vec<ContainerOffsetRecord>, P
     Ok(out)
 }
 
+const EXPECTED_COLS: usize = 24;
+
 fn decode_batch_into(
     batch: &RecordBatch,
     out: &mut Vec<ContainerOffsetRecord>,
 ) -> Result<(), ParquetIoError> {
-    let file_sha256 = downcast::<StringArray>(batch, 0);
-    let file_md5 = downcast::<StringArray>(batch, 1);
-    let bt2_merkle_root = downcast::<StringArray>(batch, 2);
-    let v1_infohash = downcast::<StringArray>(batch, 3);
-    let v2_infohash = downcast::<StringArray>(batch, 4);
-    let torrent_name = downcast::<StringArray>(batch, 5);
-    let torrent_file_index = downcast::<UInt32Array>(batch, 6);
-    let torrent_file_path = downcast::<StringArray>(batch, 7);
-    let inner_path = downcast::<StringArray>(batch, 8);
-    let container_type = downcast::<UInt8Array>(batch, 9);
-    let piece_length = downcast::<UInt32Array>(batch, 10);
-    let torrent_total_length = downcast::<UInt64Array>(batch, 11);
-    let start_piece = downcast::<UInt32Array>(batch, 12);
-    let end_piece = downcast::<UInt32Array>(batch, 13);
-    let piece_sha1_blob = downcast::<BinaryArray>(batch, 14);
-    let global_byte_offset = downcast::<UInt64Array>(batch, 15);
-    let intra_piece_offset = downcast::<UInt32Array>(batch, 16);
-    let container_byte_offset = downcast::<UInt64Array>(batch, 17);
-    let byte_length = downcast::<UInt64Array>(batch, 18);
-    let uncompressed_length = downcast::<UInt64Array>(batch, 19);
-    let compression_flag = downcast::<UInt8Array>(batch, 20);
-    let raw_compression_method = downcast::<UInt16Array>(batch, 21);
-    let crc32 = downcast::<UInt32Array>(batch, 22);
-    let local_header_offset = downcast::<UInt64Array>(batch, 23);
+    if batch.num_columns() < EXPECTED_COLS {
+        return Err(ParquetIoError::SchemaMismatch(format!(
+            "expected at least {EXPECTED_COLS} columns, got {}",
+            batch.num_columns()
+        )));
+    }
+    let file_sha256 = downcast::<StringArray>(batch, 0, "file_sha256")?;
+    let file_md5 = downcast::<StringArray>(batch, 1, "file_md5")?;
+    let bt2_merkle_root = downcast::<StringArray>(batch, 2, "bt2_merkle_root")?;
+    let v1_infohash = downcast::<StringArray>(batch, 3, "v1_infohash")?;
+    let v2_infohash = downcast::<StringArray>(batch, 4, "v2_infohash")?;
+    let torrent_name = downcast::<StringArray>(batch, 5, "torrent_name")?;
+    let torrent_file_index = downcast::<UInt32Array>(batch, 6, "torrent_file_index")?;
+    let torrent_file_path = downcast::<StringArray>(batch, 7, "torrent_file_path")?;
+    let inner_path = downcast::<StringArray>(batch, 8, "inner_path")?;
+    let container_type = downcast::<UInt8Array>(batch, 9, "container_type")?;
+    let piece_length = downcast::<UInt32Array>(batch, 10, "piece_length")?;
+    let torrent_total_length = downcast::<UInt64Array>(batch, 11, "torrent_total_length")?;
+    let start_piece = downcast::<UInt32Array>(batch, 12, "start_piece")?;
+    let end_piece = downcast::<UInt32Array>(batch, 13, "end_piece")?;
+    let piece_sha1_blob = downcast::<BinaryArray>(batch, 14, "piece_sha1_blob")?;
+    let global_byte_offset = downcast::<UInt64Array>(batch, 15, "global_byte_offset")?;
+    let intra_piece_offset = downcast::<UInt32Array>(batch, 16, "intra_piece_offset")?;
+    let container_byte_offset = downcast::<UInt64Array>(batch, 17, "container_byte_offset")?;
+    let byte_length = downcast::<UInt64Array>(batch, 18, "byte_length")?;
+    let uncompressed_length = downcast::<UInt64Array>(batch, 19, "uncompressed_length")?;
+    let compression_flag = downcast::<UInt8Array>(batch, 20, "compression_flag")?;
+    let raw_compression_method = downcast::<UInt16Array>(batch, 21, "raw_compression_method")?;
+    let crc32 = downcast::<UInt32Array>(batch, 22, "crc32")?;
+    let local_header_offset = downcast::<UInt64Array>(batch, 23, "local_header_offset")?;
 
     out.reserve(batch.num_rows());
     for row in 0..batch.num_rows() {
+        require_non_null(torrent_name, row, "torrent_name")?;
+        require_non_null(torrent_file_index, row, "torrent_file_index")?;
+        require_non_null(torrent_file_path, row, "torrent_file_path")?;
+        require_non_null(container_type, row, "container_type")?;
+        require_non_null(piece_length, row, "piece_length")?;
+        require_non_null(torrent_total_length, row, "torrent_total_length")?;
+        require_non_null(start_piece, row, "start_piece")?;
+        require_non_null(end_piece, row, "end_piece")?;
+        require_non_null(piece_sha1_blob, row, "piece_sha1_blob")?;
+        require_non_null(global_byte_offset, row, "global_byte_offset")?;
+        require_non_null(intra_piece_offset, row, "intra_piece_offset")?;
+        require_non_null(container_byte_offset, row, "container_byte_offset")?;
+        require_non_null(byte_length, row, "byte_length")?;
+        require_non_null(uncompressed_length, row, "uncompressed_length")?;
+        require_non_null(compression_flag, row, "compression_flag")?;
+        require_non_null(raw_compression_method, row, "raw_compression_method")?;
+
         let blob = piece_sha1_blob.value(row);
         if !blob.len().is_multiple_of(20) {
             return Err(ParquetIoError::InvalidPieceHashBlob(blob.len()));
@@ -336,12 +363,31 @@ fn decode_batch_into(
     Ok(())
 }
 
-fn downcast<T: Array + 'static>(batch: &RecordBatch, col: usize) -> &T {
-    batch
-        .column(col)
-        .as_any()
-        .downcast_ref::<T>()
-        .expect("column type matches canonical container_offset_arrow_schema")
+fn require_non_null(arr: &dyn Array, row: usize, name: &str) -> Result<(), ParquetIoError> {
+    if arr.is_null(row) {
+        return Err(ParquetIoError::SchemaMismatch(format!(
+            "unexpected NULL in required column '{name}' at row {row}"
+        )));
+    }
+    Ok(())
+}
+
+fn downcast<'a, T: Array + 'static>(
+    batch: &'a RecordBatch,
+    col: usize,
+    expected_name: &str,
+) -> Result<&'a T, ParquetIoError> {
+    let column = batch.columns().get(col).ok_or_else(|| {
+        ParquetIoError::SchemaMismatch(format!(
+            "missing column index {col} ('{expected_name}')"
+        ))
+    })?;
+    column.as_any().downcast_ref::<T>().ok_or_else(|| {
+        ParquetIoError::SchemaMismatch(format!(
+            "column {col} ('{expected_name}') has unexpected Arrow type {:?}",
+            column.data_type()
+        ))
+    })
 }
 
 fn opt_str(arr: &StringArray, row: usize) -> Option<String> {
@@ -370,4 +416,79 @@ pub fn write_records_jsonl(
     }
     writer.flush()?;
     Ok(records.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::Int32Array;
+
+    #[test]
+    fn read_records_parquet_wrong_column_types_returns_schema_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case 1: too few columns
+        let path_few = dir.path().join("few.parquet");
+        let schema_few = Arc::new(Schema::new(vec![Field::new("file_sha256", DataType::Utf8, true)]));
+        let batch_few = RecordBatch::try_new(
+            schema_few.clone(),
+            vec![Arc::new(StringArray::from(vec![Some("abc")]))],
+        )
+        .unwrap();
+        let mut w1 = ArrowWriter::try_new(File::create(&path_few).unwrap(), schema_few, None).unwrap();
+        w1.write(&batch_few).unwrap();
+        w1.close().unwrap();
+        assert!(matches!(
+            read_records_parquet(&path_few),
+            Err(ParquetIoError::SchemaMismatch(_))
+        ));
+
+        // Case 2: 24 columns with 1 row and wrong Arrow type on column 0
+        let path_bad = dir.path().join("bad_type.parquet");
+        let mut fields: Vec<Field> = container_offset_arrow_schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        fields[0] = Field::new("file_sha256", DataType::Int32, true);
+        let bad_schema = Arc::new(Schema::new(fields));
+        let valid_batch = records_to_batch(&[ContainerOffsetRecord {
+            file_sha256: Some("a".repeat(64)),
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: None,
+            v2_infohash: None,
+            torrent_name: "t".into(),
+            torrent_file_index: 0,
+            torrent_file_path: "t.zip".into(),
+            inner_path: None,
+            container_type: ContainerType::Zip,
+            piece_length: 16384,
+            torrent_total_length: 16384,
+            start_piece: 0,
+            end_piece: 0,
+            piece_sha1_list: vec![[0u8; 20]],
+            global_byte_offset: 0,
+            intra_piece_offset: 0,
+            container_byte_offset: 0,
+            byte_length: 1,
+            uncompressed_length: 1,
+            compression_flag: CompressionFlag::None,
+            raw_compression_method: 0,
+            crc32: None,
+            local_header_offset: None,
+        }])
+        .unwrap();
+        let mut bad_cols: Vec<Arc<dyn Array>> = valid_batch.columns().to_vec();
+        bad_cols[0] = Arc::new(Int32Array::from(vec![Some(1)]));
+        let bad_batch = RecordBatch::try_new(bad_schema.clone(), bad_cols).unwrap();
+        let mut w2 =
+            ArrowWriter::try_new(File::create(&path_bad).unwrap(), bad_schema, None).unwrap();
+        w2.write(&bad_batch).unwrap();
+        w2.close().unwrap();
+        assert!(matches!(
+            read_records_parquet(&path_bad),
+            Err(ParquetIoError::SchemaMismatch(_))
+        ));
+    }
 }

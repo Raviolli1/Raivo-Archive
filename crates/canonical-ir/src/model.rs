@@ -391,24 +391,35 @@ pub struct IngestedCanonicalBook {
     pub warnings: Vec<String>,
 }
 
+const MAX_AST_WALK_DEPTH: usize = 64;
+
 /// Appends plain text extracted from a [`Block`] to `out`.
 pub fn append_block_plain_text(block: &Block, out: &mut String) {
+    append_block_plain_text_depth(block, out, 0);
+}
+
+fn append_block_plain_text_depth(block: &Block, out: &mut String, depth: usize) {
+    if depth >= MAX_AST_WALK_DEPTH {
+        return;
+    }
     match block {
-        Block::Heading { c, .. } | Block::Paragraph { c, .. } => append_inlines_plain_text(c, out),
+        Block::Heading { c, .. } | Block::Paragraph { c, .. } => {
+            append_inlines_plain_text_depth(c, out, depth + 1);
+        }
         Block::BlockQuote { blocks } => {
             for b in blocks {
-                append_block_plain_text(b, out);
+                append_block_plain_text_depth(b, out, depth + 1);
                 out.push('\n');
             }
         }
         Block::Poem { title, stanzas } => {
             if let Some(t) = title {
-                append_inlines_plain_text(t, out);
+                append_inlines_plain_text_depth(t, out, depth + 1);
                 out.push('\n');
             }
             for stanza in stanzas {
                 for line in stanza {
-                    append_inlines_plain_text(line, out);
+                    append_inlines_plain_text_depth(line, out, depth + 1);
                     out.push('\n');
                 }
             }
@@ -421,7 +432,7 @@ pub fn append_block_plain_text(block: &Block, out: &mut String) {
             rows,
         } => {
             if let Some(cap) = caption {
-                append_inlines_plain_text(cap, out);
+                append_inlines_plain_text_depth(cap, out, depth + 1);
                 out.push('\n');
             }
             for row in headers.iter().chain(rows.iter()) {
@@ -429,7 +440,7 @@ pub fn append_block_plain_text(block: &Block, out: &mut String) {
                     if i > 0 {
                         out.push('\t');
                     }
-                    append_inlines_plain_text(cell, out);
+                    append_inlines_plain_text_depth(cell, out, depth + 1);
                 }
                 out.push('\n');
             }
@@ -437,7 +448,7 @@ pub fn append_block_plain_text(block: &Block, out: &mut String) {
         Block::List { items, .. } => {
             for item in items {
                 for b in item {
-                    append_block_plain_text(b, out);
+                    append_block_plain_text_depth(b, out, depth + 1);
                     out.push(' ');
                 }
                 out.push('\n');
@@ -447,7 +458,7 @@ pub fn append_block_plain_text(block: &Block, out: &mut String) {
             out.push_str(alt);
             if let Some(cap) = caption {
                 out.push(' ');
-                append_inlines_plain_text(cap, out);
+                append_inlines_plain_text_depth(cap, out, depth + 1);
             }
         }
         Block::PageBreak { .. } | Block::ThematicBreak => {}
@@ -456,6 +467,13 @@ pub fn append_block_plain_text(block: &Block, out: &mut String) {
 
 /// Appends plain text extracted from a slice of [`Inline`] nodes to `out`.
 pub fn append_inlines_plain_text(inlines: &[Inline], out: &mut String) {
+    append_inlines_plain_text_depth(inlines, out, 0);
+}
+
+fn append_inlines_plain_text_depth(inlines: &[Inline], out: &mut String, depth: usize) {
+    if depth >= MAX_AST_WALK_DEPTH {
+        return;
+    }
     for inline in inlines {
         match inline {
             Inline::Text { v } | Inline::Code { v } => out.push_str(v),
@@ -463,7 +481,7 @@ pub fn append_inlines_plain_text(inlines: &[Inline], out: &mut String) {
             | Inline::Strong { c }
             | Inline::Superscript { c }
             | Inline::Subscript { c }
-            | Inline::Link { c, .. } => append_inlines_plain_text(c, out),
+            | Inline::Link { c, .. } => append_inlines_plain_text_depth(c, out, depth + 1),
             Inline::MathInline { source, .. } => out.push_str(source),
             Inline::FootnoteRef { id } => {
                 out.push('[');

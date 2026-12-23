@@ -313,10 +313,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/lt-x64
-          key: libtorrent-2.0.16-boost-1.86.0-macos-x64-v1
+          key: libtorrent-2.0.16-boost-1.86.0-macos-x64-v2
 
       - name: Build libtorrent-rasterbar 2.0.16 with CMake + Boost 1.86 headers (macOS Intel)
         if: matrix.arch_label == 'x64' && steps.lt-x64-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           PREFIX="$HOME/lt-x64"
@@ -338,10 +340,12 @@ jobs:
           fi
           echo "Using preinstalled OpenSSL: $OSSL_PREFIX"
 
-          # Download Boost 1.86.0 headers ONLY (libtorrent 2.0.16 uses Boost header-only)
+          # Download and SHA-256-verify Boost 1.86.0 headers ONLY (libtorrent 2.0.16 uses Boost header-only)
+          BOOST_SHA256="1bed88e40401b2cb7a1f76d4bab499e352fa4d0c5f31c0dbae64e24d34d7513b"
           mkdir -p "$PREFIX/include" "$PREFIX/lib/cmake/Boost"
-          curl -fsSL "https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz" -o "$WORK/boost.tar.gz"
-          tar -xzf "$WORK/boost.tar.gz" -C "$WORK" boost_1_86_0/boost
+          curl -fsSL "https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.bz2" -o "$WORK/boost.tar.bz2"
+          echo "${BOOST_SHA256}  $WORK/boost.tar.bz2" | shasum -a 256 -c -
+          tar -xjf "$WORK/boost.tar.bz2" -C "$WORK" boost_1_86_0/boost
           mv "$WORK/boost_1_86_0/boost" "$PREFIX/include/boost"
 
           cat > "$PREFIX/lib/cmake/Boost/BoostConfig.cmake" <<'CMAKEOF'
@@ -365,8 +369,36 @@ jobs:
           endif()
           CMAKEOF
 
-          # Download and compile libtorrent-rasterbar 2.0.16 C++ library only (no Python/tests/examples)
+          # Verify libtorrent v2.0.16 tag commit prefix and release asset digest via GitHub API before building
+          TAG_SHA="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/arvidn/libtorrent/git/ref/tags/v2.0.16" | \
+            python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("object",{}).get("sha",""))')"
+          OBJ_TYPE="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/arvidn/libtorrent/git/ref/tags/v2.0.16" | \
+            python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("object",{}).get("type",""))')"
+          if [[ "$OBJ_TYPE" == "tag" ]]; then
+            COMMIT_SHA="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/arvidn/libtorrent/git/tags/${TAG_SHA}" | \
+              python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("object",{}).get("sha",""))')"
+          else
+            COMMIT_SHA="$TAG_SHA"
+          fi
+          if [[ ! "$COMMIT_SHA" == 0a49da5* ]]; then
+            echo "ERROR: Unexpected libtorrent v2.0.16 commit SHA '${COMMIT_SHA}' (expected prefix 0a49da5)" >&2
+            exit 1
+          fi
+          LT_DIGEST="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/arvidn/libtorrent/releases/tags/v2.0.16" | \
+            python3 -c 'import json,sys; rel=json.load(sys.stdin); assets=[a for a in rel.get("assets",[]) if a.get("name")=="libtorrent-rasterbar-2.0.16.tar.gz"]; print(assets[0].get("digest","") if assets else "")')"
+          if [[ ! "$LT_DIGEST" =~ ^sha256:([0-9a-f]{64})$ ]]; then
+            echo "ERROR: Missing or invalid sha256 digest for libtorrent-rasterbar-2.0.16.tar.gz: '${LT_DIGEST}'" >&2
+            exit 1
+          fi
+          LT_SHA256="${BASH_REMATCH[1]}"
+
+          # Download, SHA-256-verify, and compile libtorrent-rasterbar 2.0.16 C++ library only
           curl -fsSL "https://github.com/arvidn/libtorrent/releases/download/v2.0.16/libtorrent-rasterbar-2.0.16.tar.gz" -o "$WORK/lt.tar.gz"
+          echo "${LT_SHA256}  $WORK/lt.tar.gz" | shasum -a 256 -c -
           tar -xzf "$WORK/lt.tar.gz" -C "$WORK"
 
           cmake -S "$WORK/libtorrent-rasterbar-2.0.16" -B "$WORK/build-lt" \
@@ -392,7 +424,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/lt-x64
-          key: libtorrent-2.0.16-boost-1.86.0-macos-x64-v1
+          key: libtorrent-2.0.16-boost-1.86.0-macos-x64-v2
 
       - name: Configure libtorrent-rasterbar environment (macOS Intel)
         if: matrix.arch_label == 'x64'
@@ -444,26 +476,33 @@ jobs:
           npm run build
 
       - name: Verify native macOS Rust tests (libtorrent-bridge, reader-core, reader-tauri)
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
-          cargo test --target ${{ matrix.rust_target }} -p libtorrent-bridge -p reader-core -p reader-tauri -- --nocapture
+          cargo test --target "$RUST_TARGET" -p libtorrent-bridge -p reader-core -p reader-tauri -- --nocapture
 
       - name: Build macOS .app bundle via Tauri v2
         working-directory: apps/reader-tauri
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
-          npx --yes @tauri-apps/cli@2 build --target ${{ matrix.rust_target }} --bundles app --verbose
+          npx --yes @tauri-apps/cli@2 build --target "$RUST_TARGET" --bundles app --verbose
 
       - name: Bundle self-contained dylibs, ad-hoc sign, and package .dmg
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
         run: |
           mkdir -p release-assets
           VERSION="$(node -p "require('./apps/reader-tauri/src-tauri/tauri.conf.json').version")"
-          APP_BUNDLE="$(find "target/${{ matrix.rust_target }}/release/bundle/macos" "apps/reader-tauri/src-tauri/target/${{ matrix.rust_target }}/release/bundle/macos" -maxdepth 2 -name '*.app' 2>/dev/null | head -n 1 || true)"
+          APP_BUNDLE="$(find "target/${RUST_TARGET}/release/bundle/macos" "apps/reader-tauri/src-tauri/target/${RUST_TARGET}/release/bundle/macos" -maxdepth 2 -name '*.app' 2>/dev/null | head -n 1 || true)"
           if [[ -z "$APP_BUNDLE" ]]; then
-            echo "ERROR: No .app bundle produced for ${{ matrix.rust_target }}!" >&2
+            echo "ERROR: No .app bundle produced for ${RUST_TARGET}!" >&2
             exit 1
           fi
           bash scripts/package-macos-dmg.sh \
             "$APP_BUNDLE" \
-            "release-assets/Raivo.Archive_${VERSION}_${{ matrix.arch_label }}.dmg" \
+            "release-assets/Raivo.Archive_${VERSION}_${ARCH_LABEL}.dmg" \
             "Raivo Archive"
           ls -lh release-assets
 
@@ -515,10 +554,12 @@ jobs:
           cargo build --release --bin library-pin
 
       - name: Package self-contained Linux tarball (bundled libtorrent-rasterbar, zero sudo)
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           VERSION="$(awk -F'"' '/^version *= *"/ {print $2; exit}' Cargo.toml)"
-          PKG_NAME="library-pin_${VERSION}_linux_${{ matrix.arch }}"
+          PKG_NAME="library-pin_${VERSION}_linux_${MATRIX_ARCH}"
           STAGE_DIR="stage/${PKG_NAME}"
           mkdir -p "$STAGE_DIR/lib" release-assets
 
@@ -608,10 +649,18 @@ jobs:
 
       - name: Save per-arch image digest
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        env:
+          DOCKER_DIGEST: ${{ steps.docker-build.outputs.digest }}
+          DOCKER_ARCH: ${{ matrix.docker_arch }}
         run: |
+          set -euo pipefail
+          if [[ ! "$DOCKER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Invalid image digest '${DOCKER_DIGEST}'" >&2
+            exit 1
+          fi
           mkdir -p digests
-          printf '%s' "${{ steps.docker-build.outputs.digest }}" > "digests/${{ matrix.docker_arch }}.digest"
-          cat "digests/${{ matrix.docker_arch }}.digest"
+          printf '%s' "$DOCKER_DIGEST" > "digests/${DOCKER_ARCH}.digest"
+          cat "digests/${DOCKER_ARCH}.digest"
 
       - name: Upload GHCR image digest artifact
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
@@ -646,18 +695,30 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create and push multi-arch GHCR manifest list (linux/amd64 + linux/arm64)
+        env:
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
+          if [[ "$GITHUB_REF_VAL" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME_VAL"
           else
-            TAG="${{ inputs.release_tag }}"
+            TAG="$INPUT_RELEASE_TAG"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "ERROR: Invalid release tag '${TAG}'" >&2
+            exit 1
           fi
           VERSION="${TAG#v}"
           MAJOR_MINOR="$(echo "$VERSION" | awk -F. '{print $1"."$2}')"
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/library-pin"
           AMD64_DIGEST="$(cat digests/amd64.digest)"
           ARM64_DIGEST="$(cat digests/arm64.digest)"
+          if [[ ! "$AMD64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ || ! "$ARM64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Invalid image digest(s) in digests/" >&2
+            exit 1
+          fi
 
           echo "==> Assembling multi-arch manifest for ${IMAGE} (${TAG}, ${VERSION}, ${MAJOR_MINOR}, latest)"
           docker buildx imagetools create \
@@ -712,6 +773,10 @@ jobs:
             TAG="$GITHUB_REF_NAME_VAL"
           else
             TAG="$INPUT_RELEASE_TAG"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "ERROR: Invalid release tag '${TAG}'" >&2
+            exit 1
           fi
           VERSION="${TAG#v}"
 

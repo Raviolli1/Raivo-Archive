@@ -79,3 +79,17 @@ def test_is_stem_work_and_bytes_per_page(con: duckdb.DuckDBPyConnection) -> None
     assert con.execute("SELECT is_stem_work('book', NULL, '10.1000/xyz', 'scimag')").fetchone()[0] is True
     assert con.execute("SELECT bytes_per_page(5000000, 100)").fetchone()[0] == pytest.approx(50000.0)
     assert con.execute("SELECT bytes_per_page(5000000, 0)").fetchone()[0] is None
+
+
+def test_normalize_unicode_and_cjk_keys(con: duckdb.DuckDBPyConnection) -> None:
+    # DuckDB's strip_accents applies NFD combining-mark removal across scripts (folding й -> и),
+    # while keeping Cyrillic letters intact instead of erasing them to NULL.
+    assert con.execute("SELECT normalize_text_key('Война и мир')").fetchone()[0] == "воина и мир"
+    assert con.execute("SELECT normalize_text_key('三体：地球往事')").fetchone()[0] == "三体 地球往事"
+    assert con.execute("SELECT normalize_text_key('مقدمة ابن خلدون')").fetchone()[0] == "مقدمة ابن خلدون"
+    assert con.execute("SELECT normalize_text_key('Οδύσσεια')").fetchone()[0] == "οδυσσεια"
+    assert con.execute("SELECT normalize_text_key('Latviešu ābece')").fetchone()[0] == "latviesu abece"
+    assert con.execute("SELECT normalize_author_key('刘慈欣，陈楸帆')").fetchone()[0] == "刘慈欣"
+    assert con.execute("SELECT normalize_author_key('刘慈欣；王晋康')").fetchone()[0] == "刘慈欣"
+    assert con.execute("SELECT normalize_author_key('夏目漱石、芥川龍之介')").fetchone()[0] == "夏目漱石"
+

@@ -466,6 +466,7 @@ fn parse_xhtml_to_blocks(
         asset_by_path,
         &mut footnotes,
         &mut first_heading,
+        0,
     );
     (blocks, footnotes, first_heading)
 }
@@ -479,13 +480,20 @@ fn parse_block_tokens(
     asset_by_path: &HashMap<String, String>,
     footnotes: &mut BTreeMap<String, Vec<Block>>,
     first_heading: &mut Option<String>,
+    depth: usize,
 ) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
+    let mut skipped_stop_depth = 0usize;
 
     while *pos < tokens.len() {
         match &tokens[*pos] {
             HtmlTok::Close { name } => {
                 if stop_tag == Some(name.as_str()) {
+                    if skipped_stop_depth > 0 {
+                        skipped_stop_depth -= 1;
+                        *pos += 1;
+                        continue;
+                    }
                     *pos += 1;
                     break;
                 }
@@ -547,6 +555,13 @@ fn parse_block_tokens(
                         *pos += 1;
                         continue;
                     }
+                    if depth >= super::MAX_AST_NESTING_DEPTH {
+                        if stop_tag == Some(name.as_str()) {
+                            skipped_stop_depth += 1;
+                        }
+                        *pos += 1;
+                        continue;
+                    }
                     let fn_id = extract_attr(attrs, "id")
                         .unwrap_or_else(|| format!("fn{}", footnotes.len() + 1));
                     *pos += 1;
@@ -559,6 +574,7 @@ fn parse_block_tokens(
                         asset_by_path,
                         footnotes,
                         &mut ignored_heading,
+                        depth + 1,
                     );
                     if !fn_blocks.is_empty() {
                         footnotes.insert(fn_id, fn_blocks);
@@ -582,6 +598,7 @@ fn parse_block_tokens(
                             &tag_name,
                             base_path,
                             asset_by_path,
+                            depth,
                         );
                         if !inlines.is_empty() {
                             if first_heading.is_none() {
@@ -605,8 +622,14 @@ fn parse_block_tokens(
                             continue;
                         }
                         *pos += 1;
-                        let inlines =
-                            collect_inlines_until(tokens, pos, "p", base_path, asset_by_path);
+                        let inlines = collect_inlines_until(
+                            tokens,
+                            pos,
+                            "p",
+                            base_path,
+                            asset_by_path,
+                            depth,
+                        );
                         if !inlines.is_empty() {
                             // Promote single-image paragraph into a semantic Figure block
                             if inlines.len() == 1 {
@@ -631,6 +654,13 @@ fn parse_block_tokens(
                             *pos += 1;
                             continue;
                         }
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if stop_tag == Some(name.as_str()) {
+                                skipped_stop_depth += 1;
+                            }
+                            *pos += 1;
+                            continue;
+                        }
                         *pos += 1;
                         let mut ignored_heading = None;
                         let inner_blocks = parse_block_tokens(
@@ -641,6 +671,7 @@ fn parse_block_tokens(
                             asset_by_path,
                             footnotes,
                             &mut ignored_heading,
+                            depth + 1,
                         );
                         if !inner_blocks.is_empty() {
                             blocks.push(Block::BlockQuote {
@@ -675,6 +706,7 @@ fn parse_block_tokens(
                                             "figcaption",
                                             base_path,
                                             asset_by_path,
+                                            depth,
                                         );
                                         if !cap.is_empty() {
                                             fig_caption = Some(cap);
@@ -770,6 +802,7 @@ fn parse_block_tokens(
                                         "li",
                                         base_path,
                                         asset_by_path,
+                                        depth,
                                     );
                                     if !li_inlines.is_empty() {
                                         items.push(vec![Block::Paragraph {
@@ -840,6 +873,7 @@ fn parse_block_tokens(
                                                     &ct,
                                                     base_path,
                                                     asset_by_path,
+                                                    depth,
                                                 );
                                                 cells.push(cell_inlines);
                                             }
@@ -917,11 +951,18 @@ fn collect_inlines_until(
     stop_tag: &str,
     base_path: &str,
     asset_by_path: &HashMap<String, String>,
+    depth: usize,
 ) -> Vec<Inline> {
     let mut out = Vec::new();
+    let mut skipped_stop_depth = 0usize;
     while *pos < tokens.len() {
         match &tokens[*pos] {
             HtmlTok::Close { name } if name == stop_tag => {
+                if skipped_stop_depth > 0 {
+                    skipped_stop_depth -= 1;
+                    *pos += 1;
+                    continue;
+                }
                 *pos += 1;
                 break;
             }
@@ -940,9 +981,21 @@ fn collect_inlines_until(
                 "em" | "i" => {
                     let tag = name.clone();
                     *pos += 1;
-                    if !self_closing {
-                        let inner =
-                            collect_inlines_until(tokens, pos, &tag, base_path, asset_by_path);
+                    if !*self_closing {
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if tag == stop_tag {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner = collect_inlines_until(
+                            tokens,
+                            pos,
+                            &tag,
+                            base_path,
+                            asset_by_path,
+                            depth + 1,
+                        );
                         if !inner.is_empty() {
                             out.push(Inline::Emphasis { c: inner });
                         }
@@ -951,9 +1004,21 @@ fn collect_inlines_until(
                 "strong" | "b" => {
                     let tag = name.clone();
                     *pos += 1;
-                    if !self_closing {
-                        let inner =
-                            collect_inlines_until(tokens, pos, &tag, base_path, asset_by_path);
+                    if !*self_closing {
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if tag == stop_tag {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner = collect_inlines_until(
+                            tokens,
+                            pos,
+                            &tag,
+                            base_path,
+                            asset_by_path,
+                            depth + 1,
+                        );
                         if !inner.is_empty() {
                             out.push(Inline::Strong { c: inner });
                         }
@@ -962,9 +1027,21 @@ fn collect_inlines_until(
                 "code" | "tt" => {
                     let tag = name.clone();
                     *pos += 1;
-                    if !self_closing {
-                        let inner =
-                            collect_inlines_until(tokens, pos, &tag, base_path, asset_by_path);
+                    if !*self_closing {
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if tag == stop_tag {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner = collect_inlines_until(
+                            tokens,
+                            pos,
+                            &tag,
+                            base_path,
+                            asset_by_path,
+                            depth + 1,
+                        );
                         let mut txt = String::new();
                         crate::model::append_inlines_plain_text(&inner, &mut txt);
                         if !txt.is_empty() {
@@ -974,9 +1051,21 @@ fn collect_inlines_until(
                 }
                 "sup" => {
                     *pos += 1;
-                    if !self_closing {
-                        let inner =
-                            collect_inlines_until(tokens, pos, "sup", base_path, asset_by_path);
+                    if !*self_closing {
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if stop_tag == "sup" {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner = collect_inlines_until(
+                            tokens,
+                            pos,
+                            "sup",
+                            base_path,
+                            asset_by_path,
+                            depth + 1,
+                        );
                         if !inner.is_empty() {
                             out.push(Inline::Superscript { c: inner });
                         }
@@ -984,9 +1073,21 @@ fn collect_inlines_until(
                 }
                 "sub" => {
                     *pos += 1;
-                    if !self_closing {
-                        let inner =
-                            collect_inlines_until(tokens, pos, "sub", base_path, asset_by_path);
+                    if !*self_closing {
+                        if depth >= super::MAX_AST_NESTING_DEPTH {
+                            if stop_tag == "sub" {
+                                skipped_stop_depth += 1;
+                            }
+                            continue;
+                        }
+                        let inner = collect_inlines_until(
+                            tokens,
+                            pos,
+                            "sub",
+                            base_path,
+                            asset_by_path,
+                            depth + 1,
+                        );
                         if !inner.is_empty() {
                             out.push(Inline::Subscript { c: inner });
                         }
@@ -996,10 +1097,23 @@ fn collect_inlines_until(
                     let href = extract_attr(attrs, "href").unwrap_or_default();
                     let is_noteref = attrs.to_ascii_lowercase().contains("noteref");
                     *pos += 1;
+                    if !*self_closing && depth >= super::MAX_AST_NESTING_DEPTH {
+                        if stop_tag == "a" {
+                            skipped_stop_depth += 1;
+                        }
+                        continue;
+                    }
                     let inner = if *self_closing {
                         vec![]
                     } else {
-                        collect_inlines_until(tokens, pos, "a", base_path, asset_by_path)
+                        collect_inlines_until(
+                            tokens,
+                            pos,
+                            "a",
+                            base_path,
+                            asset_by_path,
+                            depth + 1,
+                        )
                     };
                     if is_noteref {
                         let fn_id = href

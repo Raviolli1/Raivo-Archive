@@ -25,6 +25,10 @@ use crate::model::{
     DEFAULT_OCR_CONFIDENCE_THRESHOLD,
 };
 
+/// Maximum nested container depth accepted by canonical-ir AST ingesters (`BlockQuote`,
+/// footnotes, and nested inline spans). Chosen so `2 + 24 * 2 = 50 <= MAX_CBOR_DEPTH (64)`.
+pub(crate) const MAX_AST_NESTING_DEPTH: usize = 24;
+
 /// Unified entry point ingesting a book file from disk into canonical `.rbook` IR + Tier 2 assets.
 pub fn ingest_book_file(
     path: &Path,

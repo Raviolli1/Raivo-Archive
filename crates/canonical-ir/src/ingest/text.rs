@@ -92,6 +92,13 @@ pub fn ingest_text_bytes(
 
 /// Parses Markdown / clean OCR prose into semantic [`Block`] nodes and extracted footnote bodies.
 pub fn parse_markdown_blocks(input: &str) -> (Vec<Block>, BTreeMap<String, Vec<Block>>) {
+    parse_markdown_blocks_depth(input, 0)
+}
+
+fn parse_markdown_blocks_depth(
+    input: &str,
+    depth: usize,
+) -> (Vec<Block>, BTreeMap<String, Vec<Block>>) {
     let lines: Vec<&str> = input.lines().collect();
     let mut blocks: Vec<Block> = Vec::new();
     let mut footnotes: BTreeMap<String, Vec<Block>> = BTreeMap::new();
@@ -126,7 +133,7 @@ pub fn parse_markdown_blocks(input: &str) -> (Vec<Block>, BTreeMap<String, Vec<B
                 i += 1;
             }
             let para = Block::Paragraph {
-                c: parse_inline_markdown(&body_lines.join(" ")),
+                c: parse_inline_markdown_depth(&body_lines.join(" "), depth),
                 align: None,
             };
             footnotes.entry(fn_id).or_default().push(para);
@@ -203,7 +210,7 @@ pub fn parse_markdown_blocks(input: &str) -> (Vec<Block>, BTreeMap<String, Vec<B
             blocks.push(Block::Heading {
                 level,
                 id: None,
-                c: parse_inline_markdown(heading_text),
+                c: parse_inline_markdown_depth(heading_text, depth),
             });
             i += 1;
             continue;
@@ -222,10 +229,32 @@ pub fn parse_markdown_blocks(input: &str) -> (Vec<Block>, BTreeMap<String, Vec<B
                 );
                 i += 1;
             }
-            let (inner, inner_fn) = parse_markdown_blocks(&quote_lines.join("\n"));
-            footnotes.extend(inner_fn);
-            if !inner.is_empty() {
-                blocks.push(Block::BlockQuote { blocks: inner });
+            if depth >= super::MAX_AST_NESTING_DEPTH {
+                // Flatten arbitrarily deep blockquotes iteratively to prevent stack overflow
+                // and keep CBOR nesting under MAX_CBOR_DEPTH.
+                let flattened: Vec<&str> = quote_lines
+                    .into_iter()
+                    .map(|mut l| {
+                        while let Some(rest) = l.trim_start().strip_prefix('>') {
+                            l = rest;
+                        }
+                        l.trim()
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if !flattened.is_empty() {
+                    blocks.push(Block::Paragraph {
+                        c: parse_inline_markdown_depth(&flattened.join(" "), depth),
+                        align: None,
+                    });
+                }
+            } else {
+                let (inner, inner_fn) =
+                    parse_markdown_blocks_depth(&quote_lines.join("\n"), depth + 1);
+                footnotes.extend(inner_fn);
+                if !inner.is_empty() {
+                    blocks.push(Block::BlockQuote { blocks: inner });
+                }
             }
             continue;
         }
@@ -237,7 +266,7 @@ pub fn parse_markdown_blocks(input: &str) -> (Vec<Block>, BTreeMap<String, Vec<B
         {
             let header_cells = split_pipe_row(trimmed)
                 .into_iter()
-                .map(|c| parse_inline_markdown(&c))
+                .map(|c| parse_inline_markdown_depth(&c, depth))
                 .collect::<Vec<_>>();
             i += 2;
             let mut rows = Vec::new();
@@ -249,7 +278,7 @@ pub fn parse_markdown_blocks(input: &str) -> (Vec<Block>, BTreeMap<String, Vec<B
                 rows.push(
                     split_pipe_row(row_line)
                         .into_iter()
-                        .map(|c| parse_inline_markdown(&c))
+                        .map(|c| parse_inline_markdown_depth(&c, depth))
                         .collect(),
                 );
                 i += 1;
@@ -272,7 +301,7 @@ pub fn parse_markdown_blocks(input: &str) -> (Vec<Block>, BTreeMap<String, Vec<B
                         break;
                     }
                     items.push(vec![Block::Paragraph {
-                        c: parse_inline_markdown(content),
+                        c: parse_inline_markdown_depth(content, depth),
                         align: None,
                     }]);
                     i += 1;
@@ -309,7 +338,7 @@ pub fn parse_markdown_blocks(input: &str) -> (Vec<Block>, BTreeMap<String, Vec<B
             i += 1;
         }
         blocks.push(Block::Paragraph {
-            c: parse_inline_markdown(&para_lines.join(" ")),
+            c: parse_inline_markdown_depth(&para_lines.join(" "), depth),
             align: None,
         });
     }
@@ -319,6 +348,15 @@ pub fn parse_markdown_blocks(input: &str) -> (Vec<Block>, BTreeMap<String, Vec<B
 
 /// Parses inline Markdown spans (`**bold**`, `*italic*`, `` `code` ``, `$math$`, `[text](url)`, `[^fn]`).
 pub fn parse_inline_markdown(input: &str) -> Vec<Inline> {
+    parse_inline_markdown_depth(input, 0)
+}
+
+fn parse_inline_markdown_depth(input: &str, depth: usize) -> Vec<Inline> {
+    if depth >= super::MAX_AST_NESTING_DEPTH {
+        return vec![Inline::Text {
+            v: input.to_owned(),
+        }];
+    }
     let mut out: Vec<Inline> = Vec::new();
     let mut buf = String::new();
     let bytes = input.as_bytes();
@@ -367,7 +405,7 @@ pub fn parse_inline_markdown(input: &str) -> Vec<Inline> {
             if let Some(end) = input[i + 2..].find("**") {
                 flush_text(&mut buf, &mut out);
                 out.push(Inline::Strong {
-                    c: parse_inline_markdown(&input[i + 2..i + 2 + end]),
+                    c: parse_inline_markdown_depth(&input[i + 2..i + 2 + end], depth + 1),
                 });
                 i = i + 4 + end;
                 continue;
@@ -381,7 +419,7 @@ pub fn parse_inline_markdown(input: &str) -> Vec<Inline> {
                 if !inner.is_empty() && !inner.starts_with(' ') {
                     flush_text(&mut buf, &mut out);
                     out.push(Inline::Emphasis {
-                        c: parse_inline_markdown(inner),
+                        c: parse_inline_markdown_depth(inner, depth + 1),
                     });
                     i = i + 2 + end;
                     continue;
@@ -415,7 +453,7 @@ pub fn parse_inline_markdown(input: &str) -> Vec<Inline> {
                         flush_text(&mut buf, &mut out);
                         out.push(Inline::Link {
                             href: href.to_owned(),
-                            c: parse_inline_markdown(label),
+                            c: parse_inline_markdown_depth(label, depth + 1),
                         });
                         i = href_start + close_par + 1;
                         continue;

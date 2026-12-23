@@ -70,7 +70,8 @@ pub fn candidate_from_tracker_entry(entry: &SwarmTrackerEntry) -> Option<SwarmCa
     let infohash = entry.primary_infohash()?.to_ascii_lowercase();
     let raw_id = entry.name.trim();
     let shard_id = if raw_id.is_empty() {
-        format!("swarm_{}", &infohash[..12.min(infohash.len())])
+        let short_ih: String = infohash.chars().take(12).collect();
+        format!("swarm_{short_ih}")
     } else {
         raw_id.to_owned()
     };
@@ -163,7 +164,7 @@ impl SwarmTrackerCatalogResolver {
             PrivacyTransport::Clearnet { .. } | PrivacyTransport::WireGuardInterface { .. } => {
                 (true, clean_proxy)
             }
-            PrivacyTransport::Socks5 { host, port, .. } => (false, Some(format!("{host}:{port}"))),
+            PrivacyTransport::Socks5 { .. } => (false, self.transport.socks5h_proxy_url()),
             PrivacyTransport::I2pSam { .. } => (false, clean_proxy),
         };
 

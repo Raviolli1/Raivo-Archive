@@ -308,10 +308,12 @@ impl HybridArchiveClient {
             .join("tmp")
             .join(format!("codec_dl_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&stage_dir)?;
+        let mut guard = StageCleanupGuard::new(&self.session, Some(stage_dir.clone()), true);
 
         let hid = self
             .session
             .add_torrent_bytes(tbytes, &stage_dir, false, false, false)?;
+        guard.set_handle(hid);
 
         if !self.session.is_i2p_only() {
             for url in web_seeds {
@@ -324,21 +326,12 @@ impl HybridArchiveClient {
             }
         }
 
-        let wait_res = self.session.wait_for_seeding(hid, timeout);
-        let download_res = match wait_res {
-            Ok(st) => {
-                let target_file = stage_dir.join(&st.name);
-                let bytes = fs::read(&target_file)?;
-                let downloaded = st.total_payload_download.max(bytes.len() as u64);
-                Ok((bytes, downloaded))
-            }
-            Err(err) => Err(ClientError::Libtorrent(err)),
-        };
+        let st = self.session.wait_for_seeding(hid, timeout)?;
+        let target_file = find_downloaded_artifact_file(&stage_dir, &st.name)?;
+        let bytes = fs::read(&target_file)?;
+        let downloaded = st.total_payload_download.max(bytes.len() as u64);
+        drop(guard);
 
-        let _ = self.session.remove_torrent(hid, true);
-        let _ = fs::remove_dir_all(&stage_dir);
-
-        let (bytes, downloaded) = download_res?;
         let saved_path =
             self.cas
                 .put_verified_codec_artifact(expected_sha256, expected_len, &bytes)?;
@@ -407,10 +400,12 @@ impl HybridArchiveClient {
             .join("tmp")
             .join(format!("neural_dl_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&stage_dir)?;
+        let mut guard = StageCleanupGuard::new(&self.session, Some(stage_dir.clone()), true);
 
         let hid = self
             .session
             .add_torrent_bytes(tbytes, &stage_dir, false, false, false)?;
+        guard.set_handle(hid);
 
         if !self.session.is_i2p_only() {
             for url in web_seeds {
@@ -423,21 +418,12 @@ impl HybridArchiveClient {
             }
         }
 
-        let wait_res = self.session.wait_for_seeding(hid, timeout);
-        let download_res = match wait_res {
-            Ok(st) => {
-                let target_file = stage_dir.join(&st.name);
-                let bytes = fs::read(&target_file)?;
-                let downloaded = st.total_payload_download.max(bytes.len() as u64);
-                Ok((bytes, downloaded))
-            }
-            Err(err) => Err(ClientError::Libtorrent(err)),
-        };
+        let st = self.session.wait_for_seeding(hid, timeout)?;
+        let target_file = find_downloaded_artifact_file(&stage_dir, &st.name)?;
+        let bytes = fs::read(&target_file)?;
+        let downloaded = st.total_payload_download.max(bytes.len() as u64);
+        drop(guard);
 
-        let _ = self.session.remove_torrent(hid, true);
-        let _ = fs::remove_dir_all(&stage_dir);
-
-        let (bytes, downloaded) = download_res?;
         let saved_path = self.install_verified_neural_model(&norm, expected_len, &bytes)?;
         info!(
             model_sha256 = %norm,
@@ -678,18 +664,19 @@ impl HybridArchiveClient {
             .join("tmp")
             .join(format!("{tag}_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&stage_dir)?;
+        let mut guard = StageCleanupGuard::new(&self.session, Some(stage_dir.clone()), true);
 
         let hid = if let Some(tbytes) = torrent_bytes {
             self.session
                 .add_torrent_bytes(tbytes, &stage_dir, false, false, false)?
         } else {
             let Some(magnet) = build_bt2_codec_magnet(bt2_infohash, web_seeds) else {
-                let _ = fs::remove_dir_all(&stage_dir);
                 return Err(ClientError::NoTransportSource);
             };
             self.session
                 .add_magnet_uri(&magnet, &stage_dir, false, false)?
         };
+        guard.set_handle(hid);
 
         if !self.session.is_i2p_only() {
             if torrent_bytes.is_some() {
@@ -704,20 +691,11 @@ impl HybridArchiveClient {
             }
         }
 
-        let wait_res = self.session.wait_for_seeding(hid, timeout);
-        let download_res = match wait_res {
-            Ok(st) => {
-                let target_file = find_downloaded_artifact_file(&stage_dir, &st.name)?;
-                let bytes = fs::read(&target_file)?;
-                let downloaded = st.total_payload_download.max(bytes.len() as u64);
-                Ok((bytes, downloaded))
-            }
-            Err(err) => Err(ClientError::Libtorrent(err)),
-        };
-
-        let _ = self.session.remove_torrent(hid, true);
-        let _ = fs::remove_dir_all(&stage_dir);
-        download_res
+        let st = self.session.wait_for_seeding(hid, timeout)?;
+        let target_file = find_downloaded_artifact_file(&stage_dir, &st.name)?;
+        let bytes = fs::read(&target_file)?;
+        let downloaded = st.total_payload_download.max(bytes.len() as u64);
+        Ok((bytes, downloaded))
     }
 
     /// Fetches a verified book/paper via Local CAS -> Hot Tier v2 -> Cold Tier slice,
@@ -835,10 +813,12 @@ impl HybridArchiveClient {
             .join("tmp")
             .join(format!("hot_dl_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&stage_dir)?;
+        let mut guard = StageCleanupGuard::new(&self.session, Some(stage_dir.clone()), true);
 
         let hid = self
             .session
             .add_torrent_bytes(hot_v2_torrent, &stage_dir, false, false, false)?;
+        guard.set_handle(hid);
 
         if !self.session.is_i2p_only() {
             for url in &req.web_seeds {
@@ -851,22 +831,11 @@ impl HybridArchiveClient {
             }
         }
 
-        let wait_res = self.session.wait_for_seeding(hid, req.hot_timeout);
-        let status_after = self.session.status(hid);
-
-        let result = match (wait_res, status_after) {
-            (Ok(st), _) => {
-                let target_file = stage_dir.join(&st.name);
-                let bytes = fs::read(&target_file)?;
-                let downloaded = st.total_payload_download.max(bytes.len() as u64);
-                Ok((bytes, downloaded))
-            }
-            (Err(err), _) => Err(ClientError::Libtorrent(err)),
-        };
-
-        let _ = self.session.remove_torrent(hid, true);
-        let _ = fs::remove_dir_all(&stage_dir);
-        result
+        let st = self.session.wait_for_seeding(hid, req.hot_timeout)?;
+        let target_file = find_downloaded_artifact_file(&stage_dir, &st.name)?;
+        let bytes = fs::read(&target_file)?;
+        let downloaded = st.total_payload_download.max(bytes.len() as u64);
+        Ok((bytes, downloaded))
     }
 
     fn fetch_from_cold_tier(&self, req: &FetchRequest) -> Result<(Vec<u8>, u64), ClientError> {
@@ -1074,10 +1043,12 @@ impl HybridArchiveClient {
             .join("tmp")
             .join(format!("cold_dl_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&stage_dir)?;
+        let mut guard = StageCleanupGuard::new(&self.session, Some(stage_dir.clone()), true);
 
         let hid = self
             .session
             .add_torrent_bytes(cold_tbytes, &stage_dir, false, true, false)?;
+        guard.set_handle(hid);
 
         let fetch_res = (|| -> Result<(Vec<u8>, u64), ClientError> {
             self.session.prioritize_piece_range(
@@ -1183,8 +1154,7 @@ impl HybridArchiveClient {
             }
         })();
 
-        let _ = self.session.remove_torrent(hid, true);
-        let _ = fs::remove_dir_all(&stage_dir);
+        drop(guard);
         fetch_res
     }
 
@@ -1223,6 +1193,7 @@ impl HybridArchiveClient {
         {
             let mut guard = self.active_hot_handles.lock().unwrap();
             if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(bt2_root.clone()) {
+                let mut handle_guard = StageCleanupGuard::new(&self.session, None, false);
                 let hid = self.session.add_torrent_bytes(
                     &created.torrent_bytes,
                     parent_dir,
@@ -1230,9 +1201,9 @@ impl HybridArchiveClient {
                     false,
                     false,
                 )?;
+                handle_guard.set_handle(hid);
                 self.session
                     .wait_for_seeding(hid, Duration::from_secs(10))?;
-                e.insert(hid);
 
                 self.cas.record_hot_entry(&HotSwarmEntry {
                     file_sha256: stored.file_sha256.clone(),
@@ -1243,10 +1214,50 @@ impl HybridArchiveClient {
                     torrent_path,
                     payload_path: stored.path.clone(),
                 })?;
+                e.insert(hid);
+                handle_guard.disarm();
             }
         }
 
         Ok((created.v2_infohash, created.torrent_bytes))
+    }
+}
+
+struct StageCleanupGuard<'a> {
+    session: &'a LibtorrentSession,
+    handle_id: Option<i64>,
+    delete_files: bool,
+    stage_dir: Option<PathBuf>,
+}
+
+impl<'a> StageCleanupGuard<'a> {
+    fn new(session: &'a LibtorrentSession, stage_dir: Option<PathBuf>, delete_files: bool) -> Self {
+        Self {
+            session,
+            handle_id: None,
+            delete_files,
+            stage_dir,
+        }
+    }
+
+    fn set_handle(&mut self, hid: i64) {
+        self.handle_id = Some(hid);
+    }
+
+    fn disarm(mut self) {
+        self.handle_id = None;
+        self.stage_dir = None;
+    }
+}
+
+impl Drop for StageCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(hid) = self.handle_id.take() {
+            let _ = self.session.remove_torrent(hid, self.delete_files);
+        }
+        if let Some(ref dir) = self.stage_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -1282,14 +1293,29 @@ fn build_bt2_codec_magnet(raw: &str, web_seeds: &[String]) -> Option<String> {
 }
 
 fn find_downloaded_artifact_file(stage_dir: &Path, preferred_name: &str) -> Result<PathBuf, ClientError> {
-    if !preferred_name.trim().is_empty() {
-        let direct = stage_dir.join(preferred_name);
-        if direct.is_file() {
-            return Ok(direct);
+    let canon_root = fs::canonicalize(stage_dir)?;
+    let trimmed = preferred_name.trim();
+    if !trimmed.is_empty() && !trimmed.contains('\\') && !trimmed.contains('\0') {
+        let rel = Path::new(trimmed);
+        let safe_rel = !rel.is_absolute()
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir));
+        if safe_rel {
+            let direct = stage_dir.join(rel);
+            if let Ok(meta) = fs::symlink_metadata(&direct) {
+                if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                    if let Ok(canon) = fs::canonicalize(&direct) {
+                        if canon.starts_with(&canon_root) {
+                            return Ok(canon);
+                        }
+                    }
+                }
+            }
         }
     }
     let mut files = Vec::new();
-    collect_stage_files(stage_dir, &mut files)?;
+    collect_stage_files(stage_dir, &canon_root, &mut files)?;
     files.sort_by_key(|p| {
         std::cmp::Reverse(fs::metadata(p).map(|m| m.len()).unwrap_or(0))
     });
@@ -1301,13 +1327,32 @@ fn find_downloaded_artifact_file(stage_dir: &Path, preferred_name: &str) -> Resu
     })
 }
 
-fn collect_stage_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ClientError> {
+fn collect_stage_files(
+    dir: &Path,
+    canon_root: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), ClientError> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.is_file() {
-            out.push(path);
-        } else if path.is_dir() {
-            collect_stage_files(&path, out)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_file() {
+            if let Ok(canon) = fs::canonicalize(&path) {
+                if canon.starts_with(canon_root) {
+                    out.push(canon);
+                }
+            }
+        } else if meta.file_type().is_dir() {
+            if let Ok(canon) = fs::canonicalize(&path) {
+                if canon.starts_with(canon_root) {
+                    collect_stage_files(&canon, canon_root, out)?;
+                }
+            }
         }
     }
     Ok(())
@@ -1441,5 +1486,48 @@ mod tests {
             !tcp_hit.load(Ordering::SeqCst),
             "BEP 3 wire slicer leaked a raw TCP connection while privacy/kill-switch was active!"
         );
+    }
+
+    #[test]
+    fn stage_cleanup_guard_cleans_dir_and_handle_on_early_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_file = dir.path().join("sample.bin");
+        fs::write(&src_file, vec![7u8; 2048]).unwrap();
+        let created =
+            create_torrent(&src_file, 16_384, true, Vec::new(), "guard-test").unwrap();
+        let session = LibtorrentSession::new(&loopback_session_config()).unwrap();
+
+        // Early return cleans up both the handle and staging directory.
+        let stage_drop = dir.path().join("stage_drop");
+        fs::create_dir_all(&stage_drop).unwrap();
+        let mut dropped_hid = None;
+        let res: Result<(), ClientError> = (|| {
+            let mut guard = StageCleanupGuard::new(&session, Some(stage_drop.clone()), true);
+            let hid = session.add_torrent_bytes(&created.torrent_bytes, &stage_drop, false, true, false)?;
+            dropped_hid = Some(hid);
+            guard.set_handle(hid);
+            assert!(session.status(hid).is_ok());
+            Err(ClientError::NoTransportSource)
+        })();
+        assert!(res.is_err());
+        assert!(!stage_drop.exists(), "stage_dir must be removed on early return");
+        assert!(
+            session.status(dropped_hid.unwrap()).is_err(),
+            "torrent handle must be removed on early return"
+        );
+
+        // Disarming leaves both the handle and staging directory intact.
+        let stage_keep = dir.path().join("stage_keep");
+        fs::create_dir_all(&stage_keep).unwrap();
+        let kept_hid = {
+            let mut guard = StageCleanupGuard::new(&session, Some(stage_keep.clone()), true);
+            let hid = session.add_torrent_bytes(&created.torrent_bytes, &stage_keep, false, true, false).unwrap();
+            guard.set_handle(hid);
+            guard.disarm();
+            hid
+        };
+        assert!(stage_keep.exists(), "disarmed guard must keep stage_dir");
+        assert!(session.status(kept_hid).is_ok(), "disarmed guard must keep handle");
+        let _ = session.remove_torrent(kept_hid, true);
     }
 }

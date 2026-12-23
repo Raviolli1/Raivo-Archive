@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -39,6 +40,32 @@ pub const DEFAULT_SEEDBOX_MAX_SEEDERS: u32 = 10;
 pub const DEFAULT_SEEDBOX_MAX_TORRENTS: usize = 250;
 /// Maximum size (`16 MiB`) fetched for a remote `.torrent` file when assembling a seedbox pack.
 pub const MAX_SEEDBOX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SEEDBOX_TEXT_BYTES: usize = 256 * 1024;
+const MAX_SEEDBOX_JSON_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_response_bytes_capped(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReaderCoreError> {
+    let mut buf = Vec::new();
+    resp.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| ReaderCoreError::InvalidRequest(format!("failed reading seedbox response: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "seedbox response exceeded {max_bytes}-byte safety cap"
+        )));
+    }
+    Ok(buf)
+}
+
+fn read_response_text_capped(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<String, ReaderCoreError> {
+    let bytes = read_response_bytes_capped(resp, max_bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 /// Supported seedbox remote Web API backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1049,7 +1076,7 @@ fn qbittorrent_probe_version_with_session(
             if let Some(err) = format_proxy_auth_error(outcome) {
                 return Err(err);
             }
-            let body = resp.text().unwrap_or_default();
+            let body = read_response_text_capped(resp, MAX_SEEDBOX_TEXT_BYTES).unwrap_or_default();
             let detail = concise_error_snippet(&body)
                 .map(|s| format!(" ({s})"))
                 .unwrap_or_default();
@@ -1058,7 +1085,7 @@ fn qbittorrent_probe_version_with_session(
             )));
         }
         if code == 403 {
-            let body = resp.text().unwrap_or_default();
+            let body = read_response_text_capped(resp, MAX_SEEDBOX_TEXT_BYTES).unwrap_or_default();
             let detail = concise_error_snippet(&body)
                 .map(|s| format!(" ({s})"))
                 .unwrap_or_default();
@@ -1066,7 +1093,7 @@ fn qbittorrent_probe_version_with_session(
                 "qBittorrent returned HTTP 403 Forbidden{detail}: check credentials or WebUI IP/host header settings."
             )));
         }
-        let text = resp.text().unwrap_or_default();
+        let text = read_response_text_capped(resp, MAX_SEEDBOX_TEXT_BYTES).unwrap_or_default();
         if !status.is_success() {
             return Err(ReaderCoreError::InvalidRequest(format!(
                 "qBittorrent WebUI returned HTTP {code} at /api/v2/app/version"
@@ -1181,7 +1208,7 @@ fn qbittorrent_login(
 
             // No `WWW-Authenticate` header => the 401 came from qBittorrent itself
             // (qBittorrent 5.2+ bad credentials OR strict Origin/Referer CSRF check).
-            let text = resp.text().unwrap_or_default();
+            let text = read_response_text_capped(resp, MAX_SEEDBOX_TEXT_BYTES).unwrap_or_default();
             let text_low = text.trim().to_ascii_lowercase();
             let looks_like_bad_creds = text_low.contains("fails")
                 || text_low.contains("invalid")
@@ -1211,7 +1238,7 @@ fn qbittorrent_login(
         }
 
         if code == 403 {
-            let text = resp.text().unwrap_or_default();
+            let text = read_response_text_capped(resp, MAX_SEEDBOX_TEXT_BYTES).unwrap_or_default();
             if text.to_ascii_lowercase().contains("banned") {
                 return Err(ReaderCoreError::InvalidRequest(
                     "qBittorrent temporarily banned this IP after too many failed logins (HTTP 403): wait a few minutes or restart qBittorrent on your seedbox, then verify credentials."
@@ -1249,7 +1276,7 @@ fn qbittorrent_login(
                 }
             }
         }
-        let text = resp.text().unwrap_or_default();
+        let text = read_response_text_capped(resp, MAX_SEEDBOX_TEXT_BYTES).unwrap_or_default();
         if !status.is_success() {
             let detail = concise_error_snippet(&text)
                 .map(|s| format!(" — {s}"))
@@ -1335,11 +1362,7 @@ fn qbittorrent_fetch_status_with_session(
             list_resp.status().as_u16()
         )));
     }
-    let raw_bytes = list_resp.bytes().map_err(|e| {
-        ReaderCoreError::InvalidRequest(format!(
-            "failed reading qBittorrent /api/v2/torrents/info body: {e}"
-        ))
-    })?;
+    let raw_bytes = read_response_bytes_capped(list_resp, MAX_SEEDBOX_JSON_BYTES)?;
     let raw_list: Vec<serde_json::Value> = serde_json::from_slice(&raw_bytes).map_err(|e| {
         ReaderCoreError::InvalidRequest(format!(
             "invalid JSON from qBittorrent /api/v2/torrents/info: {e}"
@@ -1578,7 +1601,7 @@ fn qbittorrent_add_one(
         }
     }
     let status = resp.status();
-    let text = resp.text().unwrap_or_default();
+    let text = read_response_text_capped(resp, MAX_SEEDBOX_TEXT_BYTES).unwrap_or_default();
     if !status.is_success() || text.trim().eq_ignore_ascii_case("fails.") {
         return Err(ReaderCoreError::InvalidRequest(format!(
             "qBittorrent rejected torrent (HTTP {}): {}",
@@ -1717,9 +1740,7 @@ fn transmission_rpc_call(
                 "Transmission RPC returned HTTP {status}"
             )));
         }
-        let resp_bytes = resp.bytes().map_err(|e| {
-            ReaderCoreError::InvalidRequest(format!("failed reading Transmission RPC response: {e}"))
-        })?;
+        let resp_bytes = read_response_bytes_capped(resp, MAX_SEEDBOX_JSON_BYTES)?;
         let json: serde_json::Value = serde_json::from_slice(&resp_bytes).map_err(|e| {
             ReaderCoreError::InvalidRequest(format!("invalid JSON from Transmission RPC: {e}"))
         })?;
@@ -2735,5 +2756,36 @@ mod tests {
         assert!(is_loopback_http_url("http://[::1]:8080"));
         assert!(is_loopback_http_url("http://user:pass@127.0.0.1:8080"));
         assert!(is_loopback_http_url("http://localhost.:8080"));
+    }
+
+    #[test]
+    fn read_response_bytes_capped_rejects_oversized_body() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let body = vec![b'B'; 2048];
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+
+        let client = Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let resp = client.get(format!("http://{addr}/big")).send().unwrap();
+        let err = read_response_bytes_capped(resp, 512).unwrap_err();
+        assert!(err.to_string().contains("safety cap"), "unexpected err: {err}");
+        let _ = srv.join();
     }
 }

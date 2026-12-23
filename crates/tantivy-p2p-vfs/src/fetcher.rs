@@ -116,11 +116,21 @@ pub struct HttpChunkFetcher {
     max_chunk_bytes: usize,
 }
 
+fn redact_proxy_url(raw: &str) -> String {
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        if let Some((_userinfo, host_part)) = rest.rsplit_once('@') {
+            return format!("{scheme}://***@{host_part}");
+        }
+    }
+    raw.to_owned()
+}
+
 impl fmt::Debug for HttpChunkFetcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_proxy = self.socks5_proxy.as_deref().map(redact_proxy_url);
         f.debug_struct("HttpChunkFetcher")
             .field("base_urls", &self.base_urls)
-            .field("socks5_proxy", &self.socks5_proxy)
+            .field("socks5_proxy", &redacted_proxy)
             .field("max_chunk_bytes", &self.max_chunk_bytes)
             .finish()
     }
@@ -199,7 +209,10 @@ impl HttpChunkFetcher {
             .user_agent("raivo-archive-vfs/0.3");
         if let Some(ref proxy_url) = normalized_proxy {
             let proxy = reqwest::Proxy::all(proxy_url).map_err(|_| {
-                FetchError::InvalidUrl(proxy_url.clone(), "invalid SOCKS5h proxy address")
+                FetchError::InvalidUrl(
+                    redact_proxy_url(proxy_url),
+                    "invalid SOCKS5h proxy address",
+                )
             })?;
             builder = builder.proxy(proxy);
         }
@@ -346,6 +359,12 @@ impl LibtorrentChunkFetcher {
         timeout: Duration,
     ) -> Result<Self, FetchError> {
         let meta = TorrentMeta::from_bytes(shard_torrent_bytes)?;
+        if meta.piece_length == 0 {
+            return Err(FetchError::InvalidUrl(
+                "<torrent>".into(),
+                "torrent piece_length must be > 0",
+            ));
+        }
         let mut chunk_map = HashMap::new();
 
         for file in meta.real_files() {
@@ -400,6 +419,13 @@ impl LibtorrentChunkFetcher {
     }
 }
 
+impl Drop for LibtorrentChunkFetcher {
+    fn drop(&mut self) {
+        // Release the libtorrent handle cleanly without deleting caller-managed staging files.
+        let _ = self.session.remove_torrent(self.handle_id, false);
+    }
+}
+
 impl ChunkFetcher for LibtorrentChunkFetcher {
     fn fetch_chunk(&self, chunk_sha256: &str) -> Result<Vec<u8>, FetchError> {
         if !is_valid_sha256_hex(chunk_sha256) {
@@ -410,6 +436,26 @@ impl ChunkFetcher for LibtorrentChunkFetcher {
             .chunk_map
             .get(&key)
             .ok_or_else(|| FetchError::NotFound(chunk_sha256.to_string()))?;
+
+        if loc.byte_length > MAX_CHUNK_DOWNLOAD_BYTES as u64 {
+            return Err(FetchError::Io {
+                chunk: key,
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "chunk byte_length {} exceeds safety cap {}",
+                        loc.byte_length, MAX_CHUNK_DOWNLOAD_BYTES
+                    ),
+                ),
+            });
+        }
+        let len = usize::try_from(loc.byte_length).map_err(|_| FetchError::Io {
+            chunk: key.clone(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("chunk byte_length {} overflows usize", loc.byte_length),
+            ),
+        })?;
 
         let _guard = self.fetch_lock.lock().unwrap();
         debug!(
@@ -458,7 +504,10 @@ impl ChunkFetcher for LibtorrentChunkFetcher {
         }
 
         let start = loc.intra_piece_offset as usize;
-        let end = start + loc.byte_length as usize;
+        let end = start.checked_add(len).ok_or_else(|| FetchError::Io {
+            chunk: key.clone(),
+            source: io::Error::new(io::ErrorKind::InvalidData, "chunk slice offset overflow"),
+        })?;
         if end > combined.len() {
             return Err(FetchError::Io {
                 chunk: key,
@@ -553,6 +602,46 @@ mod tests {
         let got = fetcher.fetch_chunk(&expected_hash).unwrap();
         assert_eq!(got, payload);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn libtorrent_chunk_fetcher_drop_removes_torrent_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_file = dir.path().join(format!("{}.bin", "b".repeat(64)));
+        fs::write(&src_file, vec![42u8; 4096]).unwrap();
+        let created = libtorrent_bridge::create_torrent(
+            &src_file,
+            16_384,
+            true,
+            Vec::new(),
+            "test-vfs-drop",
+        )
+        .unwrap();
+
+        let session = Arc::new(
+            LibtorrentSession::new(&libtorrent_bridge::loopback_session_config()).unwrap(),
+        );
+        let stage_dir = dir.path().join("stage");
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let hid = {
+            let fetcher = LibtorrentChunkFetcher::open(
+                Arc::clone(&session),
+                &created.torrent_bytes,
+                &stage_dir,
+                Vec::new(),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let id = fetcher.handle_id();
+            assert!(session.status(id).is_ok(), "handle must exist while fetcher is alive");
+            id
+        };
+
+        assert!(
+            session.status(hid).is_err(),
+            "handle must be removed from session when LibtorrentChunkFetcher is dropped"
+        );
     }
 }
 
