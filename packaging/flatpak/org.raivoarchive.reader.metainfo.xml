@@ -31,6 +31,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.16.2" date="2026-12-23">
+      <description>
+        <p>Comprehensive security hardening audit plus 21 P2 stability, race-condition, and reader UX fixes: enforce strict updater origin/checksum/extension checks, book-format allowlists, and Tauri IPC path confinement; eliminate path traversal, arbitrary file delete/write, and local exfiltration risks across VFS, pin-daemon, reader-core, Calibre, OCR, asset pool, and codec loaders; harden Ed25519 quorum governance, anti-rollback watermarks, and CI sequence monotonicity; close WireGuard/I2P/seedbox/BEP 3 privacy kill-switch bypasses and .onion DNS leaks; fix reader HTML sanitizer XSS, WebView CSP/navigation guards, C++ FFI noexcept safety, and BEP 3 empty-packet stalls; bound DEFLATE/Zstd/RPK/RNS1/delta decompression and atomic SQLite unpacking; harden container/VFS/Parquet parsers, credential storage, local HTTP servers, release CI, and DuckDB macros; and resolve 21 P2 bugs covering Svelte 5 keys, PDF.js lifecycle, async races, debounced/windowed search, sub-byte formatting, asset-pool/CAS locking, reader-core lock scope, balancer/qBittorrent/Digest-auth edge cases, tombstone/NaN ordering, federated tie-breaking, .rbook/.rpk integrity, CSS allowlisting, Arrow schema alignment, TOML escaping, and OCR renderer safety.</p>
+      </description>
+    </release>
     <release version="0.16.1" date="2026-12-23">
       <description>
         <p>Fix Zero-SSH Seedbox Mode and library-pin qBittorrent HTTP 401 failures behind reverse-proxied seedboxes (RapidSeedbox, Swizzin, QuickBox, Nginx/Apache): omit Origin/Referer by default (with automatic fallback for strict servers) to prevent CSRF origin-mismatch 401s, add automatic HTTP Basic and RFC 2617/7616 Digest Auth (MD5/SHA-256 + stale nonce renewal), support separate embedded proxy URL credentials (redacted in UI views), handle LocalHostAuth=false behind proxy auth, support qBittorrent 5.2+ 204 login responses, and fix SeedboxPanel disk-budget/max-torrents step validation.</p>
