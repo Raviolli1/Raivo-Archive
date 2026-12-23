@@ -1070,7 +1070,7 @@
           bytes[i] = binary.charCodeAt(i);
         }
         const pdfjsLib = await getPdfJs();
-        facsimilePdfDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
+        facsimilePdfDoc = await pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise;
         facsimileData = res;
         facsimileLoading = false;
         await new Promise((r) => setTimeout(r, 0));
@@ -1159,6 +1159,27 @@
     };
 
     const onClick = (ev: MouseEvent) => {
+      if (ev.target instanceof Element) {
+        const anchor = ev.target.closest<HTMLAnchorElement>('a[href]');
+        if (anchor && node.contains(anchor)) {
+          const rawHref = (anchor.getAttribute('href') ?? '').trim();
+          ev.preventDefault();
+          if (rawHref.startsWith('#') && rawHref.length > 1) {
+            const targetId = rawHref.slice(1);
+            const escaped =
+              typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                ? CSS.escape(targetId)
+                : targetId.replace(/[^a-zA-Z0-9_-]/g, '');
+            const dest =
+              (escaped ? node.querySelector<HTMLElement>(`#${escaped}`) : null) ??
+              document.getElementById(targetId);
+            if (dest) {
+              dest.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+          }
+          return;
+        }
+      }
       activateTarget(ev.target);
     };
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -1382,7 +1403,7 @@
           bytes[i] = binary.charCodeAt(i);
         }
         const pdfjsLib = await getPdfJs();
-        pdfDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
+        pdfDoc = await pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise;
         pdfTotalPages = pdfDoc.numPages;
         const startPage =
           saved && saved.pdf_page >= 1 && saved.pdf_page <= pdfTotalPages ? saved.pdf_page : 1;

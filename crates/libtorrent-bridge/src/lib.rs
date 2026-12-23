@@ -52,7 +52,7 @@ pub enum BridgeError {
 
 /// Returns the linked `libtorrent-rasterbar` runtime version string (e.g. `"2.0.10.0"`).
 pub fn version() -> String {
-    ffi::ffi::libtorrent_version()
+    ffi::ffi::libtorrent_version().unwrap_or_else(|_| "unknown".to_string())
 }
 
 /// Builder helper for common [`SessionConfig`] profiles.
@@ -144,7 +144,7 @@ impl LibtorrentSession {
     }
 
     pub fn listen_port(&self) -> u16 {
-        self.inner.listen_port()
+        self.inner.listen_port().unwrap_or(0)
     }
 
     pub fn add_torrent_bytes(
@@ -272,15 +272,15 @@ impl LibtorrentSession {
     /// Immediately pauses all network activity in this `libtorrent-rasterbar` session
     /// (used by the Phase 5 privacy kill-switch if I2P SAM / SOCKS5 / WireGuard drops).
     pub fn pause(&self) {
-        self.inner.pause_session();
+        let _ = self.inner.pause_session();
     }
 
     pub fn resume(&self) {
-        self.inner.resume_session();
+        let _ = self.inner.resume_session();
     }
 
     pub fn is_paused(&self) -> bool {
-        self.inner.is_session_paused()
+        self.inner.is_session_paused().unwrap_or(true)
     }
 
     pub fn is_i2p_only(&self) -> bool {
@@ -307,7 +307,9 @@ impl LibtorrentSession {
 
     /// Drains any `lt::i2p_alert` errors recorded since the last poll.
     pub fn pop_i2p_errors(&self) -> Vec<String> {
-        self.inner.pop_i2p_errors()
+        self.inner
+            .pop_i2p_errors()
+            .unwrap_or_else(|e| vec![format!("i2p alert poll error: {e}")])
     }
 
     pub fn dht_get_peers_blocking(
@@ -834,5 +836,41 @@ mod tests {
                 Duration::from_millis(50)
             )
             .is_err());
+    }
+
+    #[test]
+    fn non_utf8_torrent_name_and_session_controls_do_not_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_name = b"book_\xff\xfe\x80_latin1.bin";
+        let mut torrent = Vec::new();
+        torrent.extend_from_slice(b"d4:infod6:lengthi16e4:name");
+        torrent.extend_from_slice(format!("{}:", raw_name.len()).as_bytes());
+        torrent.extend_from_slice(raw_name);
+        torrent.extend_from_slice(b"12:piece lengthi16384e6:pieces20:");
+        torrent.extend_from_slice(&[0u8; 20]);
+        torrent.extend_from_slice(b"ee");
+
+        let ver = version();
+        assert!(!ver.is_empty());
+
+        let session = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        assert!(session.listen_port() > 0);
+        session.pause();
+        assert!(session.is_paused());
+        session.resume();
+        assert!(!session.is_paused());
+        assert!(session.pop_i2p_errors().is_empty());
+
+        let hid = session
+            .add_torrent_bytes(&torrent, dir.path(), false, false, true)
+            .unwrap();
+        let st = session.status(hid).unwrap();
+        assert!(!st.name.is_empty());
+        assert!(
+            st.name.contains('\u{FFFD}') || st.name.contains("book_____latin1.bin"),
+            "unexpected sanitized torrent name: {:?}",
+            st.name
+        );
+        assert!(st.name.contains("book_"));
     }
 }

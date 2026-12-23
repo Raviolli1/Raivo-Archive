@@ -65,6 +65,35 @@ impl AppState {
     }
 }
 
+/// Allowlists top-level WebView navigations to prevent hostile book content from redirecting
+/// the privileged Tauri WebView to clearnet origins, `file://`, `javascript:`, or `data:` URLs.
+pub fn is_allowed_webview_navigation(url: &tauri::Url) -> bool {
+    let scheme = url.scheme();
+    if scheme == "about" {
+        return url.as_str() == "about:blank";
+    }
+    let host = url.host_str().unwrap_or("");
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    if has_userinfo {
+        return false;
+    }
+    if scheme == "tauri" && host == "localhost" && url.port().is_none() {
+        return true;
+    }
+    if (scheme == "http" || scheme == "https") && host == "tauri.localhost" && url.port().is_none()
+    {
+        return true;
+    }
+    if cfg!(debug_assertions)
+        && scheme == "http"
+        && (host == "localhost" || host == "127.0.0.1")
+        && url.port() == Some(5173)
+    {
+        return true;
+    }
+    false
+}
+
 /// Starts the Tauri v2 native desktop or mobile application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -95,7 +124,12 @@ pub fn run() {
         }));
     }
 
+    let nav_guard = tauri::plugin::Builder::<_, ()>::new("raivo-navigation-guard")
+        .on_navigation(|_webview, url| is_allowed_webview_navigation(url))
+        .build();
+
     builder
+        .plugin(nav_guard)
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
@@ -497,5 +531,47 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webview_navigation_guard_allows_only_app_origins() {
+        for allowed in [
+            "about:blank",
+            "tauri://localhost",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/reader",
+        ] {
+            let u = tauri::Url::parse(allowed).unwrap();
+            assert!(
+                is_allowed_webview_navigation(&u),
+                "expected allowed origin: {allowed}"
+            );
+        }
+
+        let dev_u = tauri::Url::parse("http://localhost:5173/").unwrap();
+        assert_eq!(is_allowed_webview_navigation(&dev_u), cfg!(debug_assertions));
+        let dev_ip = tauri::Url::parse("http://127.0.0.1:5173/").unwrap();
+        assert_eq!(is_allowed_webview_navigation(&dev_ip), cfg!(debug_assertions));
+
+        for blocked in [
+            "https://evil.example/",
+            "http://example.com/leak",
+            "https://tauri.localhost.evil.com/",
+            "https://user:pass@tauri.localhost/",
+            "https://tauri.localhost:8443/",
+            "tauri://localhost:1234/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "about:srcdoc",
+            "http://localhost:9999/",
+        ] {
+            let u = tauri::Url::parse(blocked).unwrap();
+            assert!(
+                !is_allowed_webview_navigation(&u),
+                "expected blocked origin: {blocked}"
+            );
+        }
     }
 }

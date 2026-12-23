@@ -392,7 +392,9 @@ struct BridgeSession::Impl {
                 res.num_success = static_cast<uint32_t>(std::max(0, dput->num_success));
                 dht_put_cache[k] = res;
             } else if (auto* ia = lt::alert_cast<lt::i2p_alert>(a)) {
-                i2p_errors.push_back(ia->error.message());
+                if (i2p_errors.size() < 1024) {
+                    i2p_errors.push_back(ia->error.message());
+                }
             } else if (auto* dsa = lt::alert_cast<lt::dht_stats_alert>(a)) {
                 if (!dsa->nid.is_all_zeros() &&
                     std::find(local_dht_nids.begin(), local_dht_nids.end(), dsa->nid) ==
@@ -584,15 +586,15 @@ bool BridgeSession::is_session_paused() const {
     return impl_->session->is_paused();
 }
 
-bool BridgeSession::is_i2p_only() const {
+bool BridgeSession::is_i2p_only() const noexcept {
     return impl_->i2p_only;
 }
 
-bool BridgeSession::is_proxied() const {
+bool BridgeSession::is_proxied() const noexcept {
     return impl_->proxied;
 }
 
-bool BridgeSession::has_outgoing_interface() const {
+bool BridgeSession::has_outgoing_interface() const noexcept {
     return impl_->has_outgoing_interface;
 }
 
@@ -610,7 +612,7 @@ rust::Vec<rust::String> BridgeSession::pop_i2p_errors() const {
     impl_->drain_alerts_locked();
     rust::Vec<rust::String> out;
     for (const auto& err : impl_->i2p_errors) {
-        out.push_back(rust::String(err));
+        out.push_back(rust::String::lossy(err));
     }
     impl_->i2p_errors.clear();
     return out;
@@ -897,9 +899,9 @@ TorrentStatusInfo BridgeSession::torrent_status(int64_t handle_id) const {
 
     TorrentStatusInfo info{};
     info.handle_id = handle_id;
-    info.name = rust::String(st.name);
-    info.v1_infohash = rust::String(to_hex_v1(st.info_hashes));
-    info.v2_infohash = rust::String(to_hex_v2(st.info_hashes));
+    info.name = rust::String::lossy(st.name);
+    info.v1_infohash = rust::String::lossy(to_hex_v1(st.info_hashes));
+    info.v2_infohash = rust::String::lossy(to_hex_v2(st.info_hashes));
     info.state_code = static_cast<uint8_t>(st.state);
     info.is_seeding = st.is_seeding;
     info.is_finished = st.is_finished;
@@ -919,7 +921,7 @@ TorrentStatusInfo BridgeSession::torrent_status(int64_t handle_id) const {
     info.is_paused = (st.flags & lt::torrent_flags::paused) != lt::torrent_flags_t{};
     info.num_peers = st.num_peers;
     info.num_seeds = st.num_seeds;
-    info.error_message = rust::String(st.errc ? st.errc.message() : "");
+    info.error_message = rust::String::lossy(st.errc ? st.errc.message() : "");
     return info;
 }
 
@@ -988,7 +990,7 @@ rust::Vec<rust::String> BridgeSession::dht_get_peers_blocking(rust::Str infohash
             if (it != impl_->dht_peers_cache.end() && !it->second.empty()) {
                 rust::Vec<rust::String> out;
                 for (const auto& ep : it->second) {
-                    out.push_back(rust::String(ep));
+                    out.push_back(rust::String::lossy(ep));
                 }
                 return out;
             }
@@ -1318,7 +1320,7 @@ DhtMutableItem BridgeSession::dht_get_mutable_bep44(rust::Slice<const uint8_t> p
                 out.found = it->second.found;
                 out.authoritative = it->second.authoritative;
                 out.seq = it->second.seq;
-                out.salt = rust::String(it->second.salt);
+                out.salt = rust::String::lossy(it->second.salt);
                 for (char c : it->second.key) {
                     out.public_key.push_back(static_cast<uint8_t>(c));
                 }
@@ -1342,7 +1344,7 @@ DhtMutableItem BridgeSession::dht_get_mutable_bep44(rust::Slice<const uint8_t> p
         out.found = true;
         out.authoritative = it->second.authoritative;
         out.seq = it->second.seq;
-        out.salt = rust::String(it->second.salt);
+        out.salt = rust::String::lossy(it->second.salt);
         for (char c : it->second.key) {
             out.public_key.push_back(static_cast<uint8_t>(c));
         }
@@ -1419,8 +1421,8 @@ CreatedTorrent create_torrent_from_path(const CreateTorrentOptions& opts) {
     for (char c : encoded) {
         out.torrent_bytes.push_back(static_cast<uint8_t>(c));
     }
-    out.v1_infohash = rust::String(to_hex_v1(ti.info_hashes()));
-    out.v2_infohash = rust::String(to_hex_v2(ti.info_hashes()));
+    out.v1_infohash = rust::String::lossy(to_hex_v1(ti.info_hashes()));
+    out.v2_infohash = rust::String::lossy(to_hex_v2(ti.info_hashes()));
     out.piece_length = static_cast<uint32_t>(ti.piece_length());
     out.num_pieces = static_cast<uint32_t>(ti.num_pieces());
     out.total_size = static_cast<uint64_t>(std::max<int64_t>(0, ti.total_size()));
@@ -1428,7 +1430,7 @@ CreatedTorrent create_torrent_from_path(const CreateTorrentOptions& opts) {
 }
 
 rust::String libtorrent_version() {
-    return rust::String(lt::version());
+    return rust::String::lossy(lt::version());
 }
 
 }  // namespace libtorrent_bridge

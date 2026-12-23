@@ -18,7 +18,10 @@ use crate::model::{
     append_block_plain_text, Block, CanonicalBook, CanonicalChapter, Inline, MathSyntax, TextAlign,
     DEFAULT_OCR_CONFIDENCE_THRESHOLD,
 };
-use crate::render::{escape_xml, sanitize_href, stylesheet_for_preset, AssetBlob};
+use crate::render::{
+    escape_xml, is_safe_raster_image_mime, normalize_raster_image_mime, sanitize_href,
+    sanitize_lang_tag, stylesheet_for_preset, AssetBlob,
+};
 
 /// Configuration knobs for on-the-fly HTML chapter rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,19 +85,13 @@ pub fn render_standalone_html(
     assets: &HashMap<String, AssetBlob>,
     opts: &HtmlRenderOptions,
 ) -> String {
-    let lang = book
-        .metadata
-        .language
-        .as_deref()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .unwrap_or("en");
+    let lang = sanitize_lang_tag(book.metadata.language.as_deref());
     let preset_css = stylesheet_for_preset(book.style_preset, &book.style_overrides);
     let chapters = render_book_html_chapters(book, assets, opts);
 
     let mut out = String::with_capacity(16 * 1024);
     out.push_str("<!DOCTYPE html>\n<html lang=\"");
-    out.push_str(&escape_xml(lang));
+    out.push_str(&escape_xml(&lang));
     out.push_str("\">\n<head>\n<meta charset=\"UTF-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>");
     out.push_str(&escape_xml(&book.metadata.title));
     out.push_str("</title>\n<style>\n");
@@ -125,12 +122,15 @@ pub fn render_standalone_html(
     if opts.inline_assets_as_data_uri {
         if let Some(ref cover_sha) = book.metadata.cover_asset_sha256 {
             if let Some(blob) = assets.get(cover_sha) {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&blob.bytes);
-                out.push_str(&format!(
-                    "<img class=\"rbook-cover\" src=\"data:{};base64,{b64}\" alt=\"Cover of {}\" />\n",
-                    escape_xml(&blob.mime_type),
-                    escape_xml(&book.metadata.title)
-                ));
+                if is_safe_raster_image_mime(&blob.mime_type) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&blob.bytes);
+                    let mime = normalize_raster_image_mime(&blob.mime_type);
+                    out.push_str(&format!(
+                        "<img class=\"rbook-cover\" src=\"data:{};base64,{b64}\" alt=\"Cover of {}\" />\n",
+                        escape_xml(&mime),
+                        escape_xml(&book.metadata.title)
+                    ));
+                }
             }
         }
     }
@@ -384,13 +384,17 @@ fn render_block_html(
                 .unwrap_or_default();
             if opts.inline_assets_as_data_uri {
                 if let Some(blob) = assets.get(asset_sha256) {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&blob.bytes);
-                    out.push_str(&format!(
-                        "<figure class=\"rbook-figure\" data-asset-sha256=\"{}\"><img src=\"data:{};base64,{b64}\" alt=\"{}\"{style_attr} />",
-                        escape_xml(asset_sha256),
-                        escape_xml(&blob.mime_type),
-                        escape_xml(alt)
-                    ));
+                    if is_safe_raster_image_mime(&blob.mime_type) {
+                        let safe_mime = normalize_raster_image_mime(&blob.mime_type);
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&blob.bytes);
+                        out.push_str(&format!(
+                            "<figure class=\"rbook-figure\" data-asset-sha256=\"{}\"><img src=\"data:{safe_mime};base64,{b64}\" alt=\"{}\"{style_attr} />",
+                            escape_xml(asset_sha256),
+                            escape_xml(alt)
+                        ));
+                    } else {
+                        emit_lazy_figure_placeholder(asset_sha256, alt, out);
+                    }
                 } else {
                     emit_lazy_figure_placeholder(asset_sha256, alt, out);
                 }
@@ -510,14 +514,16 @@ fn render_inlines_html(
             Inline::InlineImage { asset_sha256, alt } => {
                 if opts.inline_assets_as_data_uri {
                     if let Some(blob) = assets.get(asset_sha256) {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&blob.bytes);
-                        out.push_str(&format!(
-                            "<img class=\"rbook-inline-img\" data-asset-sha256=\"{}\" src=\"data:{};base64,{b64}\" alt=\"{}\" />",
-                            escape_xml(asset_sha256),
-                            escape_xml(&blob.mime_type),
-                            escape_xml(alt)
-                        ));
-                        continue;
+                        if is_safe_raster_image_mime(&blob.mime_type) {
+                            let safe_mime = normalize_raster_image_mime(&blob.mime_type);
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&blob.bytes);
+                            out.push_str(&format!(
+                                "<img class=\"rbook-inline-img\" data-asset-sha256=\"{}\" src=\"data:{safe_mime};base64,{b64}\" alt=\"{}\" />",
+                                escape_xml(asset_sha256),
+                                escape_xml(alt)
+                            ));
+                            continue;
+                        }
                     }
                 }
                 out.push_str(&format!(

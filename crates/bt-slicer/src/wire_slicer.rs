@@ -27,6 +27,8 @@ use tracing::{debug, warn};
 const PROTOCOL_STR: &[u8; 19] = b"BitTorrent protocol";
 const BLOCK_SIZE: u32 = 16_384; // Standard 16 KiB BEP 3 request block size
 const MAX_INFLIGHT_REQUESTS: usize = 16;
+const MAX_CHOKES_PER_PEER: usize = 4;
+const MAX_IDLE_FRAMES: usize = 256;
 const MAX_MESSAGE_LEN: u32 = 256 * 1024; // Guard against malicious giant frames
 
 const MSG_CHOKE: u8 = 0;
@@ -296,12 +298,13 @@ fn parse_v1_infohash(record: &ContainerOffsetRecord) -> Result<[u8; 20], WireSli
 
 struct PieceAssembly {
     piece_index: u32,
+    piece_length: u32,
     expected_sha1: [u8; 20],
     expected_len: Option<usize>,
     /// Minimum bytes needed inside this piece for our file slice (used for unknown-length tail detection).
     min_needed_len: usize,
     blocks: HashMap<u32, Vec<u8>>,
-    next_request_offset: u32,
+    inflight_blocks: HashSet<u32>,
     verified_bytes: Option<Vec<u8>>,
 }
 
@@ -310,34 +313,89 @@ impl PieceAssembly {
         self.verified_bytes.is_some()
     }
 
-    /// Returns the next `(begin, length)` 16 KiB block request if any remain unqueued.
-    fn next_block_to_request(&mut self, piece_length: u32) -> Option<(u32, u32)> {
+    fn clear_inflight(&mut self) {
+        self.inflight_blocks.clear();
+    }
+
+    /// Returns the next `(begin, length)` 16 KiB block request not yet received or inflight.
+    fn next_block_to_request(&mut self) -> Option<(u32, u32)> {
         if self.is_done() {
             return None;
         }
-        let max_len = self.expected_len.map(|l| l as u32).unwrap_or(piece_length);
-        if self.next_request_offset >= max_len {
-            return None;
+        let max_len = self
+            .expected_len
+            .map(|l| l as u32)
+            .unwrap_or(self.piece_length);
+        let mut begin = 0u32;
+        while begin < max_len {
+            if !self.blocks.contains_key(&begin) && !self.inflight_blocks.contains(&begin) {
+                let len = BLOCK_SIZE.min(max_len - begin);
+                self.inflight_blocks.insert(begin);
+                return Some((begin, len));
+            }
+            begin = begin.checked_add(BLOCK_SIZE)?;
         }
-        let begin = self.next_request_offset;
-        let len = BLOCK_SIZE.min(max_len - begin);
-        self.next_request_offset += len;
-        Some((begin, len))
+        None
     }
 
-    /// Inserts a received block and attempts cryptographic `SHA-1` completion check.
+    /// Inserts a received block after strict bounds/alignment checks and verifies `SHA-1` on completion.
     fn insert_block(&mut self, begin: u32, data: Vec<u8>, peer: SocketAddr) -> Result<bool, WireSliceError> {
         if self.is_done() {
             return Ok(true);
         }
+        if data.is_empty() {
+            return Err(WireSliceError::Protocol {
+                peer,
+                detail: "empty PIECE block payload".into(),
+            });
+        }
+        if data.len() > BLOCK_SIZE as usize {
+            return Err(WireSliceError::Protocol {
+                peer,
+                detail: format!("oversized PIECE block payload ({} bytes)", data.len()),
+            });
+        }
+        if !begin.is_multiple_of(BLOCK_SIZE) {
+            return Err(WireSliceError::Protocol {
+                peer,
+                detail: format!("unaligned PIECE block offset {begin}"),
+            });
+        }
+        let max_len = self.expected_len.unwrap_or(self.piece_length as usize);
+        let end = (begin as usize)
+            .checked_add(data.len())
+            .ok_or_else(|| WireSliceError::Protocol {
+                peer,
+                detail: "PIECE block offset overflow".into(),
+            })?;
+        if end > max_len {
+            return Err(WireSliceError::Protocol {
+                peer,
+                detail: format!("PIECE block {begin}..{end} exceeds piece length {max_len}"),
+            });
+        }
+        if self.expected_len.is_some() && end < max_len && data.len() < BLOCK_SIZE as usize {
+            return Err(WireSliceError::Protocol {
+                peer,
+                detail: format!("short non-final PIECE block ({} bytes at {begin})", data.len()),
+            });
+        }
+
+        self.inflight_blocks.remove(&begin);
         self.blocks.insert(begin, data);
 
         // Assemble contiguous prefix starting from offset 0.
         let mut assembled = Vec::new();
         let mut cursor = 0u32;
         while let Some(chunk) = self.blocks.get(&cursor) {
+            if chunk.is_empty() {
+                break;
+            }
+            let Some(next) = cursor.checked_add(chunk.len() as u32) else {
+                break;
+            };
             assembled.extend_from_slice(chunk);
-            cursor += chunk.len() as u32;
+            cursor = next;
         }
 
         if let Some(target_len) = self.expected_len {
@@ -424,7 +482,7 @@ fn fetch_pieces_from_peer(
     let effective_total_len = total_torrent_len
         .or((record.torrent_total_length > 0).then_some(record.torrent_total_length));
     let pl = record.piece_length as u64;
-    let slice_end_global = record.global_byte_offset + record.byte_length;
+    let slice_end_global = record.global_byte_offset.saturating_add(record.byte_length);
     let mut assemblies: Vec<PieceAssembly> = record
         .piece_sha1_list
         .iter()
@@ -448,11 +506,12 @@ fn fetch_pieces_from_peer(
             };
             PieceAssembly {
                 piece_index,
+                piece_length: record.piece_length,
                 expected_sha1,
                 expected_len: final_expected_len,
                 min_needed_len,
                 blocks: HashMap::new(),
-                next_request_offset: 0,
+                inflight_blocks: HashSet::new(),
                 verified_bytes: None,
             }
         })
@@ -461,8 +520,9 @@ fn fetch_pieces_from_peer(
     let mut peer_choking = true;
     let mut peer_has_pieces: HashSet<u32> = HashSet::new();
     let mut saw_bitfield = false;
-    let mut inflight: usize = 0;
     let mut raw_bytes_downloaded: u64 = 0;
+    let mut choke_count: usize = 0;
+    let mut idle_frames: usize = 0;
 
     // 5. Message loop until every target piece passes SHA-1 verification.
     while !assemblies.iter().all(PieceAssembly::is_done) {
@@ -475,12 +535,13 @@ fn fetch_pieces_from_peer(
 
         // Pipeline up to MAX_INFLIGHT_REQUESTS when unchoked.
         if !peer_choking {
+            let mut inflight: usize = assemblies.iter().map(|a| a.inflight_blocks.len()).sum();
             for asm in &mut assemblies {
                 while inflight < MAX_INFLIGHT_REQUESTS {
                     if saw_bitfield && !peer_has_pieces.contains(&asm.piece_index) {
                         break;
                     }
-                    let Some((begin, len)) = asm.next_block_to_request(record.piece_length) else {
+                    let Some((begin, len)) = asm.next_block_to_request() else {
                         break;
                     };
                     send_request(&mut stream, asm.piece_index, begin, len, peer)?;
@@ -489,13 +550,41 @@ fn fetch_pieces_from_peer(
             }
         }
 
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(WireSliceError::Timeout {
+                start: record.start_piece,
+                end: record.end_piece,
+            });
+        };
+        stream
+            .set_read_timeout(Some(remaining.min(Duration::from_secs(2))))
+            .map_err(|source| WireSliceError::Io { peer, source })?;
+
         let Some((msg_id, payload)) = read_frame(&mut stream, peer)? else {
+            idle_frames += 1;
+            if idle_frames > MAX_IDLE_FRAMES {
+                return Err(WireSliceError::Protocol {
+                    peer,
+                    detail: "peer exceeded maximum idle frames without piece progress".into(),
+                });
+            }
             continue; // keep-alive
         };
 
         match msg_id {
             MSG_CHOKE => {
                 peer_choking = true;
+                choke_count += 1;
+                for asm in &mut assemblies {
+                    asm.clear_inflight();
+                }
+                if choke_count > MAX_CHOKES_PER_PEER {
+                    return Err(WireSliceError::Protocol {
+                        peer,
+                        detail: format!("peer choked {choke_count} times"),
+                    });
+                }
+                idle_frames += 1;
             }
             MSG_UNCHOKE => {
                 peer_choking = false;
@@ -508,6 +597,7 @@ fn fetch_pieces_from_peer(
                         peer_has_pieces.insert(idx);
                     }
                 }
+                idle_frames += 1;
             }
             MSG_BITFIELD => {
                 saw_bitfield = true;
@@ -541,16 +631,31 @@ fn fetch_pieces_from_peer(
                     u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
                 let block = payload[8..].to_vec();
                 raw_bytes_downloaded += block.len() as u64;
-                inflight = inflight.saturating_sub(1);
 
                 if piece_idx >= record.start_piece && piece_idx <= record.end_piece {
                     let slot = (piece_idx - record.start_piece) as usize;
+                    let is_new_block = !assemblies[slot].blocks.contains_key(&begin);
                     assemblies[slot].insert_block(begin, block, peer)?;
+                    if is_new_block {
+                        idle_frames = 0;
+                    } else {
+                        idle_frames += 1;
+                    }
+                } else {
+                    idle_frames += 1;
                 }
             }
             _ => {
                 // Ignore irrelevant messages (NOT_INTERESTED, PORT, CANCEL, etc.).
+                idle_frames += 1;
             }
+        }
+
+        if idle_frames > MAX_IDLE_FRAMES {
+            return Err(WireSliceError::Protocol {
+                peer,
+                detail: "peer exceeded maximum idle frames without piece progress".into(),
+            });
         }
     }
 
@@ -825,4 +930,161 @@ where
         md5_hex,
         bt2_merkle_root_hex: digests.bt2_merkle_root_hex(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn make_record(piece_bytes: &[u8]) -> ContainerOffsetRecord {
+        let infohash = [0x42u8; 20];
+        let piece_sha1: [u8; 20] = Sha1::digest(piece_bytes).into();
+        let mut h = MultiHasher::new();
+        h.update(piece_bytes);
+        let d = h.finalize();
+        ContainerOffsetRecord {
+            file_sha256: Some(d.sha256_hex()),
+            file_md5: Some(d.md5_hex()),
+            bt2_merkle_root: None,
+            v1_infohash: Some(hex::encode(infohash)),
+            v2_infohash: None,
+            torrent_name: "book-torrent".into(),
+            torrent_file_index: 0,
+            torrent_file_path: "book.bin".into(),
+            inner_path: None,
+            container_type: ContainerType::LooseFile,
+            piece_length: 32_768,
+            torrent_total_length: piece_bytes.len() as u64,
+            start_piece: 0,
+            end_piece: 0,
+            piece_sha1_list: vec![piece_sha1],
+            global_byte_offset: 0,
+            container_byte_offset: 0,
+            intra_piece_offset: 0,
+            local_header_offset: None,
+            byte_length: piece_bytes.len() as u64,
+            uncompressed_length: piece_bytes.len() as u64,
+            compression_flag: CompressionFlag::None,
+            raw_compression_method: 0,
+            crc32: Some(crc32fast::hash(piece_bytes)),
+        }
+    }
+
+    fn peer_handshake(stream: &mut TcpStream, infohash: [u8; 20]) {
+        let mut hs = [0u8; 68];
+        stream.read_exact(&mut hs).unwrap();
+        let mut reply = [0u8; 68];
+        reply[0] = 19;
+        reply[1..20].copy_from_slice(PROTOCOL_STR);
+        reply[28..48].copy_from_slice(&infohash);
+        reply[48..68].copy_from_slice(b"-MOCK00-PEER00000001");
+        stream.write_all(&reply).unwrap();
+        // Drain INTERESTED frame
+        let _ = read_frame(stream, stream.peer_addr().unwrap());
+    }
+
+    #[test]
+    fn empty_piece_block_13_byte_packet_is_rejected_immediately() {
+        let peer: SocketAddr = "127.0.0.1:6881".parse().unwrap();
+        let mut asm = PieceAssembly {
+            piece_index: 0,
+            piece_length: 32_768,
+            expected_sha1: [0u8; 20],
+            expected_len: Some(32_768),
+            min_needed_len: 32_768,
+            blocks: HashMap::new(),
+            inflight_blocks: HashSet::new(),
+            verified_bytes: None,
+        };
+        assert!(asm.insert_block(0, vec![], peer).is_err());
+        assert!(asm.insert_block(1, vec![0u8; 16_384], peer).is_err());
+        assert!(asm.insert_block(0, vec![0u8; 16_385], peer).is_err());
+        assert!(asm.insert_block(0, vec![0u8; 512], peer).is_err());
+        assert!(asm.insert_block(32_768, vec![0u8; 16_384], peer).is_err());
+
+        // Now test the exact 13-byte MSG_PIECE packet ([len=9, id=7, piece=0, begin=0]) over loopback TCP.
+        let payload = vec![0xABu8; 16_384];
+        let rec = make_record(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            peer_handshake(&mut sock, [0x42u8; 20]);
+            send_frame(&mut sock, MSG_UNCHOKE, &[], addr).unwrap();
+            let _ = read_frame(&mut sock, addr); // REQUEST
+            // 13-byte frame: len=9, id=MSG_PIECE(7), piece=0, begin=0, 0-byte block
+            let mut empty_piece = [0u8; 13];
+            empty_piece[..4].copy_from_slice(&9u32.to_be_bytes());
+            empty_piece[4] = MSG_PIECE;
+            sock.write_all(&empty_piece).unwrap();
+        });
+
+        let err = slice_record_from_peers(&rec, &[addr], Some(payload.len() as u64), Duration::from_secs(2))
+            .unwrap_err();
+        server.join().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("empty PIECE block"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn choke_then_unchoke_requeues_dropped_requests_and_completes_cleanly() {
+        let mut payload = vec![0x5Au8; 32_768];
+        payload[0] = 0x11;
+        payload[16_384] = 0x22;
+        let rec = make_record(&payload);
+        let data = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            peer_handshake(&mut sock, [0x42u8; 20]);
+            send_frame(&mut sock, MSG_UNCHOKE, &[], addr).unwrap();
+            // Client pipelines both 16 KiB requests; drop them by sending CHOKE!
+            let _req1 = read_frame(&mut sock, addr).unwrap();
+            let _req2 = read_frame(&mut sock, addr).unwrap();
+            send_frame(&mut sock, MSG_CHOKE, &[], addr).unwrap();
+            // Unchoke again: client MUST re-request both blocks from 0 and 16384.
+            send_frame(&mut sock, MSG_UNCHOKE, &[], addr).unwrap();
+            for _ in 0..2 {
+                let (msg_id, req) = read_frame(&mut sock, addr).unwrap().unwrap();
+                assert_eq!(msg_id, MSG_REQUEST);
+                let piece = u32::from_be_bytes([req[0], req[1], req[2], req[3]]);
+                let begin = u32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                let len = u32::from_be_bytes([req[8], req[9], req[10], req[11]]);
+                let mut body = Vec::with_capacity(8 + len as usize);
+                body.extend_from_slice(&piece.to_be_bytes());
+                body.extend_from_slice(&begin.to_be_bytes());
+                body.extend_from_slice(&data[begin as usize..(begin + len) as usize]);
+                send_frame(&mut sock, MSG_PIECE, &body, addr).unwrap();
+            }
+        });
+
+        let out = slice_record_from_peers(&rec, &[addr], Some(payload.len() as u64), Duration::from_secs(3))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(out.bytes, payload);
+    }
+
+    #[test]
+    fn repeated_choke_aborts_without_stalling() {
+        let payload = vec![0x77u8; 16_384];
+        let rec = make_record(&payload);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            peer_handshake(&mut sock, [0x42u8; 20]);
+            for _ in 0..=MAX_CHOKES_PER_PEER {
+                let _ = send_frame(&mut sock, MSG_CHOKE, &[], addr);
+            }
+        });
+
+        let err = slice_record_from_peers(&rec, &[addr], Some(payload.len() as u64), Duration::from_secs(3))
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(err.to_string().contains("choked"), "unexpected error: {err}");
+    }
 }

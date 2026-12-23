@@ -117,16 +117,16 @@ pub mod ffi {
 
         fn create_session(cfg: &SessionConfig) -> Result<UniquePtr<BridgeSession>>;
 
-        fn listen_port(self: &BridgeSession) -> u16;
+        fn listen_port(self: &BridgeSession) -> Result<u16>;
 
-        fn pause_session(self: &BridgeSession);
-        fn resume_session(self: &BridgeSession);
-        fn is_session_paused(self: &BridgeSession) -> bool;
+        fn pause_session(self: &BridgeSession) -> Result<()>;
+        fn resume_session(self: &BridgeSession) -> Result<()>;
+        fn is_session_paused(self: &BridgeSession) -> Result<bool>;
         fn is_i2p_only(self: &BridgeSession) -> bool;
         fn is_proxied(self: &BridgeSession) -> bool;
         fn has_outgoing_interface(self: &BridgeSession) -> bool;
         fn torrent_is_i2p(self: &BridgeSession, handle_id: i64) -> Result<bool>;
-        fn pop_i2p_errors(self: &BridgeSession) -> Vec<String>;
+        fn pop_i2p_errors(self: &BridgeSession) -> Result<Vec<String>>;
 
         fn add_torrent_bytes(
             self: &BridgeSession,
@@ -234,7 +234,7 @@ pub mod ffi {
 
         fn create_torrent_from_path(opts: &CreateTorrentOptions) -> Result<CreatedTorrent>;
 
-        fn libtorrent_version() -> String;
+        fn libtorrent_version() -> Result<String>;
     }
 }
 

@@ -570,3 +570,121 @@ fn minhash_clustering_and_git_for_books_edition_delta_achieve_high_savings_and_e
     assert_eq!(reconstructed_ed4, ed4);
     assert_eq!(reconstructed_ed4.edition_id, ed4.edition_id);
 }
+
+#[test]
+fn epub3_and_html_renderers_block_lang_asset_href_css_and_svg_injection() {
+    use canonical_ir::{render_standalone_html, HtmlRenderOptions, StyleOverride};
+    use std::io::Read;
+
+    let hostile_sha = "../../evil\" onclick=\"alert(1)";
+    let mut book = CanonicalBook {
+        schema_version: 1,
+        edition_id: String::new(),
+        work_cluster_id: "wc-sec".into(),
+        metadata: BookMetadata {
+            title: "Safe Title".into(),
+            authors: vec!["Author".into()],
+            language: Some("en\" onload=\"alert(1)".into()),
+            cover_asset_sha256: Some(hostile_sha.into()),
+            ..Default::default()
+        },
+        style_preset: StylePreset::TradeNovel,
+        style_overrides: vec![
+            StyleOverride {
+                selector: "body".into(),
+                property: "background".into(),
+                value: "url(https://evil.example/leak.png)".into(),
+            },
+            StyleOverride {
+                selector: "@import".into(),
+                property: "x".into(),
+                value: "y".into(),
+            },
+        ],
+        provenance: ProvenanceRecord::default(),
+        assets: vec![],
+        toc: vec![],
+        chapters: vec![CanonicalChapter {
+            id: "ch1".into(),
+            title: "Chapter".into(),
+            blocks: vec![
+                Block::Paragraph {
+                    c: vec![
+                        Inline::Link {
+                            href: "JaVaScRiPt:alert(1)".into(),
+                            c: vec![Inline::Text { v: "bad1".into() }],
+                        },
+                        Inline::Link {
+                            href: "https://example.org/\nInjected".into(),
+                            c: vec![Inline::Text { v: "bad2".into() }],
+                        },
+                        Inline::InlineImage {
+                            asset_sha256: hostile_sha.into(),
+                            alt: "svg".into(),
+                        },
+                    ],
+                    align: None,
+                },
+                Block::Figure {
+                    asset_sha256: hostile_sha.into(),
+                    alt: "fig".into(),
+                    caption: None,
+                    width_pct: None,
+                },
+            ],
+        }],
+        footnotes: BTreeMap::new(),
+        facsimile_fallbacks: vec![],
+    };
+    book.finalize_edition_id().unwrap();
+
+    let mut assets = std::collections::HashMap::new();
+    assets.insert(
+        hostile_sha.to_owned(),
+        canonical_ir::AssetBlob {
+            mime_type: "image/svg+xml".into(),
+            bytes: b"<svg onload=\"alert(1)\"></svg>".to_vec(),
+        },
+    );
+
+    // 1. Standalone HTML must sanitize lang, escape attribute values, skip SVG data: URI, block bad links and CSS url()
+    let html = render_standalone_html(&book, &assets, &HtmlRenderOptions::default());
+    assert!(!html.contains("onload=\""), "{html}");
+    assert!(!html.contains("onclick=\""), "{html}");
+    assert!(html.contains("data-asset-sha256=\"../../evil&quot;"), "{html}");
+    assert!(!html.contains("image/svg+xml"), "{html}");
+    assert!(!html.to_ascii_lowercase().contains("javascript:"), "{html}");
+    assert!(!html.contains("url(https://evil.example"), "{html}");
+    assert!(!html.contains("@import"), "{html}");
+    assert!(html.contains("<html lang=\"enonloadalert1\">"), "{html}");
+
+    // 2. EPUB 3.3 ZIP entries must not contain `../` traversal paths or unescaped attributes
+    let epub = render_epub3_bytes(&book, &assets).unwrap();
+    let entries = container_index::zip::scan_zip(&mut std::io::Cursor::new(&epub), false).unwrap();
+    let mut all_text = String::new();
+    for entry in &entries {
+        let name = &entry.path;
+        assert!(!name.contains(".."), "traversal ZIP entry name: {name}");
+        assert!(!name.contains('"'), "quote in ZIP entry name: {name}");
+        if name.ends_with(".xhtml") || name.ends_with(".opf") || name.ends_with(".css") {
+            let start = entry.payload_offset as usize;
+            let end = start + entry.compressed_size as usize;
+            let raw = &epub[start..end];
+            let decoded = match entry.compression_flag {
+                archive_schema::CompressionFlag::None => raw.to_vec(),
+                archive_schema::CompressionFlag::ZipDeflate => {
+                    let mut dec = flate2::read::DeflateDecoder::new(raw);
+                    let mut out = Vec::new();
+                    dec.read_to_end(&mut out).unwrap();
+                    out
+                }
+                other => panic!("unexpected EPUB compression flag: {other:?}"),
+            };
+            all_text.push_str(&String::from_utf8(decoded).unwrap());
+        }
+    }
+    assert!(!all_text.contains("onload=\"alert(1)\""), "{all_text}");
+    assert!(!all_text.contains("onclick=\"alert(1)\""), "{all_text}");
+    assert!(!all_text.to_ascii_lowercase().contains("javascript:"), "{all_text}");
+    assert!(!all_text.contains("url(https://evil.example"), "{all_text}");
+}

@@ -19,7 +19,10 @@ use flate2::Compression;
 
 use crate::error::CanonicalError;
 use crate::model::{Block, CanonicalBook, Inline, MathSyntax, TextAlign};
-use crate::render::{escape_xml, extension_for_mime, sanitize_href, stylesheet_for_preset, AssetBlob};
+use crate::render::{
+    escape_xml, extension_for_mime, sanitize_asset_stem, sanitize_href, sanitize_lang_tag,
+    stylesheet_for_preset, AssetBlob,
+};
 
 struct EpubAssetFile {
     id: String,
@@ -61,7 +64,7 @@ pub fn render_epub3_bytes(
         .into_iter()
         .enumerate()
     {
-        let short = &sha[..sha.len().min(16)];
+        let short = sanitize_asset_stem(sha, idx);
         let ext = extension_for_mime(&blob.mime_type);
         let href = format!("assets/{short}.{ext}");
         let is_cover = book.metadata.cover_asset_sha256.as_deref() == Some(sha.as_str());
@@ -82,12 +85,8 @@ pub fn render_epub3_bytes(
     // 5. Render each chapter as valid EPUB 3 XHTML + collect print page-list anchors
     let mut page_anchors: Vec<(String, String)> = Vec::new();
     let mut chapter_files: Vec<(String, String, String)> = Vec::new(); // (id, href, title)
-    let lang = book
-        .metadata
-        .language
-        .as_deref()
-        .filter(|l| !l.trim().is_empty())
-        .unwrap_or("en");
+    let lang = sanitize_lang_tag(book.metadata.language.as_deref());
+    let lang_xml = escape_xml(&lang);
 
     for (idx, ch) in book.chapters.iter().enumerate() {
         let ch_id = format!("ch-{:04}", idx + 1);
@@ -126,7 +125,7 @@ pub fn render_epub3_bytes(
         let xhtml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE html>\n\
-             <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{lang}\" lang=\"{lang}\">\n\
+             <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{lang_xml}\" lang=\"{lang_xml}\">\n\
              <head>\n\
                <meta charset=\"UTF-8\"/>\n\
                <title>{}</title>\n\
@@ -167,7 +166,7 @@ pub fn render_epub3_bytes(
     let nav_xhtml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE html>\n\
-         <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{lang}\" lang=\"{lang}\">\n\
+         <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{lang_xml}\" lang=\"{lang_xml}\">\n\
          <head>\n\
            <meta charset=\"UTF-8\"/>\n\
            <title>Navigation</title>\n\
@@ -236,7 +235,7 @@ pub fn render_epub3_bytes(
         manifest.push_str(&format!(
             "    <item id=\"{}\" href=\"{}\" media-type=\"{}\"{props}/>\n",
             af.id,
-            af.href,
+            escape_xml(&af.href),
             escape_xml(&af.mime_type)
         ));
     }
@@ -252,7 +251,7 @@ pub fn render_epub3_bytes(
            <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
              <dc:identifier id=\"pub-id\">{}</dc:identifier>\n\
              <dc:title>{}</dc:title>\n\
-             <dc:language>{}</dc:language>\n\
+             <dc:language>{lang_xml}</dc:language>\n\
          {dc_creators}{dc_publisher}{dc_date}{dc_subjects}\
              <meta property=\"dcterms:modified\">2026-01-01T00:00:00Z</meta>\n\
            </metadata>\n\
@@ -265,7 +264,6 @@ pub fn render_epub3_bytes(
          </package>\n",
         escape_xml(&identifier),
         escape_xml(&book.metadata.title),
-        escape_xml(lang),
     );
     zip.add_deflated("OEBPS/content.opf", opf.as_bytes())?;
 
@@ -427,7 +425,7 @@ fn render_block_xhtml(
             if let Some(af) = assets.get(asset_sha256) {
                 out.push_str(&format!(
                     "<img src=\"{}\" alt=\"{}\"/>",
-                    af.href,
+                    escape_xml(&af.href),
                     escape_xml(alt)
                 ));
             } else {
@@ -513,7 +511,7 @@ fn render_inlines_xhtml(
                 if let Some(af) = assets.get(asset_sha256) {
                     out.push_str(&format!(
                         "<img src=\"{}\" alt=\"{}\"/>",
-                        af.href,
+                        escape_xml(&af.href),
                         escape_xml(alt)
                     ));
                 }

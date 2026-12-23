@@ -83,10 +83,23 @@ pub fn stylesheet_for_preset(preset: StylePreset, overrides: &[StyleOverride]) -
 
     let mut css = format!("{base}\n{common}\n");
     for ov in overrides {
-        // Basic CSS sanitization: skip braces or semicolons in selector/property
-        if !ov.selector.contains(['{', '}', '<', '>'])
-            && !ov.property.contains(['{', '}', ';', '<', '>'])
-            && !ov.value.contains(['{', '}', '<', '>'])
+        let sel_low = ov.selector.to_ascii_lowercase();
+        let prop_low = ov.property.to_ascii_lowercase();
+        let val_low = ov.value.to_ascii_lowercase();
+        let has_unsafe = |s: &str, low: &str| {
+            s.contains(['{', '}', '<', '>', ';', '\\', '"', '\''])
+                || low.contains("/*")
+                || low.contains("*/")
+                || low.contains("url(")
+                || low.contains("@import")
+                || low.contains("expression(")
+                || low.contains("javascript:")
+                || low.contains("behavior")
+                || low.contains("-moz-binding")
+        };
+        if !has_unsafe(&ov.selector, &sel_low)
+            && !has_unsafe(&ov.property, &prop_low)
+            && !has_unsafe(&ov.value, &val_low)
         {
             css.push_str(&format!("{}{{{}:{};}}\n", ov.selector, ov.property, ov.value));
         }
@@ -110,13 +123,80 @@ pub(crate) fn escape_xml(input: &str) -> String {
     out
 }
 
-/// Filters external link URLs to safe schemes (`http://`, `https://`, `mailto:`, `#`).
+/// Restricts BCP-47 language attributes to ASCII `[A-Za-z0-9-]` (max 32 chars), defaulting to `"en"`.
+pub(crate) fn sanitize_lang_tag(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "en".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Produces a strictly safe, traversal-free filename stem for an asset key inside synthesized EPUBs.
+pub(crate) fn sanitize_asset_stem(sha: &str, fallback_idx: usize) -> String {
+    let raw_trimmed = sha.trim().to_ascii_lowercase();
+    let is_clean_alnum = !raw_trimmed.is_empty()
+        && raw_trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if is_clean_alnum {
+        raw_trimmed.chars().take(16).collect()
+    } else {
+        let filtered: String = raw_trimmed
+            .chars()
+            .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            .take(12)
+            .collect();
+        if filtered.is_empty() {
+            format!("asset-{fallback_idx}")
+        } else {
+            format!("{filtered}-{fallback_idx}")
+        }
+    }
+}
+
+/// Returns `true` only for non-active raster image MIME types safe to inline in `data:` URIs.
+pub(crate) fn is_safe_raster_image_mime(mime: &str) -> bool {
+    matches!(
+        mime.trim().to_ascii_lowercase().as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/webp"
+            | "image/gif"
+            | "image/avif"
+            | "image/jxl"
+    )
+}
+
+pub(crate) fn normalize_raster_image_mime(mime: &str) -> String {
+    let low = mime.trim().to_ascii_lowercase();
+    if low == "image/jpg" {
+        "image/jpeg".to_owned()
+    } else {
+        low
+    }
+}
+
+/// Filters external link URLs to safe schemes (`http://`, `https://`, `mailto:`, `#`), rejecting
+/// control characters, backslashes, and mixed-case / obfuscated dangerous schemes.
 pub(crate) fn sanitize_href(href: &str) -> Option<&str> {
     let trimmed = href.trim();
-    if trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("mailto:")
-        || trimmed.starts_with('#')
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("https://")
+        || low.starts_with("http://")
+        || low.starts_with("mailto:")
+        || low.starts_with('#')
     {
         Some(trimmed)
     } else {
@@ -126,7 +206,7 @@ pub(crate) fn sanitize_href(href: &str) -> Option<&str> {
 
 /// Maps an asset MIME type to a clean lowercase filename extension.
 pub(crate) fn extension_for_mime(mime: &str) -> &'static str {
-    match mime.to_ascii_lowercase().as_str() {
+    match mime.trim().to_ascii_lowercase().as_str() {
         "image/png" => "png",
         "image/jpeg" | "image/jpg" => "jpg",
         "image/webp" => "webp",

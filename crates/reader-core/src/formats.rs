@@ -825,18 +825,37 @@ fn split_top_level_tags(xml: &str, tag_name: &str) -> Vec<String> {
     out
 }
 
+fn matches_raster_image_magic(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" | "image/jpg" => bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF],
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
 fn extract_fb2_binaries(xml: &str) -> HashMap<String, (String, String)> {
     let mut map = HashMap::new();
     let lower = xml.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
     let mut pos = 0usize;
 
     while let Some(rel) = lower[pos..].find("<binary") {
         let start = pos + rel;
-        let Some(gt_rel) = lower[start..].find('>') else {
+        let after_name = start + "<binary".len();
+        let boundary_ok = bytes
+            .get(after_name)
+            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/');
+        if !boundary_ok {
+            pos = after_name;
+            continue;
+        }
+        let Some(gt_rel) = lower[after_name..].find('>') else {
             break;
         };
-        let open_tag = &xml[start..=start + gt_rel];
-        let body_start = start + gt_rel + 1;
+        let open_tag = &xml[start..=after_name + gt_rel];
+        let body_start = after_name + gt_rel + 1;
         let Some(close_rel) = lower[body_start..].find("</binary>") else {
             break;
         };
@@ -846,21 +865,30 @@ fn extract_fb2_binaries(xml: &str) -> HashMap<String, (String, String)> {
         let id = extract_attr_ci(open_tag, "id");
         let mime = extract_attr_ci(open_tag, "content-type")
             .unwrap_or_default()
+            .trim()
             .to_ascii_lowercase();
         let safe_mime = matches!(
             mime.as_str(),
             "image/jpeg" | "image/jpg" | "image/png" | "image/webp" | "image/gif"
         );
         if let Some(id_val) = id.filter(|s| !s.is_empty()) {
-            if safe_mime && raw_b64.len() <= (MAX_FB2_INLINE_IMAGE_BYTES * 4) / 3 {
-                let cleaned_b64: String = raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-                if !cleaned_b64.is_empty() {
-                    let norm_mime = if mime == "image/jpg" {
-                        "image/jpeg".to_owned()
-                    } else {
-                        mime
-                    };
-                    map.insert(id_val, (norm_mime, cleaned_b64));
+            if safe_mime && raw_b64.len() <= (MAX_FB2_INLINE_IMAGE_BYTES * 4) / 3 + 1024 {
+                let cleaned_b64: String =
+                    raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&cleaned_b64) {
+                    if !decoded.is_empty()
+                        && decoded.len() <= MAX_FB2_INLINE_IMAGE_BYTES
+                        && matches_raster_image_magic(&mime, &decoded)
+                    {
+                        let norm_mime = if mime == "image/jpg" {
+                            "image/jpeg".to_owned()
+                        } else {
+                            mime
+                        };
+                        let canonical_b64 =
+                            base64::engine::general_purpose::STANDARD.encode(&decoded);
+                        map.insert(id_val, (norm_mime, canonical_b64));
+                    }
                 }
             }
         }
@@ -1860,5 +1888,24 @@ mod tests {
         assert!(validate_imported_book_magic(b"has\0nul\0bytes", "txt").is_err());
         assert!(validate_imported_book_magic(b"[Desktop Entry]\nExec=id\n", "md").is_err());
         assert!(validate_imported_book_magic(b"", "txt").is_err());
+    }
+
+    #[test]
+    fn extract_fb2_binaries_rejects_injection_and_non_images_but_allows_valid_png() {
+        let valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let fake_b64 = base64::engine::general_purpose::STANDARD.encode(b"<script>alert(1)</script>");
+        let xml = format!(
+            r#"<FictionBook>
+              <binaryfake id="notbin" content-type="image/png">{valid_png_b64}</binaryfake>
+              <binary id="inject" content-type="image/jpeg">" onerror="alert(1)" x="</binary>
+              <binary id="fake" content-type="image/png">{fake_b64}</binary>
+              <binary id="ok" content-type="image/png">{valid_png_b64}</binary>
+            </FictionBook>"#
+        );
+        let bins = extract_fb2_binaries(&xml);
+        assert!(!bins.contains_key("notbin"));
+        assert!(!bins.contains_key("inject"));
+        assert!(!bins.contains_key("fake"));
+        assert_eq!(bins.get("ok"), Some(&("image/png".to_owned(), valid_png_b64.to_owned())));
     }
 }
