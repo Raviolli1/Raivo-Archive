@@ -18,78 +18,7 @@ impl ReaderEngine {
         }
 
         let (resolved_title, resolved_author, resolved_lang, resolved_year, work_cluster_id) =
-            if ext == "rbk" {
-                match canonical_ir::decode_rbook(&bytes) {
-                    Ok(book) => {
-                        let book_author = if book.metadata.authors.is_empty() {
-                            None
-                        } else {
-                            Some(book.metadata.authors.join(", "))
-                        };
-                        let wcid = if book.work_cluster_id.trim().is_empty() {
-                            None
-                        } else {
-                            Some(book.work_cluster_id)
-                        };
-                        (
-                            title.unwrap_or(book.metadata.title),
-                            author.or(book_author),
-                            language.or(book.metadata.language),
-                            year.or(book.metadata.year),
-                            wcid,
-                        )
-                    }
-                    Err(_) => (
-                        title.unwrap_or_else(|| fallback_title_from_path(source_path)),
-                        author,
-                        language,
-                        year,
-                        None,
-                    ),
-                }
-            } else if ext == "epub" {
-                match crate::epub::parse_epub_bytes(&bytes) {
-                    Ok(parsed) => (
-                        title.unwrap_or(parsed.title),
-                        author.or(parsed.author),
-                        language.or(parsed.language),
-                        year,
-                        None,
-                    ),
-                    Err(_) => (
-                        title.unwrap_or_else(|| fallback_title_from_path(source_path)),
-                        author,
-                        language,
-                        year,
-                        None,
-                    ),
-                }
-            } else if ext == "fb2" {
-                match parse_fb2_bytes(&bytes) {
-                    Ok(parsed) => (
-                        title.unwrap_or(parsed.title),
-                        author.or(parsed.author),
-                        language.or(parsed.language),
-                        year,
-                        None,
-                    ),
-                    Err(_) => (
-                        title.unwrap_or_else(|| fallback_title_from_path(source_path)),
-                        author,
-                        language,
-                        year,
-                        None,
-                    ),
-                }
-            } else {
-                (
-                    title.unwrap_or_else(|| fallback_title_from_path(source_path)),
-                    author,
-                    language,
-                    year,
-                    None,
-                )
-            };
+            resolve_local_book_metadata(&bytes, &ext, source_path, title, author, language, year);
 
         let session = Arc::clone(&lock_unpoisoned(&self.session));
         let (entry, _) = lock_unpoisoned(&self.cache).store_and_promote(
@@ -1590,11 +1519,15 @@ impl ReaderEngine {
     }
 
     /// Scans a local folder or Calibre library (`metadata.db`), deduplicates cached SHA-256s,
-    /// imports supported DRM-free books into the rolling cache, and applies discovered metadata.
+    /// auto-pins and imports supported DRM-free personal books (preventing mid-import rolling
+    /// cache eviction), applies discovered metadata, and flushes the index & Wi-Fi catalog once.
     pub fn bulk_import_folder(
         &self,
         req: BulkImportRequest,
     ) -> Result<BulkImportReport, ReaderCoreError> {
+        const LARGE_FILE_STREAM_HASH_THRESHOLD: u64 = 32 * 1024 * 1024;
+        const CHECKPOINT_EVERY: usize = 100;
+
         let (source_kind, candidates, mut warnings) =
             scan_library_folder_or_calibre(&req.folder_path)?;
         let scanned = candidates.len();
@@ -1609,35 +1542,102 @@ impl ReaderEngine {
         }
 
         let max_books = req.max_books.unwrap_or(usize::MAX).max(1);
+        let session = Arc::clone(&lock_unpoisoned(&self.session));
         let mut imported = 0usize;
         let mut skipped_existing = 0usize;
         let mut failed = 0usize;
         let mut imported_books = Vec::new();
+        let mut dirty_since_checkpoint = 0usize;
 
         for candidate in candidates.into_iter().take(max_books) {
-            let sha_hex = match compute_file_sha256_hex(&candidate.file_path) {
-                Ok(h) => h,
-                Err(err) => {
-                    failed += 1;
-                    warnings.push(format!(
-                        "Failed to hash '{}': {err}",
-                        candidate.file_path.display()
-                    ));
+            let file_size = fs::metadata(&candidate.file_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+
+            // For very large files (>32 MiB), stream-hash first so already-imported PDFs/CBZs
+            // are skipped without allocating them into RAM; for normal ebooks, read and hash ONCE.
+            let (bytes, sha_hex) = if file_size > LARGE_FILE_STREAM_HASH_THRESHOLD {
+                let sha_hex = match compute_file_sha256_hex(&candidate.file_path) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        failed += 1;
+                        warnings.push(format!(
+                            "Failed to hash '{}': {err}",
+                            candidate.file_path.display()
+                        ));
+                        continue;
+                    }
+                };
+                if lock_unpoisoned(&self.cache).get(&sha_hex).is_some() {
+                    skipped_existing += 1;
                     continue;
                 }
+                let bytes = match fs::read(&candidate.file_path) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        failed += 1;
+                        warnings.push(format!(
+                            "Failed to read '{}': {err}",
+                            candidate.file_path.display()
+                        ));
+                        continue;
+                    }
+                };
+                (bytes, sha_hex)
+            } else {
+                let bytes = match fs::read(&candidate.file_path) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        failed += 1;
+                        warnings.push(format!(
+                            "Failed to read '{}': {err}",
+                            candidate.file_path.display()
+                        ));
+                        continue;
+                    }
+                };
+                let sha_hex = hex::encode(Sha256::digest(&bytes));
+                if lock_unpoisoned(&self.cache).get(&sha_hex).is_some() {
+                    skipped_existing += 1;
+                    continue;
+                }
+                (bytes, sha_hex)
             };
-            if lock_unpoisoned(&self.cache).get(&sha_hex).is_some() {
-                skipped_existing += 1;
-                continue;
+
+            let mut ext = normalize_format_hint("", &candidate.file_path);
+            if is_rbk_bytes(&bytes) {
+                ext = "rbk".to_owned();
             }
-            let entry = match self.import_local_book(
-                &candidate.file_path,
-                candidate.title.clone(),
-                candidate.author.clone(),
-                candidate.language.clone(),
-                candidate.year,
+            let (resolved_title, resolved_author, resolved_lang, resolved_year, work_cluster_id) =
+                resolve_local_book_metadata(
+                    &bytes,
+                    &ext,
+                    &candidate.file_path,
+                    candidate.title.clone(),
+                    candidate.author.clone(),
+                    candidate.language.clone(),
+                    candidate.year,
+                );
+
+            let mut cache = lock_unpoisoned(&self.cache);
+            let entry = match cache.store_and_promote_with_options(
+                &bytes,
+                work_cluster_id,
+                resolved_title,
+                resolved_author,
+                ext,
+                resolved_lang,
+                resolved_year,
+                "local-import".to_owned(),
+                vec![],
+                &session,
+                crate::seeder::StorePromoteOptions {
+                    precomputed_sha256: Some(sha_hex),
+                    pin_by_default: true,
+                    defer_persist: true,
+                },
             ) {
-                Ok(e) => e,
+                Ok((e, _)) => e,
                 Err(err) => {
                     failed += 1;
                     warnings.push(format!(
@@ -1648,39 +1648,75 @@ impl ReaderEngine {
                 }
             };
 
-            let mut shelves = entry.shelves.clone();
-            if let Some(ref sh) = target_shelf {
-                if !shelves.iter().any(|s| s.eq_ignore_ascii_case(sh)) {
-                    shelves.push(sh.clone());
+            let needs_meta_update = req.reading_status.is_some()
+                || target_shelf.is_some()
+                || !candidate.tags.is_empty()
+                || candidate.series_name.is_some()
+                || candidate.series_index.is_some()
+                || candidate.isbn13.is_some()
+                || candidate.doi.is_some();
+
+            let final_entry = if needs_meta_update {
+                let mut shelves = entry.shelves.clone();
+                if let Some(ref sh) = target_shelf {
+                    if !shelves.iter().any(|s| s.eq_ignore_ascii_case(sh)) {
+                        shelves.push(sh.clone());
+                    }
                 }
-            }
-            let meta_req = UpdateBookMetadataRequest {
-                file_sha256: entry.file_sha256.clone(),
-                title: candidate.title,
-                author: candidate.author,
-                language: candidate.language,
-                year: candidate.year,
-                clear_year: false,
-                reading_status: req.reading_status,
-                shelves: if target_shelf.is_some() {
-                    Some(shelves)
-                } else {
-                    None
-                },
-                tags: if !candidate.tags.is_empty() {
-                    Some(candidate.tags)
-                } else {
-                    None
-                },
-                series_name: candidate.series_name,
-                series_index: candidate.series_index,
-                clear_series_index: false,
-                isbn13: candidate.isbn13,
-                doi: candidate.doi,
+                let meta_req = UpdateBookMetadataRequest {
+                    file_sha256: entry.file_sha256.clone(),
+                    title: None,
+                    author: None,
+                    language: None,
+                    year: None,
+                    clear_year: false,
+                    reading_status: req.reading_status,
+                    shelves: if target_shelf.is_some() {
+                        Some(shelves)
+                    } else {
+                        None
+                    },
+                    tags: if !candidate.tags.is_empty() {
+                        Some(candidate.tags)
+                    } else {
+                        None
+                    },
+                    series_name: candidate.series_name,
+                    series_index: candidate.series_index,
+                    clear_series_index: false,
+                    isbn13: candidate.isbn13,
+                    doi: candidate.doi,
+                };
+                cache.update_book_metadata_deferred(meta_req).unwrap_or(entry)
+            } else {
+                entry
             };
-            let final_entry = self.update_book_metadata(meta_req).unwrap_or(entry);
+
             imported += 1;
+            dirty_since_checkpoint += 1;
             imported_books.push(final_entry);
+
+            if dirty_since_checkpoint >= CHECKPOINT_EVERY {
+                let _ = cache.flush_index();
+                dirty_since_checkpoint = 0;
+            }
+        }
+
+        if imported > 0 {
+            let (used_bytes, budget_bytes) = {
+                let mut cache = lock_unpoisoned(&self.cache);
+                let _ = cache.enforce_rolling_budget(&session);
+                cache.flush_index()?;
+                (cache.total_used_bytes(), cache.budget_bytes())
+            };
+            if used_bytes > budget_bytes {
+                warnings.push(format!(
+                    "Imported personal books were auto-pinned to prevent eviction (library size {:.1} MiB exceeds rolling cache budget {:.1} MiB; you can raise the budget in Settings).",
+                    used_bytes as f64 / (1024.0 * 1024.0),
+                    budget_bytes as f64 / (1024.0 * 1024.0),
+                ));
+            }
+            self.refresh_wifi_sync_catalog();
         }
 
         Ok(BulkImportReport {
@@ -1692,6 +1728,89 @@ impl ReaderEngine {
             warnings,
             imported_books,
         })
+    }
+}
+
+fn resolve_local_book_metadata(
+    bytes: &[u8],
+    ext: &str,
+    source_path: &Path,
+    title: Option<String>,
+    author: Option<String>,
+    language: Option<String>,
+    year: Option<i64>,
+) -> (String, Option<String>, Option<String>, Option<i64>, Option<String>) {
+    if ext == "rbk" {
+        match canonical_ir::decode_rbook(bytes) {
+            Ok(book) => {
+                let book_author = if book.metadata.authors.is_empty() {
+                    None
+                } else {
+                    Some(book.metadata.authors.join(", "))
+                };
+                let wcid = if book.work_cluster_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(book.work_cluster_id)
+                };
+                (
+                    title.unwrap_or(book.metadata.title),
+                    author.or(book_author),
+                    language.or(book.metadata.language),
+                    year.or(book.metadata.year),
+                    wcid,
+                )
+            }
+            Err(_) => (
+                title.unwrap_or_else(|| fallback_title_from_path(source_path)),
+                author,
+                language,
+                year,
+                None,
+            ),
+        }
+    } else if ext == "epub" {
+        match crate::epub::parse_epub_bytes(bytes) {
+            Ok(parsed) => (
+                title.unwrap_or(parsed.title),
+                author.or(parsed.author),
+                language.or(parsed.language),
+                year,
+                None,
+            ),
+            Err(_) => (
+                title.unwrap_or_else(|| fallback_title_from_path(source_path)),
+                author,
+                language,
+                year,
+                None,
+            ),
+        }
+    } else if ext == "fb2" {
+        match parse_fb2_bytes(bytes) {
+            Ok(parsed) => (
+                title.unwrap_or(parsed.title),
+                author.or(parsed.author),
+                language.or(parsed.language),
+                year,
+                None,
+            ),
+            Err(_) => (
+                title.unwrap_or_else(|| fallback_title_from_path(source_path)),
+                author,
+                language,
+                year,
+                None,
+            ),
+        }
+    } else {
+        (
+            title.unwrap_or_else(|| fallback_title_from_path(source_path)),
+            author,
+            language,
+            year,
+            None,
+        )
     }
 }
 

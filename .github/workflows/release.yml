@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to create or update (e.g. v0.15.1)"
+        description: "Release tag to create or update (e.g. v0.15.2)"
         required: true
-        default: "v0.15.1"
+        default: "v0.15.2"
         type: string
       publish_release:
         description: "Publish all platform installers and unified SHA256SUMS.txt to GitHub Releases"
@@ -548,6 +548,9 @@ jobs:
             \`\`\`
 
           ### Highlights
+          - **Clean BEP 19 WebSeeds on \`.rbk\`/\`.rpk\` Promotion & Lossless, Batched Personal/Calibre Bulk Imports (\`v0.15.2\`)**:
+            - **Poisoned BEP 19 WebSeed Prevention**: Automatically clears stale \`.epub\`/\`.fb2\`/\`.txt\` \`oa_pdf_url\` WebSeeds whenever \`canonicalize_on_promote\` transcodes a downloaded book into canonical \`.rbk\` before minting its Hot BitTorrent v2 swarm, and excludes \`.rpk\` container URLs from standalone book \`web_seeds\` in both \`execute_download_job\` and Tier 3b \`fetch_req\` so peers never receive mismatched payload bytes that fail SHA-256 piece verification.
+            - **Lossless, Fast Personal Library & Calibre Bulk Imports**: Personal local/Calibre/RPK imports (\`local-import\`, \`calibre-import\`, \`folder-import\`, \`rpk-import\`, \`rpk-extracted\`) now auto-pin (\`pinned_by_user: true\`) so large library migrations exceeding the rolling cache budget never silently evict their own earlier books mid-import (with an explicit warning when total library size exceeds the configured budget). Also optimizes \`bulk_import_folder\` to read and SHA-256 hash normal ebooks (≤32 MiB) once, stream-hash >32 MiB files in 64 KiB chunks before reading, checkpoint \`library_cache.json\` every 100 books, and run \`enforce_rolling_budget\`, \`flush_index\`, and Wi-Fi sync catalog refresh once at the end.
           - **Self-Healing Search, Latvian/Baltic Entity & Encoding Fixes & Nostr Sync DoS Hardening (\`v0.15.1\`)**:
             - **Auto-Healing Stale Remote Curator Shards**: Automatically detects missing/rotated remote index chunks (HTTP \`404\` / \`not found in backing store\` / SHA-256 mismatch) during shard open and search, re-syncs the signed \`root_manifest.json\` + \`index_manifest.json\`, and retries once transparently—while isolating any permanently failing curator so all other healthy curators, OPDS catalogs, and Nostr relays still return results.
             - **Full XML Numeric Entity & Baltic Encoding Support**: Decodes decimal (\`&#363;\`, \`&#299;\`, \`&#353;\`) and hex (\`&#x016B;\`) XML character references plus common HTML named entities across FB2, EPUB, OPDS, and Publisher Studio; adds legacy \`Windows-1257\`/\`ISO-8859-13\` (Latvian/Lithuanian/Estonian) and \`Windows-1252\`/\`ISO-8859-1\` FB2 decoding; and automatically heals previously imported \`library_cache.json\` titles/authors containing literal \`&#...;\` references on launch.

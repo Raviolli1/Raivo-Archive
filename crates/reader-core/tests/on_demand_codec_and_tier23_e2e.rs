@@ -1091,17 +1091,24 @@ fn canonicalize_on_promote_transcodes_reflowable_epub_when_enabled_and_preserves
         fallback_sources: vec![],
     };
 
-    // 1. Default (`canonicalize_on_promote = false`): retains exact original EPUB bytes
+    // 1. Default (`canonicalize_on_promote = false`): retains exact original EPUB bytes & BEP 19 WebSeed
     let app_raw = tmp.path().join("app_raw");
     let engine_raw = ReaderEngine::open(&app_raw, true).unwrap();
     let job_raw = engine_raw
         .download_book_blocking(make_req("w:promote-raw"))
         .unwrap();
-    assert_eq!(job_raw.completed_book.as_ref().unwrap().format, "epub");
-    let raw_cached_path = &job_raw.completed_book.as_ref().unwrap().file_path;
-    assert_eq!(fs::read(raw_cached_path).unwrap(), epub_bytes);
+    let raw_book = job_raw.completed_book.as_ref().unwrap();
+    assert_eq!(raw_book.format, "epub");
+    assert_eq!(fs::read(&raw_book.file_path).unwrap(), epub_bytes);
+    let raw_torrent = fs::read(raw_book.v2_torrent_path.as_ref().unwrap()).unwrap();
+    let raw_torrent_str = String::from_utf8_lossy(&raw_torrent);
+    assert!(
+        raw_torrent_str.contains("/sample.epub"),
+        "raw EPUB Hot v2 torrent should keep its matching BEP 19 WebSeed"
+    );
 
     // 2. Opt-in (`canonicalize_on_promote = true`): promotes deterministic RBK1 + 2-level Tier 2 pool
+    //    and strips the stale `.epub` WebSeed so peers never fetch mismatched bytes.
     let app_rbk = tmp.path().join("app_rbk");
     let engine_rbk = ReaderEngine::open(&app_rbk, true).unwrap();
     let mut s = engine_rbk.status_snapshot().settings;
@@ -1116,6 +1123,12 @@ fn canonicalize_on_promote_transcodes_reflowable_epub_when_enabled_and_preserves
     assert!(job_rbk.source_tier.as_deref().unwrap_or("").ends_with("-rbk"));
     let promoted_bytes = fs::read(&promoted.file_path).unwrap();
     assert_eq!(&promoted_bytes[..4], b"RBK1");
+    let promoted_torrent = fs::read(promoted.v2_torrent_path.as_ref().unwrap()).unwrap();
+    let promoted_torrent_str = String::from_utf8_lossy(&promoted_torrent);
+    assert!(
+        !promoted_torrent_str.contains("/sample.epub") && !promoted_torrent_str.contains("url-list"),
+        "transcoded .rbk Hot v2 torrent must NOT carry stale .epub BEP 19 WebSeed"
+    );
     assert!(app_rbk
         .join(format!("tier2_assets/assets/{ab}/{cd}/{png_sha}.png"))
         .is_file());

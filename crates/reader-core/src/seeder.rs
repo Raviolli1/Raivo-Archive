@@ -174,6 +174,24 @@ pub struct CacheSummary {
     pub total_uploaded_bytes: u64,
 }
 
+/// Internal options controlling SHA-256 reuse, default pinning, and deferred index flushing
+/// during bulk personal-library imports.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StorePromoteOptions {
+    pub(crate) precomputed_sha256: Option<String>,
+    pub(crate) pin_by_default: bool,
+    pub(crate) defer_persist: bool,
+}
+
+/// Returns `true` for user-initiated personal library imports that must be auto-pinned so
+/// rolling P2P cache eviction never silently deletes imported personal books.
+pub(crate) fn is_personal_import_tier(source_tier: &str) -> bool {
+    matches!(
+        source_tier.trim().to_ascii_lowercase().as_str(),
+        "local-import" | "calibre-import" | "folder-import" | "rpk-import" | "rpk-extracted"
+    )
+}
+
 /// Manages local downloaded books, rolling LRU eviction within `budget_bytes`,
 /// automatic Hot-tier BitTorrent v2 promotion/seeding, and per-book reading bookmarks.
 pub struct RollingCacheManager {
@@ -431,9 +449,46 @@ impl RollingCacheManager {
         web_seeds: Vec<String>,
         session: &LibtorrentSession,
     ) -> Result<(CachedBookEntry, Vec<String>), ReaderCoreError> {
-        let mut sha = Sha256::new();
-        sha.update(bytes);
-        let file_sha256 = hex::encode(sha.finalize());
+        let opts = StorePromoteOptions {
+            precomputed_sha256: None,
+            pin_by_default: is_personal_import_tier(&source_tier),
+            defer_persist: false,
+        };
+        self.store_and_promote_with_options(
+            bytes,
+            work_cluster_id,
+            title,
+            author,
+            format,
+            language,
+            year,
+            source_tier,
+            web_seeds,
+            session,
+            opts,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_and_promote_with_options(
+        &mut self,
+        bytes: &[u8],
+        work_cluster_id: Option<String>,
+        title: String,
+        author: Option<String>,
+        format: String,
+        language: Option<String>,
+        year: Option<i64>,
+        source_tier: String,
+        web_seeds: Vec<String>,
+        session: &LibtorrentSession,
+        opts: StorePromoteOptions,
+    ) -> Result<(CachedBookEntry, Vec<String>), ReaderCoreError> {
+        let file_sha256 = opts.precomputed_sha256.unwrap_or_else(|| {
+            let mut sha = Sha256::new();
+            sha.update(bytes);
+            hex::encode(sha.finalize())
+        });
 
         let mut bep52 = Bep52Hasher::new();
         bep52.update(bytes);
@@ -517,7 +572,7 @@ impl RollingCacheManager {
             )
         } else if let Some(p) = pending {
             (
-                p.pinned_by_user,
+                p.pinned_by_user || opts.pin_by_default,
                 p.reading_status,
                 normalize_label_list(p.shelves),
                 normalize_label_list(p.tags),
@@ -528,7 +583,17 @@ impl RollingCacheManager {
                 p.updated_at,
             )
         } else {
-            (false, ReadingStatus::Unread, Vec::new(), Vec::new(), None, None, None, None, 0)
+            (
+                opts.pin_by_default,
+                ReadingStatus::Unread,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                0,
+            )
         };
         let entry = CachedBookEntry {
             file_sha256: file_sha256.clone(),
@@ -560,9 +625,25 @@ impl RollingCacheManager {
         };
         self.books.insert(file_sha256.clone(), entry.clone());
 
-        let evicted = self.enforce_rolling_budget(session)?;
-        self.save_index()?;
-        Ok((entry, evicted))
+        if opts.defer_persist {
+            Ok((entry, Vec::new()))
+        } else {
+            let evicted = self.enforce_rolling_budget(session)?;
+            self.save_index()?;
+            Ok((entry, evicted))
+        }
+    }
+
+    pub(crate) fn flush_index(&self) -> Result<(), ReaderCoreError> {
+        self.save_index()
+    }
+
+    pub(crate) fn total_used_bytes(&self) -> u64 {
+        self.books.values().map(|b| b.size_bytes).sum()
+    }
+
+    pub(crate) fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
     }
 
     /// Evicts oldest unpinned books (LRU by `last_accessed_at`) until total cache size `<= budget_bytes`.
@@ -654,6 +735,21 @@ impl RollingCacheManager {
         &mut self,
         req: UpdateBookMetadataRequest,
     ) -> Result<CachedBookEntry, ReaderCoreError> {
+        self.update_book_metadata_inner(req, true)
+    }
+
+    pub(crate) fn update_book_metadata_deferred(
+        &mut self,
+        req: UpdateBookMetadataRequest,
+    ) -> Result<CachedBookEntry, ReaderCoreError> {
+        self.update_book_metadata_inner(req, false)
+    }
+
+    fn update_book_metadata_inner(
+        &mut self,
+        req: UpdateBookMetadataRequest,
+        persist: bool,
+    ) -> Result<CachedBookEntry, ReaderCoreError> {
         let key = req.file_sha256.trim().to_ascii_lowercase();
         let now = now_unix_secs();
         let mut new_custom_shelves = Vec::new();
@@ -722,7 +818,9 @@ impl RollingCacheManager {
             }
         }
         self.custom_shelves = normalize_label_list(std::mem::take(&mut self.custom_shelves));
-        self.save_index()?;
+        if persist {
+            self.save_index()?;
+        }
         Ok(cloned)
     }
 

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "curation-pipeline"
-version = "0.15.1"
+version = "0.15.2"
 description = "Out-of-core DuckDB metadata ingestion, identifier canonicalization, work deduplication, and Core Library distillation pipeline."
 license = "LicenseRef-MITNC-1.0"
 requires-python = ">=3.11"

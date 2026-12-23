@@ -231,7 +231,14 @@ impl ReaderEngine {
                 job.upload_rate_bps = 0;
                 self.record_job(job);
 
-                let web_seeds: Vec<String> = req.doc.oa_pdf_url.clone().into_iter().collect();
+                let mut web_seeds: Vec<String> = req
+                    .doc
+                    .oa_pdf_url
+                    .iter()
+                    .map(|u| u.trim())
+                    .filter(|u| !u.is_empty() && !is_rpk_container_url(u))
+                    .map(ToOwned::to_owned)
+                    .collect();
                 let canonicalize_enabled = lock_unpoisoned(&self.settings).canonicalize_on_promote;
                 let mut promote_bytes: Option<Vec<u8>> = None;
                 let mut promote_format = req.doc.format.clone();
@@ -280,6 +287,13 @@ impl ReaderEngine {
                             warn!(error = %err, format = %fmt_low, "canonical ingestion failed on promote; keeping original bytes");
                         }
                     }
+                }
+
+                // Never attach the original .epub/.fb2/.txt URL as a BEP 19 WebSeed on a
+                // transcoded .rbk Hot v2 torrent (peers would fetch mismatched bytes and fail
+                // every SHA-256 piece check).
+                if promote_bytes.is_some() {
+                    web_seeds.clear();
                 }
 
                 let final_bytes = promote_bytes.as_deref().unwrap_or(&bytes);
@@ -507,7 +521,10 @@ impl ReaderEngine {
                             }
                         }
                         if let Some(ref oa_url) = req.doc.oa_pdf_url {
-                            fetch_req.web_seeds.push(oa_url.clone());
+                            let trimmed = oa_url.trim();
+                            if !trimmed.is_empty() && !is_rpk_container_url(trimmed) {
+                                fetch_req.web_seeds.push(trimmed.to_owned());
+                            }
                         }
                         let has_static_rpk_mirror = record.container_type == ContainerType::RaivoPack
                             && (req.doc.oa_pdf_url.is_some()
@@ -609,13 +626,7 @@ impl ReaderEngine {
         // Automatically promoted to a standalone BitTorrent v2 Hot swarm on completion!
         if let Some(ref oa_url) = req.doc.oa_pdf_url {
             let trimmed = oa_url.trim();
-            let is_rpk_container_url = trimmed
-                .split('?')
-                .next()
-                .unwrap_or(trimmed)
-                .to_ascii_lowercase()
-                .ends_with(".rpk");
-            if !trimmed.is_empty() && !is_rpk_container_url {
+            if !trimmed.is_empty() && !is_rpk_container_url(trimmed) {
                 self.enter_download_phase(job, control, DownloadState::FetchingOpenAccess, 65.0)?;
 
                 let matching_opds_id = req
@@ -1846,5 +1857,15 @@ pub(super) fn parse_retrieval_record(doc: &CatalogDocument) -> Option<ContainerO
         crc32,
         local_header_offset,
     })
+}
+
+fn is_rpk_container_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+        .ends_with(".rpk")
 }
 

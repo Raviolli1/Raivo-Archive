@@ -412,10 +412,20 @@ fn parse_year_prefix(raw: &str) -> Option<i64> {
     (1000..=2100).contains(&y).then_some(y)
 }
 
-/// Computes the lowercase hex SHA-256 of a local file without loading it twice unnecessarily.
+/// Computes the lowercase hex SHA-256 of a local file using a bounded 64 KiB streaming buffer.
 pub fn compute_file_sha256_hex(path: &Path) -> Result<String, ReaderCoreError> {
-    let bytes = fs::read(path)?;
-    Ok(hex::encode(Sha256::digest(&bytes)))
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -516,5 +526,63 @@ mod tests {
             .unwrap();
         assert!(cleared.series_name.is_none());
         assert!(cleared.series_index.is_none());
+    }
+
+    #[test]
+    fn bulk_import_exceeding_rolling_budget_auto_pins_and_never_self_evicts() {
+        let tmp = tempdir().unwrap();
+        let books_dir = tmp.path().join("personal_books");
+        fs::create_dir_all(&books_dir).unwrap();
+
+        // Create 5 distinct 40 KiB TXT books (~200 KiB total), exceeding an 85 KiB rolling budget.
+        for i in 1..=5 {
+            let mut body = format!("Chapter 1: Book {i}\n\n");
+            while body.len() < 40_000 {
+                body.push_str(&format!("Unique line {i} preserving personal archive content.\n"));
+            }
+            fs::write(books_dir.join(format!("book_{i}.txt")), body.as_bytes()).unwrap();
+        }
+
+        let engine_dir = tmp.path().join("engine_data");
+        let engine = ReaderEngine::open(&engine_dir, true).unwrap();
+        let mut settings = engine.status_snapshot().settings;
+        settings.rolling_cache_budget_bytes = 85_000;
+        engine.update_settings(settings).unwrap();
+
+        let report = engine
+            .bulk_import_folder(BulkImportRequest {
+                folder_path: books_dir,
+                shelf: Some("Personal Archive".into()),
+                reading_status: None,
+                max_books: None,
+            })
+            .unwrap();
+
+        assert_eq!(report.scanned, 5);
+        assert_eq!(report.imported, 5);
+        assert_eq!(report.failed, 0);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("auto-pinned to prevent eviction")),
+            "expected budget-exceeded auto-pin notice in warnings: {:?}",
+            report.warnings
+        );
+
+        let library = engine.list_local_library();
+        assert_eq!(library.len(), 5, "none of the 5 imported books may be evicted");
+        assert!(library.iter().all(|b| b.pinned_by_user));
+        assert!(library.iter().all(|b| b.file_path.is_file()));
+
+        // Verify persistence across reopen (single flushed index includes all 5 pinned books).
+        drop(engine);
+        let reopened = ReaderEngine::open(&engine_dir, true).unwrap();
+        let persisted = reopened.list_local_library();
+        assert_eq!(persisted.len(), 5);
+        assert!(persisted.iter().all(|b| b.pinned_by_user));
+        assert!(persisted
+            .iter()
+            .all(|b| b.shelves.contains(&"Personal Archive".to_owned())));
     }
 }
