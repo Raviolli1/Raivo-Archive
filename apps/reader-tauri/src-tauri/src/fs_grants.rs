@@ -292,8 +292,7 @@ impl FsPathGrants {
 pub fn canonicalize_regular_local_file(path: &Path) -> Result<PathBuf, String> {
     let raw_str = path.to_string_lossy();
     if raw_str.trim().is_empty()
-        || raw_str.starts_with(r"\\")
-        || raw_str.starts_with("//")
+        || reader_core::is_unc_or_network_path(&raw_str)
         || raw_str.contains('\0')
     {
         return Err("Refusing to access empty, malformed, or UNC/network file path.".into());
@@ -311,7 +310,7 @@ pub fn canonicalize_regular_local_file(path: &Path) -> Result<PathBuf, String> {
     let canonical = fs::canonicalize(path)
         .map_err(|e| format!("Failed to resolve canonical path '{}': {e}", path.display()))?;
     let canon_str = canonical.to_string_lossy();
-    if canon_str.starts_with(r"\\?\UNC\") || canon_str.starts_with(r"\\?\unc\") {
+    if reader_core::is_unc_or_network_path(&canon_str) {
         return Err("Refusing to access network UNC file path.".into());
     }
     Ok(canonical)
@@ -322,8 +321,7 @@ pub fn canonicalize_regular_local_file(path: &Path) -> Result<PathBuf, String> {
 pub fn normalize_save_target_path(raw: &Path) -> Result<PathBuf, String> {
     let raw_str = raw.to_string_lossy();
     if raw_str.trim().is_empty()
-        || raw_str.starts_with(r"\\")
-        || raw_str.starts_with("//")
+        || reader_core::is_unc_or_network_path(&raw_str)
         || raw_str.contains('\0')
     {
         return Err("Refusing empty, malformed, or UNC/network output path.".into());

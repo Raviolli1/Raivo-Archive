@@ -513,11 +513,27 @@ fn write_unique_temp_and_rename(
     {
         let _ = fs::remove_file(target);
     }
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp_path, target) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let already_matches = fs::symlink_metadata(target).ok().is_some_and(|m| {
+                    !m.file_type().is_symlink() && m.is_file() && m.len() == bytes.len() as u64
+                }) && fs::read(target).ok().as_deref() == Some(bytes);
+                if already_matches {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Ok(());
+                }
+                last_err = Some(err);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.expect("rename loop records error").into())
 }
 
 /// Computes SHA-256 + BEP 52 Merkle root, writes `{sha256}.{ext}` atomically with a unique temp

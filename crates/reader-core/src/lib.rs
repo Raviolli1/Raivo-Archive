@@ -56,13 +56,13 @@ pub use epub::{
 };
 pub use error::ReaderCoreError;
 pub use formats::{
-    inspect_cbz_bytes, inspect_cbz_file, is_safe_external_book_format, normalize_format_hint,
-    normalize_safe_book_extension, parse_fb2_bytes, parse_fb2_file, parse_readable_book_file,
-    parse_readable_book_file_with_assets, parse_txt_bytes, parse_txt_file, read_cbz_page_bytes,
-    read_cbz_page_file, sanitize_cached_book_extension, validate_external_book_file,
-    validate_external_book_path, validate_imported_book_magic, validate_local_directory_for_os,
-    ComicPageInfo, ComicPagePayload, ParsedComicBook, SAFE_BOOK_EXTENSIONS,
-    SAFE_EXTERNAL_BOOK_EXTENSIONS,
+    inspect_cbz_bytes, inspect_cbz_file, is_safe_external_book_format, is_unc_or_network_path,
+    is_windows_verbatim_local_drive_path, normalize_format_hint, normalize_safe_book_extension,
+    parse_fb2_bytes, parse_fb2_file, parse_readable_book_file, parse_readable_book_file_with_assets,
+    parse_txt_bytes, parse_txt_file, read_cbz_page_bytes, read_cbz_page_file,
+    sanitize_cached_book_extension, validate_external_book_file, validate_external_book_path,
+    validate_imported_book_magic, validate_local_directory_for_os, ComicPageInfo, ComicPagePayload,
+    ParsedComicBook, SAFE_BOOK_EXTENSIONS, SAFE_EXTERNAL_BOOK_EXTENSIONS,
 };
 pub use library_import::{BulkImportCandidate, BulkImportReport, BulkImportRequest};
 pub use manifest::WorkMirrorSource;

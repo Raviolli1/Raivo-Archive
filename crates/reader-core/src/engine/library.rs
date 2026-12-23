@@ -13,8 +13,7 @@ impl ReaderEngine {
     ) -> Result<CachedBookEntry, ReaderCoreError> {
         let raw_str = source_path.to_string_lossy();
         if raw_str.trim().is_empty()
-            || raw_str.starts_with(r"\\")
-            || raw_str.starts_with("//")
+            || crate::formats::is_unc_or_network_path(&raw_str)
             || raw_str.contains('\0')
         {
             return Err(ReaderCoreError::InvalidRequest(

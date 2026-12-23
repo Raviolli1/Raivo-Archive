@@ -14,6 +14,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 #include <boost/asio/ip/address.hpp>
 #include <libtorrent/add_torrent_params.hpp>
@@ -216,6 +218,51 @@ bool is_i2p_url(const std::string& url) {
     return host.size() > 4 && host.compare(host.size() - 4, 4, ".i2p") == 0;
 }
 
+// libtorrent 2.1+ (e.g. modern vcpkg ports on Windows) removed BEP 17 `http_seeds` /
+// `remove_http_seed`. Detect them via C++17 SFINAE so libtorrent 2.0.x builds still strip
+// legacy BEP 17 HTTP seeds while libtorrent 2.1+ builds compile cleanly.
+template <typename T, typename = void>
+struct has_atp_http_seeds : std::false_type {};
+
+template <typename T>
+struct has_atp_http_seeds<T, std::void_t<decltype(std::declval<T&>().http_seeds.clear())>>
+    : std::true_type {};
+
+template <typename T, typename = void>
+struct has_handle_http_seeds : std::false_type {};
+
+template <typename T>
+struct has_handle_http_seeds<
+    T,
+    std::void_t<
+        decltype(std::declval<const T&>().http_seeds()),
+        decltype(std::declval<T&>().remove_http_seed(std::declval<const std::string&>()))>>
+    : std::true_type {};
+
+template <typename Atp>
+void clear_http_seeds_if_supported(Atp& atp) {
+    if constexpr (has_atp_http_seeds<Atp>::value) {
+        atp.http_seeds.clear();
+    } else {
+        (void)atp;
+    }
+}
+
+template <typename Handle>
+void remove_http_seeds_if_supported(Handle& h) {
+    if constexpr (has_handle_http_seeds<Handle>::value) {
+        for (const auto& url : h.http_seeds()) {
+            h.remove_http_seed(url);
+        }
+    } else {
+        (void)h;
+    }
+}
+
+struct NoHttpSeedsStub {};
+static_assert(!has_atp_http_seeds<NoHttpSeedsStub>::value);
+static_assert(!has_handle_http_seeds<NoHttpSeedsStub>::value);
+
 void sanitize_atp_for_i2p(lt::add_torrent_params& atp) {
     atp.flags |= lt::torrent_flags::i2p_torrent;
 
@@ -230,7 +277,7 @@ void sanitize_atp_for_i2p(lt::add_torrent_params& atp) {
     atp.trackers = std::move(kept_trackers);
     atp.tracker_tiers = std::move(kept_tiers);
     atp.url_seeds.clear();
-    atp.http_seeds.clear();
+    clear_http_seeds_if_supported(atp);
     atp.peers.clear();
     atp.dht_nodes.clear();
 }
@@ -251,9 +298,7 @@ void strip_clearnet_from_handle(lt::torrent_handle& h) {
     for (const auto& url : h.url_seeds()) {
         h.remove_url_seed(url);
     }
-    for (const auto& url : h.http_seeds()) {
-        h.remove_http_seed(url);
-    }
+    remove_http_seeds_if_supported(h);
 }
 
 }  // namespace

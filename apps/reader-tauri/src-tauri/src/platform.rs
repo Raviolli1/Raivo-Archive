@@ -152,8 +152,7 @@ pub fn extract_openable_file_path(raw: &str, cwd: Option<&Path>) -> Option<Strin
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty()
         || trimmed.starts_with('-')
-        || trimmed.starts_with(r"\\")
-        || trimmed.starts_with("//")
+        || reader_core::is_unc_or_network_path(trimmed)
         || trimmed.contains('\0')
     {
         return None;
@@ -194,7 +193,7 @@ pub fn extract_openable_file_path(raw: &str, cwd: Option<&Path>) -> Option<Strin
 
     let resolved = fs::canonicalize(&candidate).ok()?;
     let resolved_str = resolved.to_string_lossy();
-    if resolved_str.starts_with(r"\\?\UNC\") || resolved_str.starts_with(r"\\?\unc\") {
+    if reader_core::is_unc_or_network_path(&resolved_str) {
         return None;
     }
     Some(resolved_str.into_owned())

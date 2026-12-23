@@ -163,6 +163,25 @@ fn detect_dangerous_executable_magic(head: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Returns `true` strictly for Windows extended-length local drive paths such as
+/// `\\?\C:\Users\alice\book.epub` (returned by `std::fs::canonicalize` on Windows).
+/// Rejects `\\?\UNC\...`, `\\.\...`, `\\?\Volume{...}\...`, and all network/share prefixes.
+pub fn is_windows_verbatim_local_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 7
+        && raw.starts_with(r"\\?\")
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && bytes[6] == b'\\'
+}
+
+/// Returns `true` for UNC, SMB, device, or extended non-drive paths (`\\host\share`,
+/// `//host/share`, `\\?\UNC\...`, `\\.\...`, `\\?\Volume{...}\...`), while permitting
+/// local Windows verbatim drive paths (`\\?\C:\...`).
+pub fn is_unc_or_network_path(raw: &str) -> bool {
+    raw.starts_with("//") || (raw.starts_with(r"\\") && !is_windows_verbatim_local_drive_path(raw))
+}
+
 /// Validates a local book file path right before launching it in an external OS viewer.
 ///
 /// Enforces:
@@ -173,10 +192,7 @@ fn detect_dangerous_executable_magic(head: &[u8]) -> Option<&'static str> {
 /// 4. File header does not match a disguised native executable or OS launcher (PE/ELF/Mach-O/LNK/Desktop).
 pub fn validate_external_book_path(path: &Path) -> Result<PathBuf, ReaderCoreError> {
     let raw_str = path.to_string_lossy();
-    if raw_str.is_empty()
-        || raw_str.starts_with(r"\\")
-        || raw_str.starts_with("//")
-    {
+    if raw_str.is_empty() || is_unc_or_network_path(&raw_str) {
         return Err(ReaderCoreError::InvalidRequest(
             "refusing to launch empty or UNC/network path in system reader".into(),
         ));
@@ -213,7 +229,7 @@ pub fn validate_external_book_path(path: &Path) -> Result<PathBuf, ReaderCoreErr
         ))
     })?;
     let canonical_str = canonical.to_string_lossy();
-    if canonical_str.starts_with(r"\\?\UNC\") || canonical_str.starts_with(r"\\?\unc\") {
+    if is_unc_or_network_path(&canonical_str) {
         return Err(ReaderCoreError::InvalidRequest(
             "refusing to launch network UNC path in system reader".into(),
         ));
@@ -368,8 +384,7 @@ fn has_dangerous_bundle_dir_name(path: &Path) -> bool {
 pub fn validate_local_directory_for_os(dir: &Path) -> Result<PathBuf, ReaderCoreError> {
     let raw_str = dir.to_string_lossy();
     if raw_str.trim().is_empty()
-        || raw_str.starts_with(r"\\")
-        || raw_str.starts_with("//")
+        || is_unc_or_network_path(&raw_str)
         || raw_str.contains('\0')
     {
         return Err(ReaderCoreError::InvalidRequest(
@@ -401,7 +416,7 @@ pub fn validate_local_directory_for_os(dir: &Path) -> Result<PathBuf, ReaderCore
         ))
     })?;
     let canonical_str = canonical.to_string_lossy();
-    if canonical_str.starts_with(r"\\?\UNC\") || canonical_str.starts_with(r"\\?\unc\") {
+    if is_unc_or_network_path(&canonical_str) {
         return Err(ReaderCoreError::InvalidRequest(
             "refusing to open network UNC directory".into(),
         ));
@@ -1907,5 +1922,28 @@ mod tests {
         assert!(!bins.contains_key("inject"));
         assert!(!bins.contains_key("fake"));
         assert_eq!(bins.get("ok"), Some(&("image/png".to_owned(), valid_png_b64.to_owned())));
+    }
+
+    #[test]
+    fn is_unc_or_network_path_allows_verbatim_local_drives_and_rejects_network_paths() {
+        assert!(!is_unc_or_network_path(r"\\?\C:\Users\alice\book.epub"));
+        assert!(!is_unc_or_network_path(r"\\?\d:\books"));
+        assert!(is_windows_verbatim_local_drive_path(r"\\?\C:\Users\alice\book.epub"));
+        assert!(is_windows_verbatim_local_drive_path(r"\\?\d:\books"));
+
+        for blocked in [
+            r"\\attacker.example\share",
+            "//attacker.example/share",
+            r"\\?\UNC\attacker\share",
+            r"\\?\unc\attacker\share",
+            r"\\.\PhysicalDrive0",
+            r"\\?\Volume{abc}\file",
+        ] {
+            assert!(
+                is_unc_or_network_path(blocked),
+                "expected network/device path to be blocked: {blocked}"
+            );
+            assert!(!is_windows_verbatim_local_drive_path(blocked));
+        }
     }
 }
