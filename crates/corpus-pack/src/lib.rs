@@ -20,8 +20,8 @@ pub mod pack;
 
 pub use asset_pool::{AssetPoolStats, GlobalAssetPool};
 pub use codec::{
-    canonical_dict_codec_id, CodecRegistry, CorpusCodec, NeuralAnsCodec, ZstdDictCodec,
-    ZstdSolidCodec,
+    canonical_dict_codec_id, is_safe_codec_id, CodecRegistry, CorpusCodec, NeuralAnsCodec,
+    ZstdDictCodec, ZstdSolidCodec,
 };
 pub use dict::{
     train_domain_dictionary, train_immutable_domain_dictionary, TrainedDictionary,

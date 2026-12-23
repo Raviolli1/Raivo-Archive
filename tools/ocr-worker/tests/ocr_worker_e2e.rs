@@ -1071,3 +1071,104 @@ fn import_ocr_batch_converts_olmocr_jsonl_and_mineru_with_local_figures_and_pdf_
         .join(format!("{scan_sha}.png"))
         .is_file());
 }
+
+#[test]
+fn import_ocr_blocks_mineru_image_traversal_non_images_and_source_sha256_traversal() {
+    let tmp = tempdir().unwrap();
+    let ocr_dir = tmp.path().join("ocr_in");
+    let images_dir = ocr_dir.join("images");
+    let outside_dir = tmp.path().join("outside");
+    let out_dir = tmp.path().join("ocr_out");
+    fs::create_dir_all(&images_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    // Valid PNG inside `images/`
+    let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00\xfd\xd4\x9a\x73".to_vec();
+    let valid_sha = hex::encode(Sha256::digest(&valid_png));
+    fs::write(images_dir.join("ok.png"), &valid_png).unwrap();
+
+    // Outside PNG (must NOT be read via `../outside/secret.png`, absolute path, or symlink!)
+    let outside_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x04\x00\x00\x00\x04\x08\x02\x00\x00\x00SECRET".to_vec();
+    let outside_sha = hex::encode(Sha256::digest(&outside_png));
+    let outside_png_path = outside_dir.join("secret.png");
+    fs::write(&outside_png_path, &outside_png).unwrap();
+
+    // Non-image text secret inside `ocr_dir` (must NOT be ingested as `image/png`!)
+    let secret_txt = b"BEGIN PRIVATE KEY fake-secret-payload".to_vec();
+    let secret_txt_sha = hex::encode(Sha256::digest(&secret_txt));
+    fs::write(ocr_dir.join("secret.txt"), &secret_txt).unwrap();
+
+    let mut mineru_items = vec![
+        json!({ "type": "text", "text": "Security Test Document", "text_level": 1, "page_idx": 0 }),
+        json!({ "type": "image", "img_path": "images/ok.png", "page_idx": 0 }),
+        json!({ "type": "image", "img_path": "../outside/secret.png", "page_idx": 0 }),
+        json!({ "type": "image", "img_path": outside_png_path.to_string_lossy(), "page_idx": 0 }),
+        json!({ "type": "image", "img_path": "secret.txt", "page_idx": 0 }),
+    ];
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_png_path, images_dir.join("sym.png")).unwrap();
+        mineru_items.push(json!({ "type": "image", "img_path": "images/sym.png", "page_idx": 0 }));
+    }
+
+    fs::write(
+        ocr_dir.join("adversarial_content_list.json"),
+        serde_json::to_vec(&mineru_items).unwrap(),
+    )
+    .unwrap();
+
+    // Also include an olmOCR doc with a path-traversal `source_sha256`
+    let bad_sha_doc = json!({
+        "id": "evil-001",
+        "source_sha256": "../../../../tmp/raivo_traversal_pwn",
+        "text": "Traversal Test Book\n\nBody text content here.",
+        "metadata": { "Source-File": "evil.pdf", "olmocr-version": "0.1.58" },
+        "attributes": { "pdf_page_numbers": [[0, 44, 1]] }
+    });
+    fs::write(
+        ocr_dir.join("evil.jsonl"),
+        format!("{bad_sha_doc}\n"),
+    )
+    .unwrap();
+
+    let report = run_import_ocr(&ImportOcrOptions {
+        input_dir: ocr_dir,
+        pdf_dir: None,
+        output_dir: out_dir.clone(),
+        renderer: PdfRenderer::Embedded,
+        dpi: 150,
+        min_confidence: 85,
+        build_tier3_torrents: false,
+        force: true,
+        skip_errors: false,
+    })
+    .unwrap();
+
+    assert_eq!(report.books_completed, 2);
+    assert_eq!(
+        report.tier2_unique_assets, 1,
+        "only the valid in-tree PNG should be hydrated into Tier 2"
+    );
+
+    let pool = corpus_pack::GlobalAssetPool::open(out_dir.join("tier2_assets")).unwrap();
+    assert!(pool.get_asset(&valid_sha).unwrap().is_some());
+    assert!(pool.get_asset(&outside_sha).unwrap().is_none());
+    assert!(pool.get_asset(&secret_txt_sha).unwrap().is_none());
+
+    assert!(
+        !std::path::Path::new("/tmp/raivo_traversal_pwn.rbk").exists(),
+        "source_sha256 traversal must never escape output_dir/books"
+    );
+    let books: Vec<_> = fs::read_dir(out_dir.join("books"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(books.len(), 2);
+    for entry in books {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stem = name.strip_suffix(".rbk").expect("expected .rbk file");
+        assert_eq!(stem.len(), 64);
+        assert!(stem.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+}

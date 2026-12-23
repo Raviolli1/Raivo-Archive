@@ -697,19 +697,41 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Infers image MIME type from magic bytes (`image/png`, `image/jpeg`, `image/webp`, `image/gif`).
-pub fn infer_image_mime(bytes: &[u8]) -> &'static str {
+/// Strictly detects image MIME type from magic bytes (`image/png`, `image/jpeg`, `image/webp`,
+/// `image/gif`, `image/avif`, `image/jxl`, `image/svg+xml`). Returns `None` for non-image files.
+pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
+        Some("image/png")
     } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        "image/jpeg"
+        Some("image/jpeg")
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
+        Some("image/webp")
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
+        Some("image/gif")
+    } else if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        Some("image/avif")
+    } else if bytes.starts_with(&[0xFF, 0x0A])
+        || bytes.starts_with(&[
+            0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+        ])
+    {
+        Some("image/jxl")
+    } else if std::str::from_utf8(&bytes[..bytes.len().min(256)])
+        .ok()
+        .is_some_and(|head| head.to_ascii_lowercase().contains("<svg"))
+    {
+        Some("image/svg+xml")
     } else {
-        "image/png"
+        None
     }
+}
+
+/// Infers image MIME type from magic bytes, defaulting to `image/png`.
+pub fn infer_image_mime(bytes: &[u8]) -> &'static str {
+    detect_image_mime(bytes).unwrap_or("image/png")
 }
 
 /// Probes pixel `(width, height)` from PNG IHDR or JPEG SOF markers.

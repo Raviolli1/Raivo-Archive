@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use archive_schema::CompressionFlag;
@@ -364,7 +364,57 @@ impl CodecRegistry {
         self.neural_by_sha256.insert(sha.clone(), codec);
         sha
     }
+}
 
+/// Returns `true` when `codec_id` is a safe single ASCII path segment (`1..=128`, no leading
+/// `.` or `-`, no `..`, only `[a-zA-Z0-9._-]`).
+pub fn is_safe_codec_id(codec_id: &str) -> bool {
+    !codec_id.is_empty()
+        && codec_id.len() <= 128
+        && !codec_id.starts_with('.')
+        && !codec_id.starts_with('-')
+        && !codec_id.contains("..")
+        && codec_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_codec_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_contained_codec_file(
+    canon_dir: &Path,
+    filename: &str,
+) -> Result<Option<PathBuf>, CorpusPackError> {
+    let candidate = canon_dir.join(filename);
+    if candidate.parent() != Some(canon_dir) {
+        return Err(CorpusPackError::InvalidConfig(format!(
+            "codec filename '{filename}' escapes codec directory"
+        )));
+    }
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CorpusPackError::Io(err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CorpusPackError::InvalidConfig(format!(
+            "refusing symlink or non-regular codec artifact '{}'",
+            candidate.display()
+        )));
+    }
+    let canon_cand = fs::canonicalize(&candidate)?;
+    if canon_cand.parent() != Some(canon_dir) {
+        return Err(CorpusPackError::InvalidConfig(format!(
+            "codec artifact '{}' escapes canonical codec directory",
+            candidate.display()
+        )));
+    }
+    Ok(Some(canon_cand))
+}
+
+impl CodecRegistry {
     /// Loads and SHA-256-verifies all `*.pin.json` + matching `<codec_id>.zdict` (Stage A) and
     /// `<codec_id>.rnlm` (Stage B) codec artifacts from `dir`.
     pub fn load_verified_from_dir(
@@ -375,20 +425,41 @@ impl CodecRegistry {
         if !dir.is_dir() {
             return Ok(0);
         }
+        let canon_dir = fs::canonicalize(dir)?;
         let mut loaded = 0usize;
-        for entry in fs::read_dir(dir)? {
+        for entry in fs::read_dir(&canon_dir)? {
             let path = entry?.path();
             let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if !fname.ends_with(".pin.json") {
                 continue;
             }
-            let pin: PinFileMetadata = serde_json::from_slice(&fs::read(&path)?)?;
+            let Some(safe_pin_path) = resolve_contained_codec_file(&canon_dir, fname)? else {
+                continue;
+            };
+            let pin: PinFileMetadata = serde_json::from_slice(&fs::read(&safe_pin_path)?)?;
+            if !is_safe_codec_id(&pin.codec_id) {
+                return Err(CorpusPackError::InvalidConfig(format!(
+                    "unsafe codec_id '{}' in {}",
+                    pin.codec_id,
+                    safe_pin_path.display()
+                )));
+            }
+            if !is_valid_codec_sha256_hex(pin.artifact_sha256.trim()) {
+                return Err(CorpusPackError::InvalidConfig(format!(
+                    "invalid artifact_sha256 '{}' in {}",
+                    pin.artifact_sha256,
+                    safe_pin_path.display()
+                )));
+            }
             match pin.codec.as_str() {
                 "zstd_dict" => {
-                    let dict_path = dir.join(format!("{}.zdict", pin.codec_id));
-                    if !dict_path.is_file() {
+                    let Some(dict_path) = resolve_contained_codec_file(
+                        &canon_dir,
+                        &format!("{}.zdict", pin.codec_id),
+                    )?
+                    else {
                         continue;
-                    }
+                    };
                     let bytes = fs::read(&dict_path)?;
                     if bytes.len() as u64 != pin.byte_len {
                         return Err(CorpusPackError::IntegrityMismatch {
@@ -408,10 +479,13 @@ impl CodecRegistry {
                     loaded += 1;
                 }
                 "neural_ans" => {
-                    let model_path = dir.join(format!("{}.rnlm", pin.codec_id));
-                    if !model_path.is_file() {
+                    let Some(model_path) = resolve_contained_codec_file(
+                        &canon_dir,
+                        &format!("{}.rnlm", pin.codec_id),
+                    )?
+                    else {
                         continue;
-                    }
+                    };
                     let bytes = fs::read(&model_path)?;
                     if bytes.len() as u64 != pin.byte_len {
                         return Err(CorpusPackError::IntegrityMismatch {
@@ -534,6 +608,60 @@ impl CodecRegistry {
             other => Err(CorpusPackError::Rpk(
                 container_index::RpkError::UnsupportedCodec(other),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn load_verified_from_dir_rejects_traversal_codec_id_and_symlinks() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("codecs");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_bytes = b"outside-secret-dict-payload";
+        let sha = hex::encode(Sha256::digest(outside_bytes));
+        let outside_file = outside.join("secret.zdict");
+        fs::write(&outside_file, outside_bytes).unwrap();
+
+        for bad_id in ["../outside/secret", "..", ".", ".hidden", "a..b"] {
+            let pin = serde_json::json!({
+                "codec_id": bad_id,
+                "codec": "zstd_dict",
+                "language": "en",
+                "domain": "prose",
+                "artifact_sha256": sha,
+                "byte_len": outside_bytes.len() as u64,
+            });
+            fs::write(dir.join("evil.pin.json"), serde_json::to_vec(&pin).unwrap()).unwrap();
+            let mut reg = CodecRegistry::new();
+            assert!(
+                reg.load_verified_from_dir(&dir, 3).is_err(),
+                "codec_id={bad_id:?} must be rejected"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(dir.join("evil.pin.json"));
+            let sym_pin = serde_json::json!({
+                "codec_id": "raivo-sym-v1",
+                "codec": "zstd_dict",
+                "language": "en",
+                "domain": "prose",
+                "artifact_sha256": sha,
+                "byte_len": outside_bytes.len() as u64,
+            });
+            fs::write(dir.join("sym.pin.json"), serde_json::to_vec(&sym_pin).unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside_file, dir.join("raivo-sym-v1.zdict")).unwrap();
+            let mut reg = CodecRegistry::new();
+            assert!(reg.load_verified_from_dir(&dir, 3).is_err());
         }
     }
 }

@@ -11,6 +11,7 @@ use container_index::TorrentMeta;
 use libtorrent_bridge::LibtorrentSession;
 use manifest::{normalize_bt2_hash, SignedRootManifest};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::balancer::{
@@ -750,10 +751,7 @@ impl PinDaemon {
                     if let Some(hid) = active_handles.remove(&key) {
                         let _ = session.remove_torrent(hid, true);
                     }
-                    let shard_dir = shard_save_dir_for(&self.storage_dir, &ev.shard_id);
-                    if shard_dir.exists() {
-                        let _ = fs::remove_dir_all(&shard_dir);
-                    }
+                    remove_shard_dir_safely(&self.storage_dir, &ev.shard_id);
                 }
                 ActiveBackend::WatchDir(driver) => {
                     if let Some(ref rec) = prev_record {
@@ -1040,21 +1038,47 @@ fn attach_candidate_to_session(
     storage_dir: &Path,
     cand: &SwarmCandidate,
 ) -> Result<i64, PinDaemonError> {
+    let shards_root = storage_dir.join("shards");
     let save_dir = shard_save_dir_for(storage_dir, &cand.shard_id);
+    if save_dir.parent() != Some(shards_root.as_path()) {
+        return Err(PinDaemonError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid shard save directory '{}'", save_dir.display()),
+        )));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&save_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(PinDaemonError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing symlink shard directory '{}'", save_dir.display()),
+            )));
+        }
+    }
     fs::create_dir_all(&save_dir)?;
+    let canon_shards_root = fs::canonicalize(&shards_root)?;
+    let canon_save = fs::canonicalize(&save_dir)?;
+    if canon_save == canon_shards_root || canon_save.parent() != Some(canon_shards_root.as_path()) {
+        return Err(PinDaemonError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "shard directory '{}' escapes shards root",
+                save_dir.display()
+            ),
+        )));
+    }
 
     let handle_id = if let Some(ref tp) = cand.torrent_path {
         let bytes = fs::read(tp)?;
-        session.add_torrent_bytes(&bytes, &save_dir, false, false, false)?
+        session.add_torrent_bytes(&bytes, &canon_save, false, false, false)?
     } else if let Some(ref magnet) = cand.magnet_uri {
-        session.add_magnet_uri(magnet, &save_dir, false, false)?
+        session.add_magnet_uri(magnet, &canon_save, false, false)?
     } else {
         let magnet = if cand.infohash.len() == 64 {
             format!("magnet:?xt=urn:btmh:1220{}", cand.infohash)
         } else {
             format!("magnet:?xt=urn:btih:{}", cand.infohash)
         };
-        session.add_magnet_uri(&magnet, &save_dir, false, false)?
+        session.add_magnet_uri(&magnet, &canon_save, false, false)?
     };
 
     for url in &cand.web_seeds {
@@ -1072,17 +1096,78 @@ fn attach_candidate_to_session(
 }
 
 fn shard_save_dir_for(storage_dir: &Path, shard_id: &str) -> PathBuf {
-    let sanitized: String = shard_id
+    let raw_clean: String = shard_id
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
             } else {
                 '_'
             }
         })
         .collect();
-    storage_dir.join("shards").join(sanitized)
+    let trimmed = raw_clean.trim_matches(|c| c == '_' || c == '-');
+    let clean: String = trimmed.chars().take(64).collect();
+    let digest = hex::encode(Sha256::digest(shard_id.as_bytes()));
+    let dir_name = if clean.is_empty() {
+        format!("shard_{}", &digest[..16])
+    } else if clean != shard_id {
+        format!("{clean}_{}", &digest[..12])
+    } else {
+        clean
+    };
+    storage_dir.join("shards").join(dir_name)
+}
+
+fn remove_shard_dir_safely(storage_dir: &Path, shard_id: &str) {
+    let shards_root = storage_dir.join("shards");
+    let shard_dir = shard_save_dir_for(storage_dir, shard_id);
+    if shard_dir.parent() != Some(shards_root.as_path()) {
+        warn!(
+            shard_id = %shard_id,
+            path = %shard_dir.display(),
+            "refusing to evict shard directory outside shards root"
+        );
+        return;
+    }
+    let meta = match fs::symlink_metadata(&shard_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            warn!(shard_id = %shard_id, %err, "failed inspecting shard directory before eviction");
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        warn!(
+            shard_id = %shard_id,
+            path = %shard_dir.display(),
+            "refusing to evict symlink or non-directory shard path"
+        );
+        return;
+    }
+    let (Ok(canon_shards_root), Ok(canon_shard)) =
+        (fs::canonicalize(&shards_root), fs::canonicalize(&shard_dir))
+    else {
+        return;
+    };
+    if canon_shard == canon_shards_root || canon_shard.parent() != Some(canon_shards_root.as_path())
+    {
+        warn!(
+            shard_id = %shard_id,
+            path = %canon_shard.display(),
+            "refusing to evict shard directory escaping canonical shards root"
+        );
+        return;
+    }
+    if let Err(err) = fs::remove_dir_all(&canon_shard) {
+        warn!(
+            shard_id = %shard_id,
+            path = %canon_shard.display(),
+            %err,
+            "failed removing evicted shard directory"
+        );
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -1588,5 +1673,58 @@ mod tests {
         assert!(guard.added_bodies[0].contains(&rare_hash));
         assert!(guard.added_bodies[0].contains("raivo-archive"));
         assert!(guard.added_bodies[0].contains("books"));
+    }
+
+    #[test]
+    fn shard_save_dir_neutralizes_traversal_and_avoids_collisions() {
+        let tmp = tempdir().unwrap();
+        let storage_dir = tmp.path();
+        let shards_root = storage_dir.join("shards");
+        let malicious = ["..", ".", "", "../escape", "a/../../b", "..."];
+        let mut seen = std::collections::HashSet::new();
+        for id in malicious {
+            let dir = shard_save_dir_for(storage_dir, id);
+            assert_eq!(dir.parent(), Some(shards_root.as_path()), "id={id:?}");
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            assert!(!name.is_empty() && name != "." && name != "..");
+            assert!(!name.contains('/') && !name.contains('\\'));
+            assert!(
+                !dir.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)),
+                "dir={dir:?}"
+            );
+            assert!(seen.insert(dir), "collision for id={id:?}");
+        }
+    }
+
+    #[test]
+    fn remove_shard_dir_safely_preserves_storage_root_and_refuses_symlinks() {
+        let tmp = tempdir().unwrap();
+        let storage_dir = tmp.path().join("storage");
+        let shards_root = storage_dir.join("shards");
+        let sibling = shards_root.join("legit_shard");
+        let outside = tmp.path().join("outside_secret_dir");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let pin_state = storage_dir.join("pin_state.json");
+        let watermarks = storage_dir.join("curator_watermarks.json");
+        let outside_file = outside.join("keep.txt");
+        fs::write(&pin_state, b"{}").unwrap();
+        fs::write(&watermarks, b"{}").unwrap();
+        fs::write(&outside_file, b"secret").unwrap();
+
+        remove_shard_dir_safely(&storage_dir, "..");
+        assert!(pin_state.is_file());
+        assert!(watermarks.is_file());
+        assert!(sibling.is_dir());
+
+        #[cfg(unix)]
+        {
+            let sym_shard = shards_root.join("symlinked_shard");
+            std::os::unix::fs::symlink(&outside, &sym_shard).unwrap();
+            remove_shard_dir_safely(&storage_dir, "symlinked_shard");
+            assert!(outside.is_dir(), "symlink target must not be deleted");
+            assert!(outside_file.is_file(), "symlink target contents must remain");
+        }
     }
 }

@@ -20,7 +20,7 @@ use libtorrent_bridge::{priority, BridgeError, LibtorrentSession};
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use crate::manifest::{chunk_disk_path, chunk_rel_path};
+use crate::manifest::{is_valid_sha256_hex, try_chunk_disk_path, try_chunk_rel_path};
 
 /// Hard safety cap on a single downloaded search index chunk (`16 MiB`) to prevent OOM DoS
 /// from untrusted mirrors. Normal Tantivy VFS chunks are `128 KiB`.
@@ -34,6 +34,8 @@ pub enum FetchError {
         #[source]
         source: io::Error,
     },
+    #[error("invalid chunk SHA-256 digest '{0}' (expected 64 ASCII hex chars)")]
+    InvalidChunkDigest(String),
     #[error("chunk '{0}' not found in backing store")]
     NotFound(String),
     #[error("HTTP status {status} fetching chunk '{chunk}' from '{url}'")]
@@ -75,11 +77,25 @@ impl LocalChunkFetcher {
 
 impl ChunkFetcher for LocalChunkFetcher {
     fn fetch_chunk(&self, chunk_sha256: &str) -> Result<Vec<u8>, FetchError> {
-        let path = chunk_disk_path(&self.root, chunk_sha256);
-        if !path.is_file() {
+        let path = try_chunk_disk_path(&self.root, chunk_sha256)
+            .map_err(|_| FetchError::InvalidChunkDigest(chunk_sha256.to_owned()))?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| FetchError::NotFound(chunk_sha256.to_string()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(FetchError::NotFound(chunk_sha256.to_string()));
         }
-        fs::read(&path).map_err(|source| FetchError::Io {
+        let canon_root = fs::canonicalize(&self.root).map_err(|source| FetchError::Io {
+            chunk: chunk_sha256.to_string(),
+            source,
+        })?;
+        let canon_path = fs::canonicalize(&path).map_err(|source| FetchError::Io {
+            chunk: chunk_sha256.to_string(),
+            source,
+        })?;
+        if !canon_path.starts_with(&canon_root) {
+            return Err(FetchError::InvalidChunkDigest(chunk_sha256.to_owned()));
+        }
+        fs::read(&canon_path).map_err(|source| FetchError::Io {
             chunk: chunk_sha256.to_string(),
             source,
         })
@@ -227,7 +243,8 @@ fn extract_authority_host<'a>(authority: &'a str, full_url: &str) -> Result<&'a 
 
 impl ChunkFetcher for HttpChunkFetcher {
     fn fetch_chunk(&self, chunk_sha256: &str) -> Result<Vec<u8>, FetchError> {
-        let rel = chunk_rel_path(chunk_sha256);
+        let rel = try_chunk_rel_path(chunk_sha256)
+            .map_err(|_| FetchError::InvalidChunkDigest(chunk_sha256.to_owned()))?;
         let mut last_err: Option<FetchError> = None;
 
         for base in &self.base_urls {
@@ -385,6 +402,9 @@ impl LibtorrentChunkFetcher {
 
 impl ChunkFetcher for LibtorrentChunkFetcher {
     fn fetch_chunk(&self, chunk_sha256: &str) -> Result<Vec<u8>, FetchError> {
+        if !is_valid_sha256_hex(chunk_sha256) {
+            return Err(FetchError::InvalidChunkDigest(chunk_sha256.to_owned()));
+        }
         let key = chunk_sha256.to_ascii_lowercase();
         let loc = self
             .chunk_map

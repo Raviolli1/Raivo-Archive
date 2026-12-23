@@ -107,16 +107,16 @@ impl GlobalAssetPool {
         let mut found: Option<(PathBuf, &str)> = None;
         for ext in &exts {
             let p2 = assets_dir.join(ab).join(cd).join(format!("{key}.{ext}"));
-            if p2.is_file() {
-                found = Some((p2, ext));
+            if let Some(safe) = resolve_contained_asset_file(&assets_dir, &p2)? {
+                found = Some((safe, ext));
                 break;
             }
         }
         if found.is_none() {
             for ext in &exts {
                 let p1 = assets_dir.join(ab).join(format!("{key}.{ext}"));
-                if p1.is_file() {
-                    found = Some((p1, ext));
+                if let Some(safe) = resolve_contained_asset_file(&assets_dir, &p1)? {
+                    found = Some((safe, ext));
                     break;
                 }
             }
@@ -178,7 +178,12 @@ impl GlobalAssetPool {
             if let Ok(legacy) = serde_json::from_slice::<LegacyAssetIndexManifest>(&raw) {
                 let tx = conn.unchecked_transaction()?;
                 for (sha, entry) in &legacy.entries {
-                    let key = sha.to_ascii_lowercase();
+                    let key = sha.trim().to_ascii_lowercase();
+                    if !is_valid_sha256_hex(&key)
+                        || validate_safe_asset_rel_path(&entry.rel_path).is_err()
+                    {
+                        continue;
+                    }
                     tx.execute(
                         "INSERT OR IGNORE INTO assets
                          (sha256, kind, mime_type, byte_len, width, height, original_name, font_family_token, rel_path, ref_count)
@@ -340,6 +345,9 @@ impl GlobalAssetPool {
     /// primary-key lookup, falling back to direct disk probe if not recorded in SQLite.
     pub fn get_asset(&self, sha256: &str) -> Result<Option<AssetBlob>, CorpusPackError> {
         let key = sha256.trim().to_ascii_lowercase();
+        if !is_valid_sha256_hex(&key) {
+            return Ok(None);
+        }
         let row: Option<(String, String)> = self
             .conn
             .query_row(
@@ -350,9 +358,11 @@ impl GlobalAssetPool {
             .optional()?;
 
         if let Some((mime_type, rel_path)) = row {
-            let path = self.root.join(&rel_path);
-            if path.is_file() {
-                let bytes = fs::read(&path)?;
+            let safe_rel = validate_safe_asset_rel_path(&rel_path)?;
+            let path = self.root.join(&safe_rel);
+            let assets_dir = self.root.join("assets");
+            if let Some(safe_path) = resolve_contained_asset_file(&assets_dir, &path)? {
+                let bytes = fs::read(&safe_path)?;
                 let actual = hex::encode(Sha256::digest(&bytes));
                 if actual != key {
                     return Err(CorpusPackError::IntegrityMismatch {
@@ -386,6 +396,66 @@ impl GlobalAssetPool {
         self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
+}
+
+fn validate_safe_asset_rel_path(rel_path: &str) -> Result<PathBuf, CorpusPackError> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+        || rel_path.as_bytes().get(1) == Some(&b':')
+    {
+        return Err(CorpusPackError::InvalidConfig(format!(
+            "unsafe asset rel_path '{rel_path}'"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    let mut parts = Vec::new();
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().into_owned());
+                clean.push(seg);
+            }
+            _ => {
+                return Err(CorpusPackError::InvalidConfig(format!(
+                    "disallowed path component in asset rel_path '{rel_path}'"
+                )));
+            }
+        }
+    }
+    if parts.len() < 2 || parts[0] != "assets" {
+        return Err(CorpusPackError::InvalidConfig(format!(
+            "asset rel_path '{rel_path}' must reside under 'assets/'"
+        )));
+    }
+    Ok(clean)
+}
+
+fn resolve_contained_asset_file(
+    assets_dir: &Path,
+    candidate: &Path,
+) -> Result<Option<PathBuf>, CorpusPackError> {
+    let meta = match fs::symlink_metadata(candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CorpusPackError::Io(err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CorpusPackError::InvalidConfig(format!(
+            "refusing symlink or non-regular asset path '{}'",
+            candidate.display()
+        )));
+    }
+    let canon_assets = fs::canonicalize(assets_dir)?;
+    let canon_cand = fs::canonicalize(candidate)?;
+    if !canon_cand.starts_with(&canon_assets) || canon_cand == canon_assets {
+        return Err(CorpusPackError::InvalidConfig(format!(
+            "asset path '{}' escapes canonical assets directory",
+            candidate.display()
+        )));
+    }
+    Ok(Some(canon_cand))
 }
 
 fn load_stats(conn: &Connection) -> Result<AssetPoolStats, CorpusPackError> {
@@ -506,4 +576,96 @@ fn infer_mime_from_magic_or_ext(bytes: &[u8], ext: &str, mime_hint: Option<&str>
         _ => "application/octet-stream",
     }
     .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn asset_pool_blocks_sqlite_rel_path_legacy_json_and_symlink_traversal() {
+        let tmp = tempdir().unwrap();
+        let pool_dir = tmp.path().join("tier2");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let secret_bytes = b"\x89PNG\r\n\x1a\nSECRET_OUTSIDE_ASSET";
+        let secret_sha = hex::encode(Sha256::digest(secret_bytes));
+        let secret_path = outside.join("secret.png");
+        fs::write(&secret_path, secret_bytes).unwrap();
+
+        // Legacy JSON with traversal entry must be ignored during migration.
+        fs::create_dir_all(&pool_dir).unwrap();
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "stats": {
+                "unique_assets": 1,
+                "duplicate_hits": 0,
+                "unique_bytes": secret_bytes.len(),
+                "dedup_bytes_saved": 0
+            },
+            "entries": {
+                secret_sha.clone(): {
+                    "meta": {
+                        "sha256": secret_sha.clone(),
+                        "kind": "figure_image",
+                        "mime_type": "image/png",
+                        "byte_len": secret_bytes.len(),
+                    },
+                    "rel_path": "../outside/secret.png",
+                    "ref_count": 1
+                }
+            }
+        });
+        fs::write(
+            pool_dir.join(LEGACY_ASSET_INDEX_JSON_FILE),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let pool = GlobalAssetPool::open(&pool_dir).unwrap();
+        assert!(pool.get_asset(&secret_sha).unwrap().is_none());
+
+        // Invalid SHA-256 must return None cleanly.
+        assert!(pool.get_asset("../../etc/passwd").unwrap().is_none());
+
+        // Tampered SQLite rel_path rows must return Err.
+        for (idx, bad_rel) in [
+            "../outside/secret.png",
+            "/etc/passwd",
+            "asset_index.sqlite",
+            "assets/../../outside/secret.png",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let sha = format!("{:064x}", idx + 1);
+            pool.conn
+                .execute(
+                    "INSERT INTO assets (sha256, kind, mime_type, byte_len, rel_path, ref_count)
+                     VALUES (?1, 'figure_image', 'image/png', 10, ?2, 1)",
+                    params![sha, bad_rel],
+                )
+                .unwrap();
+            assert!(
+                pool.get_asset(&sha).is_err(),
+                "tampered rel_path={bad_rel:?} must be rejected"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let sharded = pool_dir
+                .join("assets")
+                .join(&secret_sha[0..2])
+                .join(&secret_sha[2..4]);
+            fs::create_dir_all(&sharded).unwrap();
+            std::os::unix::fs::symlink(
+                &secret_path,
+                sharded.join(format!("{secret_sha}.png")),
+            )
+            .unwrap();
+            assert!(GlobalAssetPool::read_asset_direct(&pool_dir, &secret_sha, None).is_err());
+        }
+    }
 }

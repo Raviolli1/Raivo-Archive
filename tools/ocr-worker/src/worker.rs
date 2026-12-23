@@ -39,10 +39,13 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
 
-use crate::render::{infer_image_mime, probe_image_dimensions, render_pdf_pages, PdfRenderer, RenderedPage};
+use crate::render::{
+    detect_image_mime, probe_image_dimensions, render_pdf_pages, PdfRenderer, RenderedPage,
+};
 use crate::vlm::{OcrBackend, OcrExtractedFigure, VlmClient, VlmClientConfig, VlmPageResult};
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_MINERU_LOCAL_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 // ============================================================================
 // Public Options & Telemetry Models
@@ -1278,12 +1281,28 @@ fn import_single_ocr_unit(
         ingested.book.finalize_edition_id()?;
     }
 
-    let file_id = ingested
+    let file_id = match ingested
         .book
         .provenance
         .source_sha256
-        .clone()
-        .unwrap_or_else(|| hex::encode(Sha256::digest(&unit.bytes)));
+        .as_deref()
+        .map(str::trim)
+    {
+        Some(raw) if is_valid_sha256_hex(raw) => raw.to_ascii_lowercase(),
+        Some(invalid) => {
+            let fallback = hex::encode(Sha256::digest(&unit.bytes));
+            warn!(
+                source = %unit.source_path.display(),
+                bad_sha256 = %invalid,
+                fallback_sha256 = %fallback,
+                "invalid source_sha256 in OCR input; falling back to input content SHA-256"
+            );
+            ingested.book.provenance.source_sha256 = Some(fallback.clone());
+            ingested.book.finalize_edition_id()?;
+            fallback
+        }
+        None => hex::encode(Sha256::digest(&unit.bytes)),
+    };
 
     if !opts.force {
         if let Some(prev) = completed_map.get(&file_id) {
@@ -1295,6 +1314,12 @@ fn import_single_ocr_unit(
     }
 
     let rbk_path = books_dir.join(format!("{file_id}.rbk"));
+    if rbk_path.parent() != Some(books_dir) {
+        bail!("refusing .rbk output path outside books directory: {}", rbk_path.display());
+    }
+    if fs::symlink_metadata(&rbk_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("refusing to overwrite symlink .rbk path: {}", rbk_path.display());
+    }
     let rbk_bytes = encode_rbook(&ingested.book)?;
     write_file_atomic(&rbk_path, &rbk_bytes)?;
 
@@ -1482,6 +1507,9 @@ fn build_tier3_v2_torrent(
     source_sha256: &str,
     torrents_dir: &Path,
 ) -> Result<String> {
+    if !is_valid_sha256_hex(source_sha256) {
+        bail!("invalid source_sha256 for Tier 3 torrent: '{source_sha256}'");
+    }
     let created = create_torrent(
         pdf_path,
         0,
@@ -1681,6 +1709,49 @@ fn extract_source_file_stem_from_json(line: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_safe_local_mineru_image(canon_base_dir: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || rel.as_bytes().get(1) == Some(&b':')
+        || Path::new(rel).is_absolute()
+    {
+        return None;
+    }
+    let mut candidate = canon_base_dir.to_path_buf();
+    let mut saw_normal = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                saw_normal = true;
+                candidate.push(seg);
+            }
+            _ => return None,
+        }
+    }
+    if !saw_normal {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_MINERU_LOCAL_IMAGE_BYTES
+    {
+        return None;
+    }
+    let canon_cand = fs::canonicalize(&candidate).ok()?;
+    if !canon_cand.starts_with(canon_base_dir) || canon_cand == canon_base_dir {
+        return None;
+    }
+    Some(canon_cand)
+}
+
 /// If `bytes` is a MinerU JSON array referencing local cropped images (`img_path`), stores them
 /// into `asset_pool` and injects `asset_sha256` / `mime_type` / `byte_len` / `width` / `height`
 /// so `canonical_ir::ingest_vlm_ocr_bytes` preserves them as Tier 2 `Block::Figure` nodes.
@@ -1691,6 +1762,9 @@ fn maybe_hydrate_local_mineru_images(
     tier2_stored: &mut u64,
 ) -> Vec<u8> {
     let Some(base_dir) = source_path.parent() else {
+        return bytes.to_vec();
+    };
+    let Ok(canon_base_dir) = fs::canonicalize(base_dir) else {
         return bytes.to_vec();
     };
     let Ok(mut val) = serde_json::from_slice::<Value>(bytes) else {
@@ -1714,19 +1788,39 @@ fn maybe_hydrate_local_mineru_images(
         let Some(rel) = obj.get("img_path").and_then(Value::as_str) else {
             continue;
         };
-        let candidate = base_dir.join(rel);
+        let Some(candidate) = resolve_safe_local_mineru_image(&canon_base_dir, rel) else {
+            warn!(
+                source = %source_path.display(),
+                img_path = %rel,
+                "skipping unsafe, symlinked, or missing MinerU img_path"
+            );
+            continue;
+        };
         let Ok(img_bytes) = fs::read(&candidate) else {
             continue;
         };
-        if img_bytes.is_empty() {
+        if img_bytes.is_empty() || img_bytes.len() as u64 > MAX_MINERU_LOCAL_IMAGE_BYTES {
             continue;
         }
+        let Some(mime_static) = detect_image_mime(&img_bytes) else {
+            warn!(
+                source = %source_path.display(),
+                img_path = %rel,
+                "skipping MinerU img_path whose bytes are not a supported image format"
+            );
+            continue;
+        };
         let sha = hex::encode(Sha256::digest(&img_bytes));
-        let mime = infer_image_mime(&img_bytes).to_owned();
+        let mime = mime_static.to_owned();
+        let kind = if mime_static == "image/svg+xml" {
+            AssetKind::VectorDiagram
+        } else {
+            AssetKind::FigureImage
+        };
         let (w, h) = probe_image_dimensions(&img_bytes);
         let meta = AssetRef {
             sha256: sha.clone(),
-            kind: AssetKind::FigureImage,
+            kind,
             mime_type: mime.clone(),
             byte_len: img_bytes.len() as u64,
             width: w,

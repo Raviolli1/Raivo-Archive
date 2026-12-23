@@ -643,6 +643,7 @@ impl ReaderEngine {
         let cache_dir = self.remote_shard_cache_dir(&curator_id);
         if !mirror_bases.is_empty() {
             ensure_verified_index_manifest(
+                &cache_dir,
                 &cache_dir.join("index_manifest.json"),
                 &base_manifest_sha256,
                 &mirror_bases,
@@ -651,12 +652,23 @@ impl ReaderEngine {
             )?;
 
             for delta in &verified_manifest.payload.delta_segments {
+                if !manifest::is_safe_manifest_id(&delta.shard_id)
+                    || !tantivy_p2p_vfs::is_safe_shard_id(&delta.shard_id)
+                {
+                    warn!(
+                        curator = %sub.alias,
+                        delta_id = %delta.shard_id,
+                        "skipping unsafe delta shard_id in curator manifest"
+                    );
+                    continue;
+                }
                 let rel_path = format!("deltas/{}/index_manifest.json", delta.shard_id);
                 let dest = cache_dir
                     .join("deltas")
                     .join(&delta.shard_id)
                     .join("index_manifest.json");
                 if let Err(err) = ensure_verified_index_manifest(
+                    &cache_dir,
                     &dest,
                     &delta.manifest_sha256,
                     &mirror_bases,
@@ -709,7 +721,12 @@ impl ReaderEngine {
                 }
             })
             .collect();
-        self.data_dir.join("shard_cache").join(safe)
+        let slug = if safe.trim_matches('_').is_empty() {
+            "unknown"
+        } else {
+            safe.as_str()
+        };
+        self.data_dir.join("shard_cache").join(slug)
     }
 
     pub(super) fn opds_credentials_for(&self, catalog_id: Option<&str>) -> (Option<String>, Option<String>) {
@@ -1283,7 +1300,54 @@ pub(super) fn derive_manifest_and_mirror_base(raw_url: &str) -> (String, String)
     }
 }
 
+fn validate_rel_manifest_path(rel_path: &str) -> Result<(), ReaderCoreError> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+        || rel_path.contains("..")
+    {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "unsafe manifest relative path '{rel_path}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_dest_under_cache_root(
+    cache_root: &Path,
+    dest_path: &Path,
+) -> Result<(), ReaderCoreError> {
+    let rel = dest_path.strip_prefix(cache_root).map_err(|_| {
+        ReaderCoreError::InvalidRequest(format!(
+            "manifest destination '{}' is outside cache root '{}'",
+            dest_path.display(),
+            cache_root.display()
+        ))
+    })?;
+    let mut saw_normal = false;
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(_) => saw_normal = true,
+            _ => {
+                return Err(ReaderCoreError::InvalidRequest(format!(
+                    "manifest destination '{}' contains disallowed path component",
+                    dest_path.display()
+                )));
+            }
+        }
+    }
+    if !saw_normal {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "manifest destination '{}' cannot equal cache root",
+            dest_path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_verified_index_manifest(
+    cache_root: &Path,
     dest_path: &Path,
     expected_sha256: &str,
     mirror_bases: &[String],
@@ -1291,11 +1355,48 @@ pub(super) fn ensure_verified_index_manifest(
     socks5_proxy: Option<&str>,
 ) -> Result<(), ReaderCoreError> {
     let expected = expected_sha256.trim().to_ascii_lowercase();
-    if dest_path.is_file() {
-        if let Ok(existing) = fs::read(dest_path) {
-            let actual = hex::encode(Sha256::digest(&existing));
-            if actual == expected {
-                return Ok(());
+    if !tantivy_p2p_vfs::is_valid_sha256_hex(&expected) {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "invalid expected SHA-256 for index manifest '{rel_path}'"
+        )));
+    }
+    validate_rel_manifest_path(rel_path)?;
+    validate_dest_under_cache_root(cache_root, dest_path)?;
+
+    fs::create_dir_all(cache_root)?;
+    let canon_root = fs::canonicalize(cache_root)?;
+
+    // Reject symlinked ancestors or destination before any read/create/write.
+    let rel = dest_path.strip_prefix(cache_root).map_err(|_| {
+        ReaderCoreError::InvalidRequest("manifest destination escaped cache root".into())
+    })?;
+    let mut walk = cache_root.to_path_buf();
+    for comp in rel.components() {
+        walk.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&walk) {
+            if meta.file_type().is_symlink() {
+                return Err(ReaderCoreError::InvalidRequest(format!(
+                    "refusing symlink in manifest cache path '{}'",
+                    walk.display()
+                )));
+            }
+        }
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(dest_path) {
+        if meta.is_file() {
+            let canon_dest = fs::canonicalize(dest_path)?;
+            if !canon_dest.starts_with(&canon_root) || canon_dest == canon_root {
+                return Err(ReaderCoreError::InvalidRequest(format!(
+                    "manifest destination '{}' escaped canonical cache root",
+                    dest_path.display()
+                )));
+            }
+            if let Ok(existing) = fs::read(&canon_dest) {
+                let actual = hex::encode(Sha256::digest(&existing));
+                if actual == expected {
+                    return Ok(());
+                }
             }
         }
     }
@@ -1324,10 +1425,27 @@ pub(super) fn ensure_verified_index_manifest(
                     )));
                     continue;
                 }
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent)?;
+                let parent = dest_path.parent().ok_or_else(|| {
+                    ReaderCoreError::InvalidRequest(format!(
+                        "manifest destination '{}' has no parent directory",
+                        dest_path.display()
+                    ))
+                })?;
+                fs::create_dir_all(parent)?;
+                let canon_parent = fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(&canon_root) {
+                    return Err(ReaderCoreError::InvalidRequest(format!(
+                        "manifest parent directory '{}' escaped canonical cache root",
+                        parent.display()
+                    )));
                 }
-                let tmp = dest_path.with_extension("json.tmp");
+                if fs::symlink_metadata(dest_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(ReaderCoreError::InvalidRequest(format!(
+                        "refusing to overwrite symlink '{}'",
+                        dest_path.display()
+                    )));
+                }
+                let tmp = canon_parent.join(format!(".index_manifest.{}.tmp", std::process::id()));
                 fs::write(&tmp, &bytes)?;
                 fs::rename(&tmp, dest_path)?;
                 return Ok(());
@@ -1344,5 +1462,69 @@ pub(super) fn ensure_verified_index_manifest(
             "could not download verified '{rel_path}' from any mirror"
         ))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn ensure_verified_index_manifest_rejects_traversal_symlinks_and_bad_hash() {
+        let tmp = tempdir().unwrap();
+        let cache_root = tmp.path().join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let valid_sha = "a".repeat(64);
+
+        let escape_dest = cache_root.join("deltas/../../escape/index_manifest.json");
+        assert!(ensure_verified_index_manifest(
+            &cache_root,
+            &escape_dest,
+            &valid_sha,
+            &[],
+            "deltas/ok/index_manifest.json",
+            None,
+        )
+        .is_err());
+
+        assert!(ensure_verified_index_manifest(
+            &cache_root,
+            &cache_root.join("index_manifest.json"),
+            "not-a-hex-sha",
+            &[],
+            "index_manifest.json",
+            None,
+        )
+        .is_err());
+
+        assert!(ensure_verified_index_manifest(
+            &cache_root,
+            &cache_root.join("deltas/ok/index_manifest.json"),
+            &valid_sha,
+            &[],
+            "deltas/../escape/index_manifest.json",
+            None,
+        )
+        .is_err());
+
+        #[cfg(unix)]
+        {
+            let deltas_dir = cache_root.join("deltas");
+            fs::create_dir_all(&deltas_dir).unwrap();
+            let sym_dir = deltas_dir.join("sym");
+            std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
+            let err = ensure_verified_index_manifest(
+                &cache_root,
+                &sym_dir.join("index_manifest.json"),
+                &valid_sha,
+                &[],
+                "deltas/sym/index_manifest.json",
+                None,
+            );
+            assert!(err.is_err(), "symlinked parent must be rejected");
+        }
+    }
 }
 

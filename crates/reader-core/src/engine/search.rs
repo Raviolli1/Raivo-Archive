@@ -593,6 +593,7 @@ impl ReaderEngine {
 
         // Verify cached index_manifest.json matches the cryptographically signed root manifest
         ensure_verified_index_manifest(
+            cache_dir,
             &manifest_path,
             &signed.payload.base_manifest_sha256,
             &mirror_bases,
@@ -612,29 +613,89 @@ impl ReaderEngine {
         let base_vfs =
             ChunkedVfsDirectory::new(base_manifest, base_fetcher, 256, Some(cache_dir.to_path_buf()));
 
+        let deltas_root = cache_dir.join("deltas");
+        let canon_deltas_root = fs::canonicalize(&deltas_root).ok();
         let mut delta_dirs = Vec::new();
         for delta in &signed.payload.delta_segments {
-            let delta_cache_dir = cache_dir.join("deltas").join(&delta.shard_id);
+            let expected_sha = delta.manifest_sha256.trim().to_ascii_lowercase();
+            if !manifest::is_safe_manifest_id(&delta.shard_id)
+                || !tantivy_p2p_vfs::is_safe_shard_id(&delta.shard_id)
+                || !tantivy_p2p_vfs::is_valid_sha256_hex(&expected_sha)
+            {
+                warn!(
+                    curator = %curator_id,
+                    delta_id = %delta.shard_id,
+                    "skipping unsafe delta shard entry while opening remote searcher"
+                );
+                continue;
+            }
+            let Some(ref canon_root) = canon_deltas_root else {
+                continue;
+            };
+            let delta_cache_dir = deltas_root.join(&delta.shard_id);
             let delta_manifest_path = delta_cache_dir.join("index_manifest.json");
-            if delta_manifest_path.is_file() {
-                if let Ok(dm) = ShardIndexManifest::from_file(&delta_manifest_path) {
-                    let delta_bases: Vec<String> = mirror_bases
-                        .iter()
-                        .map(|b| format!("{b}/deltas/{}", delta.shard_id))
-                        .collect();
-                    if let Ok(df) = HttpChunkFetcher::with_mirrors(
-                        delta_bases,
-                        socks5_proxy.as_deref(),
-                        Duration::from_secs(20),
-                    ) {
-                        delta_dirs.push(ChunkedVfsDirectory::new(
-                            dm,
-                            Arc::new(df),
-                            64,
-                            Some(delta_cache_dir),
-                        ));
-                    }
-                }
+            let Ok(meta) = fs::symlink_metadata(&delta_manifest_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                warn!(
+                    curator = %curator_id,
+                    delta_id = %delta.shard_id,
+                    "skipping symlink or non-regular cached delta manifest"
+                );
+                continue;
+            }
+            let Ok(canon_manifest) = fs::canonicalize(&delta_manifest_path) else {
+                continue;
+            };
+            if !canon_manifest.starts_with(canon_root) || canon_manifest == *canon_root {
+                warn!(
+                    curator = %curator_id,
+                    delta_id = %delta.shard_id,
+                    "skipping cached delta manifest escaping deltas root"
+                );
+                continue;
+            }
+            let Ok(raw) = fs::read(&canon_manifest) else {
+                continue;
+            };
+            let actual_sha = hex::encode(Sha256::digest(&raw));
+            if actual_sha != expected_sha {
+                warn!(
+                    curator = %curator_id,
+                    delta_id = %delta.shard_id,
+                    expected = %expected_sha,
+                    actual = %actual_sha,
+                    "skipping cached delta manifest with mismatched SHA-256"
+                );
+                continue;
+            }
+            let Ok(dm) = serde_json::from_slice::<ShardIndexManifest>(&raw) else {
+                continue;
+            };
+            if dm.validate().is_err() {
+                warn!(
+                    curator = %curator_id,
+                    delta_id = %delta.shard_id,
+                    "skipping invalid cached delta manifest"
+                );
+                continue;
+            }
+            let delta_bases: Vec<String> = mirror_bases
+                .iter()
+                .map(|b| format!("{b}/deltas/{}", delta.shard_id))
+                .collect();
+            if let Ok(df) = HttpChunkFetcher::with_mirrors(
+                delta_bases,
+                socks5_proxy.as_deref(),
+                Duration::from_secs(20),
+            ) {
+                delta_dirs.push(ChunkedVfsDirectory::new(
+                    dm,
+                    Arc::new(df),
+                    64,
+                    Some(delta_cache_dir),
+                ));
             }
         }
 

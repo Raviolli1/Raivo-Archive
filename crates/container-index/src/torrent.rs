@@ -96,6 +96,7 @@ impl TorrentMeta {
             .and_then(BencodeNode::as_bytes)
             .ok_or(TorrentError::MissingField("info.name"))?;
         let name = String::from_utf8_lossy(name_bytes).into_owned();
+        validate_torrent_path_component(&name, "info.name")?;
 
         let piece_length_i64 = info
             .dict_get(b"piece length")
@@ -199,13 +200,21 @@ impl TorrentMeta {
                     .and_then(BencodeNode::as_list)
                     .ok_or(TorrentError::MissingField("info.files[].path"))?;
 
+                if path_list.is_empty() {
+                    return Err(TorrentError::InvalidField {
+                        field: "info.files[].path",
+                        detail: "path component list cannot be empty".into(),
+                    });
+                }
                 let mut components = Vec::with_capacity(path_list.len());
                 for comp in path_list {
                     let bytes = comp.as_bytes().ok_or(TorrentError::InvalidField {
                         field: "info.files[].path[]",
                         detail: "expected byte string".into(),
                     })?;
-                    components.push(String::from_utf8_lossy(bytes).into_owned());
+                    let seg = String::from_utf8_lossy(bytes).into_owned();
+                    validate_torrent_path_component(&seg, "info.files[].path[]")?;
+                    components.push(seg);
                 }
                 let rel_path = components.join("/");
 
@@ -360,6 +369,22 @@ impl TorrentMeta {
     }
 }
 
+fn validate_torrent_path_component(comp: &str, field: &'static str) -> Result<(), TorrentError> {
+    if comp.is_empty()
+        || comp == "."
+        || comp == ".."
+        || comp.contains('/')
+        || comp.contains('\\')
+        || comp.contains('\0')
+    {
+        return Err(TorrentError::InvalidField {
+            field,
+            detail: format!("unsafe path component '{comp}'"),
+        });
+    }
+    Ok(())
+}
+
 fn parse_file_tree(
     node: &BencodeNode<'_>,
     prefix: &mut Vec<String>,
@@ -372,6 +397,12 @@ fn parse_file_tree(
 
     for (key, val) in dict {
         if key.is_empty() {
+            if prefix.is_empty() {
+                return Err(TorrentError::InvalidField {
+                    field: "info.file tree",
+                    detail: "leaf file entry cannot have an empty path".into(),
+                });
+            }
             // Leaf file attributes dictionary.
             let len_i64 = val
                 .dict_get(b"length")
@@ -403,7 +434,9 @@ fn parse_file_tree(
             };
             out.push((prefix.join("/"), len_i64 as u64, pieces_root));
         } else {
-            prefix.push(String::from_utf8_lossy(key).into_owned());
+            let seg = String::from_utf8_lossy(key).into_owned();
+            validate_torrent_path_component(&seg, "info.file tree")?;
+            prefix.push(seg);
             parse_file_tree(val, prefix, out)?;
             prefix.pop();
         }
@@ -534,5 +567,68 @@ mod tests {
         assert_eq!(meta.files.len(), 1);
         assert_eq!(meta.files[0].path, "sub/paper.pdf");
         assert_eq!(meta.files[0].v2_pieces_root, Some(v2_root));
+    }
+
+    #[test]
+    fn rejects_traversal_in_torrent_name_v1_paths_and_v2_file_tree() {
+        let piece_len = 16384u32;
+        let payload = b"payload";
+        let v1_piece: [u8; 20] = Sha1::digest(payload).into();
+        let v2_root: [u8; 32] = Sha256::digest(payload).into();
+
+        // Traversal in info.name
+        let bad_name_info = OwnedBencode::Dict(vec![
+            (b"length".to_vec(), OwnedBencode::Int(payload.len() as i64)),
+            (b"name".to_vec(), OwnedBencode::bytes("../escape")),
+            (b"piece length".to_vec(), OwnedBencode::Int(piece_len as i64)),
+            (b"pieces".to_vec(), OwnedBencode::Bytes(v1_piece.to_vec())),
+        ]);
+        let raw_bad_name = OwnedBencode::Dict(vec![(b"info".to_vec(), bad_name_info)]).encode();
+        assert!(TorrentMeta::from_bytes(&raw_bad_name).is_err());
+
+        // Traversal in info.files[].path
+        let bad_path_info = OwnedBencode::Dict(vec![
+            (
+                b"files".to_vec(),
+                OwnedBencode::List(vec![OwnedBencode::Dict(vec![
+                    (b"length".to_vec(), OwnedBencode::Int(payload.len() as i64)),
+                    (
+                        b"path".to_vec(),
+                        OwnedBencode::List(vec![
+                            OwnedBencode::bytes(".."),
+                            OwnedBencode::bytes("secret.epub"),
+                        ]),
+                    ),
+                ])]),
+            ),
+            (b"name".to_vec(), OwnedBencode::bytes("pack")),
+            (b"piece length".to_vec(), OwnedBencode::Int(piece_len as i64)),
+            (b"pieces".to_vec(), OwnedBencode::Bytes(v1_piece.to_vec())),
+        ]);
+        let raw_bad_path = OwnedBencode::Dict(vec![(b"info".to_vec(), bad_path_info)]).encode();
+        assert!(TorrentMeta::from_bytes(&raw_bad_path).is_err());
+
+        // Traversal in BEP 52 file tree
+        let bad_tree = OwnedBencode::Dict(vec![(
+            b"..".to_vec(),
+            OwnedBencode::Dict(vec![(
+                b"evil.pdf".to_vec(),
+                OwnedBencode::Dict(vec![(
+                    b"".to_vec(),
+                    OwnedBencode::Dict(vec![
+                        (b"length".to_vec(), OwnedBencode::Int(payload.len() as i64)),
+                        (b"pieces root".to_vec(), OwnedBencode::Bytes(v2_root.to_vec())),
+                    ]),
+                )]),
+            )]),
+        )]);
+        let bad_v2_info = OwnedBencode::Dict(vec![
+            (b"file tree".to_vec(), bad_tree),
+            (b"meta version".to_vec(), OwnedBencode::Int(2)),
+            (b"name".to_vec(), OwnedBencode::bytes("v2pack")),
+            (b"piece length".to_vec(), OwnedBencode::Int(piece_len as i64)),
+        ]);
+        let raw_bad_v2 = OwnedBencode::Dict(vec![(b"info".to_vec(), bad_v2_info)]).encode();
+        assert!(TorrentMeta::from_bytes(&raw_bad_v2).is_err());
     }
 }

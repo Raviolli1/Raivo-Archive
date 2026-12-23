@@ -1049,11 +1049,18 @@ fn sanitize_codec_id(raw: &str) -> String {
             out.push('-');
         }
     }
-    let clean = out.trim_matches('-');
-    if clean.is_empty() {
-        "raivo-dict-v1".to_owned()
+    while out.contains("..") {
+        out = out.replace("..", "-");
+    }
+    let clean: String = out
+        .trim_matches(|c| c == '-' || c == '_' || c == '.')
+        .chars()
+        .take(64)
+        .collect();
+    if corpus_pack::is_safe_codec_id(&clean) {
+        clean
     } else {
-        clean.chars().take(64).collect()
+        "raivo-dict-v1".to_owned()
     }
 }
 
@@ -1716,6 +1723,9 @@ fn ingest_calibre_database(
         }
     }
 
+    let canon_lib_dir = fs::canonicalize(lib_dir)
+        .map_err(|e| ReaderCoreError::InvalidRequest(format!("Invalid Calibre directory: {e}")))?;
+
     let mut stmt = conn
         .prepare(
             "SELECT b.id, b.title, COALESCE(b.pubdate, ''), COALESCE(b.path, ''), \
@@ -1749,17 +1759,17 @@ fn ingest_calibre_database(
         if !is_supported_book_format_name(&fmt) {
             continue;
         }
-        let ext = raw_fmt.trim().to_ascii_lowercase();
-        let candidate_lower = lib_dir.join(&rel_dir).join(format!("{file_stem}.{ext}"));
-        let candidate_upper = lib_dir
-            .join(&rel_dir)
-            .join(format!("{file_stem}.{}", raw_fmt.trim().to_ascii_uppercase()));
-        let file_path = if candidate_lower.is_file() {
-            Some(candidate_lower)
-        } else if candidate_upper.is_file() {
-            Some(candidate_upper)
-        } else {
-            None
+        let file_path = match crate::library_import::resolve_calibre_book_path(
+            &canon_lib_dir,
+            &rel_dir,
+            &file_stem,
+            &raw_fmt,
+        ) {
+            Ok(opt) => opt,
+            Err(reason) => {
+                warnings.push(format!("Skipped unsafe Calibre path for '{title}': {reason}"));
+                continue;
+            }
         };
 
         let (sha256_hex, md5_hex, actual_size) = if let Some(ref p) = file_path {
@@ -3689,5 +3699,69 @@ mod tests {
             .expect("SQLite-only sibling pool blob must be merged into destination pool");
         assert_eq!(copied.bytes, png);
         assert_eq!(copied.mime_type, "image/png");
+    }
+
+    #[test]
+    fn ingest_calibre_database_skips_traversal_and_symlink_rows() {
+        let tmp = tempdir().unwrap();
+        let lib_dir = tmp.path().join("calibre_pub");
+        let outside_dir = tmp.path().join("outside");
+        let good_dir = lib_dir.join("Author").join("Valid (1)");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(good_dir.join("valid.epub"), b"PK\x03\x04valid").unwrap();
+        let secret = outside_dir.join("secret.epub");
+        fs::write(&secret, b"PK\x03\x04secret").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, good_dir.join("sym.epub")).unwrap();
+        }
+
+        let db_path = lib_dir.join("metadata.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TEXT, path TEXT);
+             CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, name TEXT, uncompressed_size INTEGER);
+             CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE books_authors_link (book INTEGER, author INTEGER);
+             CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
+             CREATE TABLE books_languages_link (book INTEGER, lang_code INTEGER);
+             CREATE TABLE identifiers (book INTEGER, type TEXT, val TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO books VALUES (1, 'Valid Book', '2021-01-01', 'Author/Valid (1)')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO data VALUES (1, 1, 'EPUB', 'valid', 9)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO books VALUES (2, 'Escape Book', '2021-01-01', '../outside')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO data VALUES (2, 2, 'EPUB', 'secret', 10)", [])
+            .unwrap();
+        #[cfg(unix)]
+        {
+            conn.execute(
+                "INSERT INTO books VALUES (3, 'Symlink Book', '2021-01-01', 'Author/Valid (1)')",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO data VALUES (3, 3, 'EPUB', 'sym', 10)", [])
+                .unwrap();
+        }
+        drop(conn);
+
+        let (books, warnings) = ingest_calibre_database(&lib_dir, &db_path, "test").unwrap();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].doc.title, "Valid Book");
+        assert!(books[0].local_file_path.is_some());
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("Skipped unsafe Calibre path")));
     }
 }

@@ -832,6 +832,9 @@ fn resolve_codec_registry_for_rpk(
         return Ok(registry);
     };
     let expected_lower = expected_sha.to_ascii_lowercase();
+    if expected_lower.len() != 64 || !expected_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(registry);
+    }
     let codec_id = index.codec_id.as_deref().unwrap_or(stage);
     let is_neural = stage == "neural_ans";
 
@@ -874,12 +877,13 @@ fn resolve_codec_registry_for_rpk(
     }
 
     let want_ext = if is_neural { "rnlm" } else { "zdict" };
+    let mut direct_names = vec![format!("{expected_lower}.{want_ext}")];
+    if corpus_pack::is_safe_codec_id(codec_id) {
+        direct_names.push(format!("{codec_id}.{want_ext}"));
+    }
     for dir in &dirs {
-        // Direct filename hits first (`<sha>.<ext>`, `<codec_id>.<ext>`)
-        for name in [
-            format!("{expected_lower}.{want_ext}"),
-            format!("{codec_id}.{want_ext}"),
-        ] {
+        // Direct filename hits first (`<sha>.<ext>`, safe `<codec_id>.<ext>`)
+        for name in &direct_names {
             let p = dir.join(name);
             if try_register_artifact_file(&mut registry, &p, is_neural, codec_id, &expected_lower) {
                 return Ok(registry);
@@ -922,7 +926,10 @@ fn try_register_artifact_file(
     codec_id: &str,
     expected_sha_lower: &str,
 ) -> bool {
-    if !path.is_file() {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return false;
     }
     let Ok(bytes) = fs::read(path) else {
@@ -950,4 +957,71 @@ fn try_register_artifact_file(
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use container_index::RpkFooterIndex;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolve_codec_registry_rejects_traversal_codec_id_and_symlinks() {
+        let tmp = tempdir().unwrap();
+        let shard_dir = tmp.path().join("shards");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&shard_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let dict_bytes = b"fake-dict-payload-bytes-0123456789";
+        let dict_sha = hex::encode(Sha256::digest(dict_bytes));
+        let outside_dict = outside.join("secret.zdict");
+        fs::write(&outside_dict, dict_bytes).unwrap();
+
+        let trailer = RpkTrailer {
+            footer_offset: 0,
+            footer_len: 0,
+            footer_uncompressed_len: 0,
+            footer_crc32: 0,
+            dict_offset: 0,
+            dict_len: 0,
+            piece_length: 16384,
+            flags: RPK_FLAG_EXTERNAL_CODEC_DICT,
+        };
+        let index = RpkFooterIndex {
+            schema_version: 1,
+            shard_name: "test".into(),
+            piece_length: 16384,
+            codec_id: Some("../outside/secret".into()),
+            dict_sha256: Some(dict_sha.clone()),
+            dict_offset: 0,
+            dict_len: 0,
+            frames: vec![],
+            books: vec![],
+            stats: container_index::RpkPackStats::default(),
+        };
+        let reg = resolve_codec_registry_for_rpk(
+            &shard_dir.join("pack.rpk"),
+            &trailer,
+            &index,
+            &[shard_dir.as_path()],
+            None,
+        )
+        .unwrap();
+        assert!(reg.get_by_sha256(&dict_sha).is_none());
+
+        #[cfg(unix)]
+        {
+            let link = shard_dir.join(format!("{dict_sha}.zdict"));
+            std::os::unix::fs::symlink(&outside_dict, &link).unwrap();
+            let reg_sym = resolve_codec_registry_for_rpk(
+                &shard_dir.join("pack.rpk"),
+                &trailer,
+                &index,
+                &[shard_dir.as_path()],
+                None,
+            )
+            .unwrap();
+            assert!(reg_sym.get_by_sha256(&dict_sha).is_none());
+        }
+    }
 }

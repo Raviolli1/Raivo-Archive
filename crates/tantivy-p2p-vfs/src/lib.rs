@@ -11,8 +11,9 @@ pub mod vfs;
 
 pub use fetcher::{ChunkFetcher, FetchError, HttpChunkFetcher, LibtorrentChunkFetcher, LocalChunkFetcher};
 pub use manifest::{
-    chunk_disk_path, chunk_rel_path, ChunkedFileEntry, ManifestError, ShardIndexManifest,
-    DEFAULT_CHUNK_SIZE, SHARD_MANIFEST_VERSION,
+    chunk_disk_path, chunk_rel_path, is_safe_shard_id, is_valid_sha256_hex, try_chunk_disk_path,
+    try_chunk_rel_path, ChunkedFileEntry, ManifestError, ShardIndexManifest, DEFAULT_CHUNK_SIZE,
+    MAX_CHUNK_SIZE, SHARD_MANIFEST_VERSION,
 };
 pub use schema::{
     compare_catalog_docs, CatalogDocument, CatalogSchema, FacetBucket, SearchHit, SearchQuery,

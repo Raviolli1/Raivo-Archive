@@ -476,23 +476,69 @@ pub fn build_zip_tail_records(
     Ok(records)
 }
 
-/// Resolves a torrent file's local path on disk under `data_root`.
+fn is_safe_single_segment(seg: &str) -> bool {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains('\0')
+        || seg.as_bytes().get(1) == Some(&b':')
+    {
+        return false;
+    }
+    let mut comps = Path::new(seg).components();
+    matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None))
+}
+
+fn append_safe_rel_path(base: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel.as_bytes().get(1) == Some(&b':')
+    {
+        return None;
+    }
+    let mut out = base.to_path_buf();
+    for seg in rel.split('/') {
+        if !is_safe_single_segment(seg) {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out)
+}
+
+fn resolve_contained_regular_file(canon_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon_cand = std::fs::canonicalize(candidate).ok()?;
+    if !canon_cand.starts_with(canon_root) || canon_cand == canon_root {
+        return None;
+    }
+    Some(canon_cand)
+}
+
+/// Resolves a torrent file's local path on disk strictly inside `data_root`, rejecting path
+/// traversal components, separators, Windows drive prefixes, and symlinks.
 pub fn resolve_on_disk(
     data_root: &Path,
     meta: &TorrentMeta,
     entry: &TorrentFileEntry,
 ) -> Option<PathBuf> {
-    if meta.is_multi_file {
-        let nested = data_root.join(&meta.name).join(&entry.path);
-        if nested.is_file() {
-            return Some(nested);
+    let canon_root = std::fs::canonicalize(data_root).ok()?;
+    if meta.is_multi_file && is_safe_single_segment(&meta.name) {
+        if let Some(nested) = append_safe_rel_path(&canon_root.join(&meta.name), &entry.path) {
+            if let Some(resolved) = resolve_contained_regular_file(&canon_root, &nested) {
+                return Some(resolved);
+            }
         }
     }
-    let direct = data_root.join(&entry.path);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    None
+    let direct = append_safe_rel_path(&canon_root, &entry.path)?;
+    resolve_contained_regular_file(&canon_root, &direct)
 }
 
 fn verify_disk_length(path: &Path, expected: u64) -> Result<(), IndexError> {
@@ -547,4 +593,75 @@ fn extract_digests(
         .and_then(FileDigests::bt2_merkle_root_hex)
         .or_else(|| torrent_v2_root.map(hex::encode));
     (sha256, md5, bt2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torrent::TorrentVersion;
+    use tempfile::tempdir;
+
+    fn dummy_meta(name: &str, is_multi_file: bool, path: &str) -> (TorrentMeta, TorrentFileEntry) {
+        let entry = TorrentFileEntry {
+            file_index: Some(0),
+            raw_index: 0,
+            path: path.to_owned(),
+            length: 10,
+            v1_offset: 0,
+            is_pad: false,
+            v2_pieces_root: None,
+        };
+        let meta = TorrentMeta {
+            version: TorrentVersion::V1,
+            v1_infohash: None,
+            v2_infohash: None,
+            name: name.to_owned(),
+            piece_length: 16384,
+            total_v1_stream_length: 10,
+            v1_pieces: vec![],
+            is_multi_file,
+            files: vec![entry.clone()],
+        };
+        (meta, entry)
+    }
+
+    #[test]
+    fn resolve_on_disk_blocks_traversal_separators_and_symlinks() {
+        let tmp = tempdir().unwrap();
+        let data_root = tmp.path().join("data");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(data_root.join("pack")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let ok_file = data_root.join("pack").join("book.epub");
+        let secret_file = outside.join("secret.epub");
+        std::fs::write(&ok_file, b"0123456789").unwrap();
+        std::fs::write(&secret_file, b"SECRET_123").unwrap();
+
+        let (ok_meta, ok_entry) = dummy_meta("pack", true, "book.epub");
+        assert!(resolve_on_disk(&data_root, &ok_meta, &ok_entry).is_some());
+
+        for (name, multi, path) in [
+            ("..", true, "outside/secret.epub"),
+            ("../outside", true, "secret.epub"),
+            ("pack", true, "../outside/secret.epub"),
+            ("pack", false, "../outside/secret.epub"),
+            ("pack", false, "/etc/passwd"),
+            ("pack", false, "..\\outside\\secret.epub"),
+            ("pack", false, secret_file.to_str().unwrap()),
+        ] {
+            let (m, e) = dummy_meta(name, multi, path);
+            assert!(
+                resolve_on_disk(&data_root, &m, &e).is_none(),
+                "must reject name={name:?} multi={multi} path={path:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret_file, data_root.join("pack").join("sym.epub"))
+                .unwrap();
+            let (sym_meta, sym_entry) = dummy_meta("pack", true, "sym.epub");
+            assert!(resolve_on_disk(&data_root, &sym_meta, &sym_entry).is_none());
+        }
+    }
 }

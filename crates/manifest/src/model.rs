@@ -262,18 +262,27 @@ pub struct CodecArtifactPin {
     pub description: Option<String>,
 }
 
+/// Returns `true` when `raw` is a safe single ASCII path segment suitable for manifest-supplied
+/// identifiers such as `codec_artifacts[].codec_id` or `delta_segments[].shard_id`.
+pub fn is_safe_manifest_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.starts_with('.')
+        && !raw.starts_with('-')
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 impl CodecArtifactPin {
     /// Validates structural invariants of a single content-addressed codec artifact pin.
     pub fn validate(&self) -> Result<(), ManifestError> {
         let cid = self.codec_id.trim();
-        if cid.is_empty()
-            || !cid
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+        if !is_safe_manifest_id(cid) {
             return Err(ManifestError::InvalidManifestField {
                 field: "codec_artifacts[].codec_id",
-                reason: "codec_id must be non-empty ASCII [a-zA-Z0-9._-]".into(),
+                reason: "codec_id must be a safe single path segment (1..=128 ASCII [a-zA-Z0-9._-], no leading '.'/'-', no '..')".into(),
             });
         }
         if self.language.trim().is_empty() || self.domain.trim().is_empty() {
@@ -351,6 +360,12 @@ impl RootManifestPayload {
         normalize_bt2_hash(&self.base_index_bt2)?;
         parse_sha256_hex(&self.base_manifest_sha256, "base_manifest_sha256")?;
         for delta in &self.delta_segments {
+            if !is_safe_manifest_id(&delta.shard_id) {
+                return Err(ManifestError::InvalidManifestField {
+                    field: "delta_segments[].shard_id",
+                    reason: "shard_id must be a safe single path segment (1..=128 ASCII [a-zA-Z0-9._-], no leading '.'/'-', no '..')".into(),
+                });
+            }
             normalize_bt2_hash(&delta.bt2_infohash)?;
             parse_sha256_hex(&delta.manifest_sha256, "delta_segments[].manifest_sha256")?;
         }
@@ -827,5 +842,53 @@ mod tests {
         assert_eq!(report.valid_signers.len(), 2);
         assert!(report.valid_signers.contains(&k1.public_key_hex()));
         assert!(report.valid_signers.contains(&k3.public_key_hex()));
+    }
+
+    #[test]
+    fn manifest_validate_rejects_traversal_delta_shard_id_and_codec_id() {
+        let kp = CuratorKeypair::generate().unwrap();
+        let bad_ids = ["..", ".", "", "../escape", "a/b", ".hidden", "foo..bar", "-flag", "a\\b"];
+
+        for bad in bad_ids {
+            let mut payload = sample_payload(kp.ed25519_uri(), 5);
+            payload.delta_segments.push(DeltaPointer {
+                shard_id: bad.to_owned(),
+                bt2_infohash: "b".repeat(64),
+                manifest_sha256: "c".repeat(64),
+                published_at: 1,
+                description: None,
+            });
+            assert!(
+                payload.validate().is_err(),
+                "delta.shard_id={bad:?} must be rejected"
+            );
+
+            let mut codec_payload = sample_payload(kp.ed25519_uri(), 5);
+            codec_payload.codec_artifacts.push(CodecArtifactPin {
+                codec_id: bad.to_owned(),
+                codec: CodecKind::ZstdDict,
+                language: "en".into(),
+                domain: "prose".into(),
+                artifact_sha256: "a".repeat(64),
+                bt2_infohash: "b".repeat(64),
+                byte_len: 1024,
+                mirror_urls: vec![],
+                description: None,
+            });
+            assert!(
+                codec_payload.validate().is_err(),
+                "codec_id={bad:?} must be rejected"
+            );
+        }
+
+        let mut ok_payload = sample_payload(kp.ed25519_uri(), 5);
+        ok_payload.delta_segments.push(DeltaPointer {
+            shard_id: "delta-2026.12_v1".into(),
+            bt2_infohash: "b".repeat(64),
+            manifest_sha256: "c".repeat(64),
+            published_at: 2,
+            description: None,
+        });
+        assert!(ok_payload.validate().is_ok());
     }
 }

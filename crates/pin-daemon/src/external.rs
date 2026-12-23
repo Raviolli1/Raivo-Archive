@@ -245,18 +245,12 @@ impl WatchDirDriver {
     /// consume watch-folder `.torrent` files upon ingest, so missing files are treated as OK).
     pub fn remove_dropped(&self, rec: &PinnedShardRecord) {
         if let Some(ref p) = rec.watch_file_path {
-            if p.starts_with(&self.watch_dir) && p.is_file() {
-                if let Err(err) = fs::remove_file(p) {
-                    warn!(path = %p.display(), %err, "failed to remove evicted watch-dir file");
-                }
-            }
+            remove_watch_file_if_contained(&self.watch_dir, p);
         }
         let stem = build_watch_file_stem(&rec.shard_id, &rec.infohash);
         for ext in ["torrent", "magnet"] {
             let fallback = self.watch_dir.join(format!("{stem}.{ext}"));
-            if fallback.is_file() {
-                let _ = fs::remove_file(&fallback);
-            }
+            remove_watch_file_if_contained(&self.watch_dir, &fallback);
         }
     }
 
@@ -1061,9 +1055,64 @@ fn build_watch_file_stem(shard_id: &str, infohash: &str) -> String {
         })
         .take(48)
         .collect();
-    let ih = infohash.trim().to_ascii_lowercase();
-    let ih_short = &ih[..12.min(ih.len())];
-    format!("raivo_{}_{}", safe.trim_matches('_'), ih_short)
+    let safe_trimmed = safe.trim_matches('_');
+    let stem = if safe_trimmed.is_empty() {
+        "shard"
+    } else {
+        safe_trimmed
+    };
+    let ih_hex: String = infohash
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .take(12)
+        .collect();
+    let ih_short = if ih_hex.is_empty() {
+        "000000000000"
+    } else {
+        ih_hex.as_str()
+    };
+    format!("raivo_{stem}_{ih_short}")
+}
+
+fn remove_watch_file_if_contained(watch_dir: &Path, candidate: &Path) {
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        warn!(
+            path = %candidate.display(),
+            "refusing to remove watch-dir file with parent traversal"
+        );
+        return;
+    }
+    let Ok(canon_watch) = fs::canonicalize(watch_dir) else {
+        return;
+    };
+    let Ok(meta) = fs::symlink_metadata(candidate) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        warn!(
+            path = %candidate.display(),
+            "refusing to remove symlink or non-regular watch-dir path"
+        );
+        return;
+    }
+    let Ok(canon_cand) = fs::canonicalize(candidate) else {
+        return;
+    };
+    if canon_cand.parent() != Some(canon_watch.as_path()) {
+        warn!(
+            path = %candidate.display(),
+            "refusing to remove watch-dir file outside canonical watch directory"
+        );
+        return;
+    }
+    if let Err(err) = fs::remove_file(&canon_cand) {
+        warn!(path = %canon_cand.display(), %err, "failed to remove evicted watch-dir file");
+    }
 }
 
 fn atomic_write_file(dest: &Path, data: &[u8]) -> Result<(), PinDaemonError> {
@@ -1244,6 +1293,66 @@ mod tests {
         .unwrap();
         assert_eq!(driver.client_version(), "v5.1.0");
         assert!(driver.list_torrents(true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn watch_file_stem_sanitizes_traversal_inputs() {
+        let stem = build_watch_file_stem("..", "../../evil");
+        assert!(!stem.contains('/'));
+        assert!(!stem.contains('\\'));
+        assert!(!stem.contains(".."));
+        assert_eq!(stem, "raivo_shard_e");
+        let empty = build_watch_file_stem("///", "not-hex!!!");
+        assert!(!empty.contains('/'));
+        assert!(!empty.contains(".."));
+        assert_eq!(empty, "raivo_shard_e");
+        let no_hex = build_watch_file_stem("..", "////");
+        assert_eq!(no_hex, "raivo_shard_000000000000");
+    }
+
+    #[test]
+    fn watch_dir_remove_dropped_refuses_traversal_and_symlink_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let watch_dir = tmp.path().join("watch");
+        fs::create_dir_all(&watch_dir).unwrap();
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"keep-me").unwrap();
+
+        let driver = WatchDirDriver::new(watch_dir.clone()).unwrap();
+        let rec = PinnedShardRecord {
+            shard_id: "..".into(),
+            infohash: "../../evil".into(),
+            size_bytes: 10,
+            tier: crate::ShardTier::CoreLibrary,
+            torrent_path: None,
+            magnet_uri: None,
+            watch_file_path: Some(watch_dir.join("../victim.txt")),
+            pinned_at: 0,
+            last_estimated_seeds: 0.0,
+            bytes_downloaded: 0,
+            bytes_uploaded: 0,
+            is_seeding: false,
+        };
+        driver.remove_dropped(&rec);
+        assert!(victim.is_file(), "traversal watch_file_path must not delete victim");
+
+        #[cfg(unix)]
+        {
+            let link_path = watch_dir.join("raivo_shard_000000000000.torrent");
+            std::os::unix::fs::symlink(&victim, &link_path).unwrap();
+            let sym_rec = PinnedShardRecord {
+                shard_id: "..".into(),
+                infohash: "////".into(),
+                watch_file_path: Some(link_path.clone()),
+                ..rec
+            };
+            driver.remove_dropped(&sym_rec);
+            assert!(victim.is_file(), "symlink must not delete victim");
+            assert!(
+                fs::symlink_metadata(&link_path).is_ok(),
+                "symlink itself should be left untouched"
+            );
+        }
     }
 }
 

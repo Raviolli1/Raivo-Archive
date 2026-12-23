@@ -272,6 +272,9 @@ fn scan_calibre_database(
          FROM books b JOIN data d ON d.book = b.id ORDER BY b.id, d.id"
     };
 
+    let canon_lib_dir = fs::canonicalize(lib_dir)
+        .map_err(|e| ReaderCoreError::InvalidRequest(format!("Invalid Calibre directory: {e}")))?;
+
     let mut stmt = conn
         .prepare(sql)
         .map_err(|e| ReaderCoreError::InvalidRequest(format!("Calibre query failed: {e}")))?;
@@ -300,17 +303,16 @@ fn scan_calibre_database(
         if rank == u8::MAX {
             continue;
         }
-        let cand_lower = lib_dir.join(&rel_dir).join(format!("{file_stem}.{fmt}"));
-        let cand_upper = lib_dir
-            .join(&rel_dir)
-            .join(format!("{file_stem}.{}", raw_fmt.trim().to_ascii_uppercase()));
-        let file_path = if cand_lower.is_file() {
-            cand_lower
-        } else if cand_upper.is_file() {
-            cand_upper
-        } else {
-            warnings.push(format!("Missing Calibre file for '{title}' ({fmt})"));
-            continue;
+        let file_path = match resolve_calibre_book_path(&canon_lib_dir, &rel_dir, &file_stem, &raw_fmt) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                warnings.push(format!("Missing Calibre file for '{title}' ({fmt})"));
+                continue;
+            }
+            Err(reason) => {
+                warnings.push(format!("Skipped unsafe Calibre path for '{title}': {reason}"));
+                continue;
+            }
         };
 
         let replace = match best_by_book.get(&bid) {
@@ -426,6 +428,74 @@ pub fn compute_file_sha256_hex(path: &Path) -> Result<String, ReaderCoreError> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Strictly resolves a Calibre `metadata.db` book file inside `canon_lib_dir`, rejecting
+/// traversal segments, absolute paths, non-allowlisted formats, and symlinks.
+pub(crate) fn resolve_calibre_book_path(
+    canon_lib_dir: &Path,
+    rel_dir: &str,
+    file_stem: &str,
+    raw_fmt: &str,
+) -> Result<Option<PathBuf>, String> {
+    if rel_dir.contains('\0')
+        || rel_dir.contains('\\')
+        || rel_dir.starts_with('/')
+        || rel_dir.as_bytes().get(1) == Some(&b':')
+        || Path::new(rel_dir).is_absolute()
+    {
+        return Err("absolute or backslash path in books.path".into());
+    }
+    let mut dir_path = canon_lib_dir.to_path_buf();
+    for comp in Path::new(rel_dir).components() {
+        match comp {
+            std::path::Component::Normal(seg) => dir_path.push(seg),
+            _ => return Err("disallowed component in books.path".into()),
+        }
+    }
+
+    if file_stem.is_empty()
+        || file_stem == "."
+        || file_stem == ".."
+        || file_stem.contains('/')
+        || file_stem.contains('\\')
+        || file_stem.contains('\0')
+        || file_stem.contains("..")
+    {
+        return Err("unsafe filename stem in data.name".into());
+    }
+    let mut stem_comps = Path::new(file_stem).components();
+    match (stem_comps.next(), stem_comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return Err("data.name must be a single path segment".into()),
+    }
+
+    if crate::formats::normalize_safe_book_extension(raw_fmt).is_none() {
+        return Err(format!("disallowed book format '{raw_fmt}'"));
+    }
+
+    let trimmed_fmt = raw_fmt.trim();
+    for ext in [trimmed_fmt.to_ascii_lowercase(), trimmed_fmt.to_ascii_uppercase()] {
+        let cand = dir_path.join(format!("{file_stem}.{ext}"));
+        let meta = match fs::symlink_metadata(&cand) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("cannot inspect candidate path: {err}")),
+        };
+        if meta.file_type().is_symlink() {
+            return Err("symlink inside Calibre library rejected".into());
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let canon_cand = fs::canonicalize(&cand)
+            .map_err(|err| format!("cannot canonicalize candidate path: {err}"))?;
+        if !canon_cand.starts_with(canon_lib_dir) || canon_cand == canon_lib_dir {
+            return Err("resolved path escapes Calibre library root".into());
+        }
+        return Ok(Some(canon_cand));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -584,5 +654,94 @@ mod tests {
         assert!(persisted
             .iter()
             .all(|b| b.shelves.contains(&"Personal Archive".to_owned())));
+    }
+
+    #[test]
+    fn scan_calibre_database_blocks_traversal_and_symlink_escapes() {
+        let tmp = tempdir().unwrap();
+        let lib_dir = tmp.path().join("calibre_lib");
+        let outside_dir = tmp.path().join("outside");
+        let good_dir = lib_dir.join("Author Good").join("Safe Book (1)");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let good_file = good_dir.join("safe.epub");
+        let secret_file = outside_dir.join("secret.epub");
+        fs::write(&good_file, b"PK\x03\x04valid-book").unwrap();
+        fs::write(&secret_file, b"PK\x03\x04secret-outside").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_dir = lib_dir.join("Author Link").join("Trap (2)");
+            fs::create_dir_all(&link_dir).unwrap();
+            std::os::unix::fs::symlink(&secret_file, link_dir.join("trap.epub")).unwrap();
+        }
+
+        let db_path = lib_dir.join("metadata.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pubdate TEXT, path TEXT, series_index REAL);
+             CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, name TEXT, uncompressed_size INTEGER);
+             CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE books_authors_link (book INTEGER, author INTEGER);
+             CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
+             CREATE TABLE books_languages_link (book INTEGER, lang_code INTEGER);
+             CREATE TABLE identifiers (book INTEGER, type TEXT, val TEXT);
+             CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE books_tags_link (book INTEGER, tag INTEGER);
+             CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE books_series_link (book INTEGER, series INTEGER);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO books VALUES (1, 'Safe Book', '2020-01-01', 'Author Good/Safe Book (1)', 0.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO data VALUES (1, 1, 'EPUB', 'safe', 16)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO books VALUES (2, 'Traversal Dir', '2020-01-01', '../outside', 0.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO data VALUES (2, 2, 'EPUB', 'secret', 16)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO books VALUES (3, 'Traversal Stem', '2020-01-01', 'Author Good/Safe Book (1)', 0.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO data VALUES (3, 3, 'EPUB', '../../../outside/secret', 16)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO books VALUES (4, 'Absolute Dir', '2020-01-01', ?1, 0.0)",
+            [outside_dir.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO data VALUES (4, 4, 'EPUB', 'secret', 16)", [])
+            .unwrap();
+        #[cfg(unix)]
+        {
+            conn.execute(
+                "INSERT INTO books VALUES (5, 'Symlink Book', '2020-01-01', 'Author Link/Trap (2)', 0.0)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO data VALUES (5, 5, 'EPUB', 'trap', 16)", [])
+                .unwrap();
+        }
+        drop(conn);
+
+        let (cands, warnings) = scan_calibre_database(&lib_dir, &db_path).unwrap();
+        assert_eq!(cands.len(), 1, "only the in-tree safe book should be returned");
+        assert_eq!(cands[0].title.as_deref(), Some("Safe Book"));
+        assert!(
+            warnings.iter().any(|w| w.contains("Skipped unsafe Calibre path")),
+            "expected unsafe path warnings, got: {warnings:?}"
+        );
     }
 }
