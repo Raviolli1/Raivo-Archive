@@ -22,6 +22,8 @@ pub enum PinDaemonError {
     Torrent(#[from] container_index::TorrentError),
     #[error("manifest error: {0}")]
     Manifest(#[from] manifest::ManifestError),
+    #[error("external seedbox backend error: {0}")]
+    ExternalBackend(String),
     #[error("CSPRNG failure: {0}")]
     Rng(String),
     #[error("serialization error: {0}")]

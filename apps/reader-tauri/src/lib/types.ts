@@ -894,6 +894,138 @@ export interface NostrSyncKeyBundle {
   secret_key_hex: string;
 }
 
+// ============================================================================
+// Zero-SSH Seedbox Mode (qBittorrent WebUI v2, Transmission RPC & .zip Export)
+// ============================================================================
+
+export type SeedboxClientKind = 'qbittorrent' | 'transmission';
+
+export interface SeedboxConfigView {
+  configured: boolean;
+  client: SeedboxClientKind;
+  url: string;
+  username?: string | null;
+  has_password: boolean;
+  tag: string;
+  category?: string | null;
+  save_path?: string | null;
+  disk_budget_bytes: number;
+  target_max_seeders: number;
+  paused: boolean;
+}
+
+export interface SaveSeedboxConfigRequest {
+  client: SeedboxClientKind;
+  url: string;
+  username?: string | null;
+  password?: string | null;
+  tag?: string | null;
+  category?: string | null;
+  save_path?: string | null;
+  disk_budget_bytes?: number | null;
+  target_max_seeders?: number | null;
+  paused?: boolean | null;
+}
+
+export interface SeedboxTorrentItem {
+  infohash: string;
+  secondary_infohash?: string | null;
+  name: string;
+  state: string;
+  is_seeding: boolean;
+  progress_pct: number;
+  size_bytes: number;
+  uploaded_bytes: number;
+  downloaded_bytes: number;
+  ratio: number;
+  upload_rate_bps: number;
+  download_rate_bps: number;
+  tagged_raivo: boolean;
+}
+
+export interface SeedboxStatusSnapshot {
+  connected: boolean;
+  client: SeedboxClientKind;
+  client_version: string;
+  url: string;
+  tag: string;
+  total_seedbox_torrents: number;
+  managed_count: number;
+  seeding_count: number;
+  downloading_count: number;
+  managed_size_bytes: number;
+  total_uploaded_bytes: number;
+  total_downloaded_bytes: number;
+  overall_ratio: number;
+  upload_rate_bps: number;
+  download_rate_bps: number;
+  managed_torrents: SeedboxTorrentItem[];
+}
+
+export interface SeedboxCandidate {
+  name: string;
+  infohash: string;
+  secondary_infohash?: string | null;
+  magnet_uri: string;
+  size_bytes: number;
+  estimated_seeders?: number | null;
+  tier: string;
+  source: string;
+  has_torrent_file: boolean;
+  already_on_seedbox: boolean;
+}
+
+export interface SeedboxPlanRequest {
+  include_curators: boolean;
+  include_local_library: boolean;
+  swarm_tracker_input?: string | null;
+  disk_budget_bytes?: number | null;
+  max_seeders?: number | null;
+  max_shard_size_bytes?: number | null;
+  match_query?: string | null;
+  max_torrents?: number | null;
+  check_existing_on_seedbox: boolean;
+}
+
+export interface SeedboxPlan {
+  budget_bytes: number;
+  already_managed_bytes: number;
+  remaining_budget_bytes: number;
+  selected_bytes: number;
+  total_candidates: number;
+  already_on_seedbox_count: number;
+  skipped_over_budget_count: number;
+  with_torrent_file_count: number;
+  magnet_only_count: number;
+  selected: SeedboxCandidate[];
+  warnings: string[];
+}
+
+export interface SeedboxPushReport {
+  client: SeedboxClientKind;
+  tag: string;
+  pushed_count: number;
+  pushed_torrent_files: number;
+  pushed_magnets: number;
+  already_present_count: number;
+  failed_count: number;
+  pushed_bytes: number;
+  errors: string[];
+  status?: SeedboxStatusSnapshot | null;
+}
+
+export interface SeedboxZipExportResult {
+  output_path: string;
+  byte_len: number;
+  total_swarms: number;
+  torrent_files_included: number;
+  magnet_links_included: number;
+  estimated_payload_bytes: number;
+  base64_zip?: string | null;
+  warnings: string[];
+}
+
+
 
 
 

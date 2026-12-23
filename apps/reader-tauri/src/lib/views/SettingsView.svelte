@@ -16,6 +16,7 @@
     updateSettings,
   } from '../backend';
   import { formatBytes } from '../format';
+  import SeedboxPanel from '../components/SeedboxPanel.svelte';
   import {
     SUPPORTED_UI_LOCALES,
     createTranslator,
@@ -657,6 +658,8 @@
         </form>
       </section>
 
+      <SeedboxPanel {activeLocale} {onnotice} />
+
       <section class="panel">
         <div class="meter-header" style="margin-bottom: 6px;">
           <div>
@@ -821,7 +824,7 @@
             <h2 style="margin: 0;">{t('version.panel_title')}</h2>
           </div>
           <div class="meta-line">
-            <span class="mono">v{status?.app_version ?? '0.15.3'}</span>
+            <span class="mono">v{status?.app_version ?? '0.16.0'}</span>
             {#if updateInfo?.update_available}
               <span class="tag tag-accent">{t('version.update_available', { tag: updateInfo.latest_tag })}</span>
             {:else if updateInfo}

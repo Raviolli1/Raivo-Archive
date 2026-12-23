@@ -229,6 +229,15 @@ impl CuratorCatalogResolver {
         &self,
         session: &Arc<LibtorrentSession>,
     ) -> Result<CuratorResolutionSummary, PinDaemonError> {
+        self.resolve_candidates_optional_session(Some(session))
+    }
+
+    /// Resolves all configured curators, optionally using a live `libtorrent` session for
+    /// BEP 44 DHT lookups (omitted in external `--watch-dir` / `--qbittorrent-url` modes).
+    pub fn resolve_candidates_optional_session(
+        &self,
+        session: Option<&Arc<LibtorrentSession>>,
+    ) -> Result<CuratorResolutionSummary, PinDaemonError> {
         let manifests_dir = self.storage_dir.join("resolved_manifests");
         fs::create_dir_all(&manifests_dir)?;
 
@@ -259,11 +268,13 @@ impl CuratorCatalogResolver {
                 .with_watermark_store(self.watermark_path());
 
             if allow_dht {
-                resolver = resolver.with_dht(LibtorrentBep44Transport::new(
-                    Arc::clone(session),
-                    spec.dht_salt.clone(),
-                    self.timeout,
-                ));
+                if let Some(sess) = session {
+                    resolver = resolver.with_dht(LibtorrentBep44Transport::new(
+                        Arc::clone(sess),
+                        spec.dht_salt.clone(),
+                        self.timeout,
+                    ));
+                }
             }
 
             if allow_direct_net || effective_proxy.is_some() {
@@ -322,6 +333,7 @@ impl CuratorCatalogResolver {
                                 magnet_uri: Some(format!("magnet:?xt=urn:btmh:1220{base_hex}")),
                                 web_seeds: vec![],
                                 direct_peers: vec![],
+                                tracker_seeders: None,
                             });
                         }
                     }

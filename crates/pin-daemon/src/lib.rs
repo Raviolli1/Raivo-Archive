@@ -15,6 +15,7 @@ pub mod bep33;
 pub mod curator_source;
 pub mod daemon;
 pub mod error;
+pub mod external;
 pub mod privacy;
 pub mod tracker_source;
 
@@ -35,6 +36,10 @@ pub use daemon::{
     PinDaemon, PinDaemonConfig, PinStateStore, PinnedShardRecord, RebalanceCycleReport,
 };
 pub use error::PinDaemonError;
+pub use external::{
+    ExternalHintScraper, PinBackendConfig, QbitLiveTorrent, QbittorrentBackendConfig,
+    QbittorrentDriver, WatchDirDriver, DEFAULT_QBIT_TAG,
+};
 pub use privacy::{
     probe_network_interface, probe_socks5, I2pSamClient, KillSwitchDecision, KillSwitchSupervisor,
     PrivacyHealthStatus, PrivacyTransport, SamDestination, SamHelloReply,

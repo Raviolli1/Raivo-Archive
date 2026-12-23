@@ -257,6 +257,13 @@ pub fn run() {
             commands::sync_system::install_latest_update,
             commands::sync_system::open_release_page,
             commands::catalog::seed_sample_catalog,
+            commands::seedbox::get_seedbox_config,
+            commands::seedbox::save_seedbox_config,
+            commands::seedbox::clear_seedbox_config,
+            commands::seedbox::get_seedbox_status,
+            commands::seedbox::preview_seedbox_plan,
+            commands::seedbox::push_seedbox_plan,
+            commands::seedbox::export_seedbox_pack_zip,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Raivo Archive Tauri v2 application");

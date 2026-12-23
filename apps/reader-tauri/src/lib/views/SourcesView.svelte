@@ -6,8 +6,11 @@
     discoverNostrDirectory,
     exportCuratorInvite,
     exportCuratorPack,
+    exportSeedboxPackZip,
     exportSwarmTrackerPinCatalog,
     importSwarmTrackerCatalog,
+    isTauriRuntime,
+    pickExportSavePath,
     previewSwarmTracker,
     publishCuratorToNostr,
     removeCuratorSubscription,
@@ -521,6 +524,52 @@
       onnotice({
         kind: 'info',
         text: `Exported ${catalog.candidates.length} candidate${catalog.candidates.length === 1 ? '' : 's'} for library-pin --catalog.`,
+      });
+    } catch (err) {
+      onnotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      swarmBusy = false;
+    }
+  }
+
+  async function handleExportSwarmSeedboxZip() {
+    if (swarmBusy || !swarmInput.trim()) return;
+    swarmBusy = true;
+    onnotice(null);
+    try {
+      const req = buildSwarmTrackerReq();
+      const slug = (swarmAlias.trim() || 'raivo-seedbox-pack')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      let outputPath: string | null = null;
+      if (isTauriRuntime()) {
+        outputPath = await pickExportSavePath(`${slug || 'raivo-seedbox-pack'}-torrents`, 'zip');
+        if (outputPath === null) return;
+      }
+      const res = await exportSeedboxPackZip(
+        {
+          include_curators: false,
+          include_local_library: false,
+          swarm_tracker_input: req.input,
+          disk_budget_bytes: null,
+          max_seeders: req.max_seeders,
+          max_shard_size_bytes: null,
+          match_query: req.match_query,
+          max_torrents: req.limit ?? 250,
+          check_existing_on_seedbox: false,
+        },
+        outputPath
+      );
+      onnotice({
+        kind: 'info',
+        text: t('sources.swarm_export_zip_done', {
+          count: res.total_swarms,
+          torrents: res.torrent_files_included,
+          magnets: res.magnet_links_included,
+          size: formatBytes(res.byte_len),
+          path: res.output_path,
+        }),
       });
     } catch (err) {
       onnotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
@@ -1159,6 +1208,15 @@
               onclick={() => void handleExportSwarmPinCatalog()}
             >
               {t('sources.swarm_export_btn')}
+            </button>
+            <button
+              id="export-swarm-zip-btn"
+              type="button"
+              class="btn btn-secondary"
+              disabled={swarmBusy || !swarmInput.trim()}
+              onclick={() => void handleExportSwarmSeedboxZip()}
+            >
+              {t('sources.swarm_export_zip_btn')}
             </button>
           </div>
         </div>

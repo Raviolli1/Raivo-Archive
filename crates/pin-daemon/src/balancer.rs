@@ -108,6 +108,10 @@ pub struct SwarmCandidate {
     pub web_seeds: Vec<String>,
     #[serde(default)]
     pub direct_peers: Vec<String>,
+    /// Optional tracker-reported seeder count used by external backends (`--watch-dir` /
+    /// `--qbittorrent-url`) when no embedded DHT session is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker_seeders: Option<u32>,
 }
 
 /// Lightweight view of a shard already pinned by this volunteer node.
@@ -476,6 +480,7 @@ mod tests {
             magnet_uri: None,
             web_seeds: vec![],
             direct_peers: vec![],
+            tracker_seeders: None,
         }
     }
 

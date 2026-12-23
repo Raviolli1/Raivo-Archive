@@ -1,0 +1,88 @@
+# Raivo Archive `library-pin` — Zero-Build Clearnet / Seedbox / NAS / VPN Preset
+#
+# Designed for VPS, Unraid, TrueNAS, Synology, and Docker seedboxes:
+#   - Pulls prebuilt multi-arch `ghcr.io/raviolli1/library-pin:latest` (x86_64 & arm64 — NO Rust compilation!)
+#   - Exposes the built-in read-only status dashboard at http://127.0.0.1:8787/
+#   - Defaults to the live signed Public-Domain Starter Pack so it works on first `docker compose up -d`
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.seedbox.yml up -d
+#   # Then view live status:
+#   open http://127.0.0.1:8787/   (or `ssh -L 8787:127.0.0.1:8787 user@vps`)
+#
+# Four ways to run this file (pick one):
+#   1. Standalone Clearnet VPS / NAS (default as-is): embedded libtorrent on port 6881 + :8787 dashboard.
+#   2. Drive an existing qBittorrent container/seedbox (ZERO duplicate BitTorrent client!):
+#      Set LIBRARY_PIN_QBITTORRENT_URL (e.g. http://qbittorrent:8080 or https://box.example/qbittorrent),
+#      LIBRARY_PIN_QBITTORRENT_USER, and LIBRARY_PIN_QBITTORRENT_PASS.
+#   3. Drive an existing rTorrent / Flood / Deluge / Transmission watch directory:
+#      Set LIBRARY_PIN_WATCH_DIR=/watch and point the `./watch:/watch` bind mount at your client's watch folder.
+#   4. Route behind an existing VPN container (e.g. Gluetun) or VPN SOCKS5 proxy:
+#      Either uncomment `network_mode: "service:gluetun"` (and expose 6881/8787 on gluetun),
+#      or set `LIBRARY_PIN_TRANSPORT=socks5` + `LIBRARY_PIN_SOCKS5_PROXY=vpn-host:1080`.
+
+services:
+  library-pin:
+    image: ghcr.io/raviolli1/library-pin:${LIBRARY_PIN_IMAGE_TAG:-latest}
+    container_name: raivo-library-pin
+    restart: unless-stopped
+    # For Gluetun / VPN sidecar sharing, comment out `ports:` below and uncomment:
+    # network_mode: "service:gluetun"
+    ports:
+      - "${LIBRARY_PIN_LISTEN_PORT:-6881}:${LIBRARY_PIN_LISTEN_PORT:-6881}/tcp"
+      - "${LIBRARY_PIN_LISTEN_PORT:-6881}:${LIBRARY_PIN_LISTEN_PORT:-6881}/udp"
+      # Read-only status dashboard (`/`, `/api/status`, `/healthz`).
+      # Change to `0.0.0.0:8787:8787` only on a trusted LAN (Unraid/TrueNAS).
+      - "${LIBRARY_PIN_WEB_UI_BIND:-127.0.0.1:8787}:8787/tcp"
+    environment:
+      # Storage budget (e.g. 200GB, 500GB, 2TB)
+      LIBRARY_PIN_DISK_BUDGET: "${LIBRARY_PIN_DISK_BUDGET:-500GB}"
+      # Clearnet (VPS/seedbox/Gluetun) or `socks5` / `wireguard` for VPN isolation
+      LIBRARY_PIN_TRANSPORT: "${LIBRARY_PIN_TRANSPORT:-clearnet}"
+      LIBRARY_PIN_SOCKS5_PROXY: "${LIBRARY_PIN_SOCKS5_PROXY:-}"
+      LIBRARY_PIN_SOCKS5_USER: "${LIBRARY_PIN_SOCKS5_USER:-}"
+      LIBRARY_PIN_SOCKS5_PASS: "${LIBRARY_PIN_SOCKS5_PASS:-}"
+      LIBRARY_PIN_WG_INTERFACE: "${LIBRARY_PIN_WG_INTERFACE:-wg0}"
+      LIBRARY_PIN_LISTEN_PORT: "${LIBRARY_PIN_LISTEN_PORT:-6881}"
+      LIBRARY_PIN_UPLOAD_LIMIT_KBPS: "${LIBRARY_PIN_UPLOAD_LIMIT_KBPS:-0}"
+      LIBRARY_PIN_DOWNLOAD_LIMIT_KBPS: "${LIBRARY_PIN_DOWNLOAD_LIMIT_KBPS:-0}"
+      # Read-only Web UI status page (`/` + `/api/status` + `/healthz`). Set to "" to disable.
+      LIBRARY_PIN_WEB_UI: "${LIBRARY_PIN_WEB_UI:-0.0.0.0:8787}"
+      LIBRARY_PIN_STORAGE_DIR: "/data"
+
+      # --- Optional External Client Mode (prevents running a duplicate BitTorrent engine) ---
+      # Option 2: Drive an existing qBittorrent WebUI v2 instance directly
+      LIBRARY_PIN_QBITTORRENT_URL: "${LIBRARY_PIN_QBITTORRENT_URL:-}"
+      LIBRARY_PIN_QBITTORRENT_USER: "${LIBRARY_PIN_QBITTORRENT_USER:-}"
+      LIBRARY_PIN_QBITTORRENT_PASS: "${LIBRARY_PIN_QBITTORRENT_PASS:-}"
+      LIBRARY_PIN_QBITTORRENT_TAG: "${LIBRARY_PIN_QBITTORRENT_TAG:-raivo-archive}"
+      LIBRARY_PIN_QBITTORRENT_CATEGORY: "${LIBRARY_PIN_QBITTORRENT_CATEGORY:-}"
+      LIBRARY_PIN_QBITTORRENT_SAVE_PATH: "${LIBRARY_PIN_QBITTORRENT_SAVE_PATH:-}"
+      LIBRARY_PIN_QBITTORRENT_PAUSED: "${LIBRARY_PIN_QBITTORRENT_PAUSED:-false}"
+      LIBRARY_PIN_QBITTORRENT_KEEP_FILES: "${LIBRARY_PIN_QBITTORRENT_KEEP_FILES:-false}"
+
+      # Option 3: Or drop `.torrent` / `.magnet` files into an existing client's watch directory
+      LIBRARY_PIN_WATCH_DIR: "${LIBRARY_PIN_WATCH_DIR:-}"
+
+      # --- What to seed (works out of the box with the live signed Public-Domain Starter Pack) ---
+      LIBRARY_PIN_CURATOR: "${LIBRARY_PIN_CURATOR:-https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json}"
+      # Optional: rescue endangered swarms from any swarm tracker JSON/CSV/magnet list (e.g. ATor)
+      LIBRARY_PIN_SWARM_TRACKER: "${LIBRARY_PIN_SWARM_TRACKER:-}"
+      LIBRARY_PIN_TRACKER_MAX_SEEDERS: "${LIBRARY_PIN_TRACKER_MAX_SEEDERS:-}"
+      LIBRARY_PIN_TRACKER_MIN_SEEDERS: "${LIBRARY_PIN_TRACKER_MIN_SEEDERS:-}"
+      LIBRARY_PIN_TRACKER_MAX_SHARD_SIZE: "${LIBRARY_PIN_TRACKER_MAX_SHARD_SIZE:-}"
+      LIBRARY_PIN_TRACKER_MATCH: "${LIBRARY_PIN_TRACKER_MATCH:-}"
+      LIBRARY_PIN_TRACKER_LIMIT: "${LIBRARY_PIN_TRACKER_LIMIT:-}"
+      # Optional: seed a local folder of `.torrent` files mounted under `/config`
+      LIBRARY_PIN_CATALOG: "${LIBRARY_PIN_CATALOG:-}"
+      LIBRARY_PIN_MANIFEST_PROXY: "${LIBRARY_PIN_MANIFEST_PROXY:-}"
+      RUST_LOG: "info"
+    volumes:
+      - raivo_pin_data:/data
+      # Optional: drop local `.torrent` files or exported catalogs here and set LIBRARY_PIN_CATALOG=/config/torrents
+      - ./config:/config:ro
+      # Optional: bind-mount your seedbox client's watch folder here when using LIBRARY_PIN_WATCH_DIR=/watch
+      - ./watch:/watch
+
+volumes:
+  raivo_pin_data:

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to create or update (e.g. v0.15.3)"
+        description: "Release tag to create or update (e.g. v0.16.0)"
         required: true
-        default: "v0.15.3"
+        default: "v0.16.0"
         type: string
       publish_release:
         description: "Publish all platform installers and unified SHA256SUMS.txt to GitHub Releases"
@@ -24,6 +24,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   build-windows-msi:
@@ -473,9 +474,205 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
+  build-library-pin-linux:
+    name: Build Headless library-pin Linux (${{ matrix.arch }}) + GHCR Layer
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runs_on: ubuntu-24.04
+            docker_arch: amd64
+          - arch: aarch64
+            runs_on: ubuntu-24.04-arm
+            docker_arch: arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install headless Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libtorrent-rasterbar-dev patchelf
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: library-pin-linux-${{ matrix.arch }}-release
+
+      - name: Verify pin-daemon & library-pin tests (${{ matrix.arch }})
+        run: |
+          cargo test -p pin-daemon -p library-pin -- --nocapture
+
+      - name: Build release library-pin binary (${{ matrix.arch }})
+        run: |
+          cargo build --release --bin library-pin
+
+      - name: Package self-contained Linux tarball (bundled libtorrent-rasterbar, zero sudo)
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'"' '/^version *= *"/ {print $2; exit}' Cargo.toml)"
+          PKG_NAME="library-pin_${VERSION}_linux_${{ matrix.arch }}"
+          STAGE_DIR="stage/${PKG_NAME}"
+          mkdir -p "$STAGE_DIR/lib" release-assets
+
+          cp target/release/library-pin "$STAGE_DIR/library-pin"
+          strip "$STAGE_DIR/library-pin" || true
+
+          LIBTORRENT_SO="$(ldd target/release/library-pin | awk '/libtorrent-rasterbar\.so/ {print $3; exit}')"
+          if [[ -z "$LIBTORRENT_SO" || ! -f "$LIBTORRENT_SO" ]]; then
+            echo "ERROR: Could not locate libtorrent-rasterbar.so via ldd!" >&2
+            ldd target/release/library-pin
+            exit 1
+          fi
+          cp -L "$LIBTORRENT_SO" "$STAGE_DIR/lib/$(basename "$LIBTORRENT_SO")"
+          patchelf --set-rpath '$ORIGIN/lib' "$STAGE_DIR/library-pin"
+
+          cp LICENSE "$STAGE_DIR/LICENSE"
+          cp deploy/docker-compose.seedbox.yml "$STAGE_DIR/docker-compose.seedbox.yml"
+          cat > "$STAGE_DIR/README.txt" <<'TXT'
+          Raivo Archive — library-pin (Prebuilt Portable Linux Binary)
+
+          No Rust, Docker, or root (`sudo`) required — libtorrent-rasterbar is bundled in ./lib/.
+
+          1. Standalone clearnet VPS / dedicated seedbox (with read-only :8787 status Web UI):
+               ./library-pin --disk-budget 500GB --transport clearnet \
+                 --curator "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \
+                 --web-ui 127.0.0.1:8787
+
+          2. Drive an existing qBittorrent seedbox (no duplicate BitTorrent engine):
+               ./library-pin --disk-budget 500GB \
+                 --qbittorrent-url "https://seedbox.example.com/qbittorrent" \
+                 --qbittorrent-user "admin" --qbittorrent-pass "password" \
+                 --curator "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \
+                 --web-ui 127.0.0.1:8787
+
+          3. Drop .torrent / .magnet files into an existing client's watch folder (rTorrent/Flood/Deluge):
+               ./library-pin --disk-budget 500GB \
+                 --watch-dir ~/watch \
+                 --curator "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \
+                 --web-ui 127.0.0.1:8787
+          TXT
+          sed -i 's/^          //' "$STAGE_DIR/README.txt"
+
+          echo "==> Verifying bundled RPATH and --version:"
+          ldd "$STAGE_DIR/library-pin"
+          "$STAGE_DIR/library-pin" --version
+
+          tar -C stage -czf "release-assets/${PKG_NAME}.tar.gz" "$PKG_NAME"
+          ls -lh release-assets
+
+      - name: Upload library-pin Linux tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raivo-archive-library-pin-linux-${{ matrix.arch }}
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Stage minimal Docker build context & set lowercase GHCR owner
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        run: |
+          echo "IMAGE_OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+          mkdir -p docker-ctx
+          cp target/release/library-pin docker-ctx/library-pin
+          strip docker-ctx/library-pin || true
+          ls -lh docker-ctx/library-pin
+
+      - name: Set up Docker Buildx
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (ghcr.io)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push per-arch GHCR image digest (${{ matrix.docker_arch }})
+        id: docker-build
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: deploy/Dockerfile.library-pin.prebuilt
+          platforms: linux/${{ matrix.docker_arch }}
+          outputs: type=image,name=ghcr.io/${{ env.IMAGE_OWNER }}/library-pin,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Save per-arch image digest
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        run: |
+          mkdir -p digests
+          printf '%s' "${{ steps.docker-build.outputs.digest }}" > "digests/${{ matrix.docker_arch }}.digest"
+          cat "digests/${{ matrix.docker_arch }}.digest"
+
+      - name: Upload GHCR image digest artifact
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: library-pin-docker-digest-${{ matrix.docker_arch }}
+          path: digests/*
+          if-no-files-found: error
+
+  publish-docker-library-pin:
+    name: Publish Multi-Arch ghcr.io/raviolli1/library-pin Image
+    needs: [build-library-pin-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download per-arch GHCR image digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: library-pin-docker-digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (ghcr.io)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch GHCR manifest list (linux/amd64 + linux/arm64)
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.release_tag }}"
+          fi
+          VERSION="${TAG#v}"
+          MAJOR_MINOR="$(echo "$VERSION" | awk -F. '{print $1"."$2}')"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/library-pin"
+          AMD64_DIGEST="$(cat digests/amd64.digest)"
+          ARM64_DIGEST="$(cat digests/arm64.digest)"
+
+          echo "==> Assembling multi-arch manifest for ${IMAGE} (${TAG}, ${VERSION}, ${MAJOR_MINOR}, latest)"
+          docker buildx imagetools create \
+            -t "${IMAGE}:latest" \
+            -t "${IMAGE}:${TAG}" \
+            -t "${IMAGE}:${VERSION}" \
+            -t "${IMAGE}:${MAJOR_MINOR}" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
+
+          docker buildx imagetools inspect "${IMAGE}:latest"
+
   publish-release:
     name: Generate Unified SHA256SUMS & Publish GitHub Release
-    needs: [build-windows-msi, build-linux, build-macos]
+    needs: [build-windows-msi, build-linux, build-macos, build-library-pin-linux, publish-docker-library-pin]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-24.04
 
@@ -514,7 +711,7 @@ jobs:
           VERSION="${TAG#v}"
 
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          ## Raivo Archive (${TAG}) — Windows, macOS & Linux Desktop Installers
+          ## Raivo Archive (${TAG}) — Desktop Installers, Portable \`library-pin\` & Docker Image
 
           ### Quick Install
           Verify any download against \`SHA256SUMS.txt\` (run \`sha256sum -c --ignore-missing SHA256SUMS.txt\` on Linux or \`shasum -a 256 -c --ignore-missing SHA256SUMS.txt\` on macOS).
@@ -531,7 +728,7 @@ jobs:
           2. Open the \`.dmg\` and drag **Raivo Archive** into **Applications** (all native libraries including \`libtorrent-rasterbar\` and OpenSSL are bundled inside — no Homebrew required).
           3. Because this community build is ad-hoc signed rather than Apple-notarized, on first launch macOS Gatekeeper may block it: open **System Settings → Privacy & Security → Open Anyway**, or run \`xattr -cr "/Applications/Raivo Archive.app"\` once in Terminal.
 
-          #### Linux (x86_64)
+          #### Linux Desktop (x86_64)
           - **Flatpak (recommended — works on any distro)**:
             \`\`\`bash
             flatpak install --user Raivo.Archive_${VERSION}_x86_64.flatpak
@@ -547,7 +744,30 @@ jobs:
             sudo apt install ./Raivo.Archive_${VERSION}_amd64.deb
             \`\`\`
 
+          #### Headless Volunteer Seeder — \`library-pin\` (Linux x86_64 & aarch64 + Multi-Arch Docker)
+          - **Portable Linux Tarballs (no Rust, Docker, or \`sudo\` required — bundles \`libtorrent-rasterbar\` in \`./lib/\`)**:
+            - **x86_64**: \`library-pin_${VERSION}_linux_x86_64.tar.gz\`
+            - **ARM64 (Raspberry Pi / Oracle ARM / Graviton / NAS)**: \`library-pin_${VERSION}_linux_aarch64.tar.gz\`
+            \`\`\`bash
+            tar -xzf library-pin_${VERSION}_linux_x86_64.tar.gz
+            cd library-pin_${VERSION}_linux_x86_64
+            ./library-pin --disk-budget 500GB --transport clearnet \\
+              --curator "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \\
+              --web-ui 127.0.0.1:8787
+            \`\`\`
+          - **Prebuilt Multi-Arch Docker Image (\`linux/amd64\` + \`linux/arm64\`)**:
+            \`\`\`bash
+            docker pull ghcr.io/raviolli1/library-pin:${TAG}
+            # Or run with the zero-build VPS/NAS/Seedbox Compose preset:
+            docker compose -f deploy/docker-compose.seedbox.yml up -d
+            \`\`\`
+
           ### Highlights
+          - **Zero-SSH Seedbox Mode, Prebuilt Portable \`library-pin\` (Linux x86_64/aarch64 + \`ghcr.io\`), External Client Backends & Seedbox Onboarding (\`v0.16.0\`)**:
+            - **Zero-SSH Seedbox Mode Inside the Desktop App**: Connect an existing **qBittorrent WebUI API v2** or **Transmission RPC** seedbox directly under **Settings → Zero-SSH Seedbox Mode** (passwords stored strictly locally with \`0600\` permissions, never exported in backups/Nostr sync), preview the rarest under-replicated swarms that fit your disk budget (automatically skipping hashes already seeding), push them tagged \`raivo-archive\`, and view live connected status, active Raivo swarm count, uploaded bytes, speed, and upload ratio right inside Raivo—or click **Download \`.torrent\` Pack (\`.zip\`)** (also available in **Sources → Swarm Tracker**) for 10-second drag-and-drop into any WebUI. Fully localized across all 9 languages.
+            - **Prebuilt Portable Linux \`library-pin\` Tarballs (\`x86_64\` & \`aarch64\`) + Multi-Arch \`ghcr.io/raviolli1/library-pin:latest\`**: Releases now ship zero-\`sudo\`, zero-Rust portable Linux tarballs (bundling \`libtorrent-rasterbar\` via \`\$ORIGIN/lib\`) alongside a multi-arch \`linux/amd64\` + \`linux/arm64\` Docker image on GHCR and a zero-build \`deploy/docker-compose.seedbox.yml\` preset for VPS / Unraid / TrueNAS / Synology / Gluetun VPN hosts.
+            - **External Seedbox Backends in \`library-pin\` (\`--qbittorrent-url\` & \`--watch-dir\`)**: Drive an existing qBittorrent WebUI v2 instance (tagged \`raivo-archive\`, deduplicating existing torrents, deleting surplus tagged swarms on eviction, streaming live upload ratio & speeds to \`:8787\`) or atomically drop \`.torrent\`/\`.magnet\` files into an rTorrent/Flood/Deluge/Transmission watch directory—with zero duplicate \`libtorrent\` instance.
+            - **Plain-English Seedbox Quickstart**: Added a dedicated **"Have a Seedbox? Help in 2 Minutes"** block in \`README.md\` clarifying donating spare space to existing swarms vs. publishing existing \`.torrent\` collections to make them searchable inside Raivo.
           - **Built-In \`library-pin\` Web UI Status Dashboard, Clearnet-First Docker Stack, Directory Mirror Fix & Seedbox Onboarding Overhaul (\`v0.15.3\`)**:
             - **Optional Read-Only \`library-pin\` Web UI (\`--web-ui 127.0.0.1:8787\` / \`LIBRARY_PIN_WEB_UI\`)**: Zero-CDN live seedbox-style dashboard (\`/\`) auto-refreshing every 3s with a green/red transport & kill-switch badge, rare/endangered swarms rescued, overall upload ratio, live up/down transfer speed, disk budget bar, filterable per-shard table, \`/api/status\` JSON telemetry, and \`/healthz\` (\`200\`/\`503\`) health probe—strictly read-only and bound to \`127.0.0.1:8787\` in Docker Compose.
             - **Clearnet-First Docker Compose & Fixed \`Dockerfile.library-pin\`**: Switched \`LIBRARY_PIN_TRANSPORT\` in \`deploy/docker-compose.library-pin.yml\` from hardcoded \`i2p\` to \`\${LIBRARY_PIN_TRANSPORT:-clearnet}\` (gating optional \`i2pd\` behind \`--profile i2p\`), removed the hardcoded \`CMD\` in \`deploy/Dockerfile.library-pin\` that previously clobbered \`LIBRARY_PIN_*\` env vars, fixed workspace member copying (\`LICENSE\` + \`apps/reader-tauri/src-tauri\`), added \`.dockerignore\`, and wired \`LIBRARY_PIN_LISTEN_PORT\` / bandwidth limit env bindings.

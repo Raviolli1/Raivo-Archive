@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
-# Multi-stage production container for `library-pin` (Library@Home Auto-Pinning Daemon)
+# Multi-stage source-build container for `library-pin` (Library@Home Auto-Pinning Daemon).
+# Prebuilt multi-arch images (linux/amd64, linux/arm64) are published to:
+#   ghcr.io/raviolli1/library-pin:latest
 # Configured via `LIBRARY_PIN_*` environment variables (or CLI args appended to ENTRYPOINT).
 
 FROM ubuntu:24.04 AS builder
@@ -26,20 +28,26 @@ RUN cargo build --release --bin library-pin
 
 FROM ubuntu:24.04 AS runtime
 
+LABEL org.opencontainers.image.title="Raivo Archive library-pin" \
+      org.opencontainers.image.description="Library@Home headless auto-pinning daemon with BEP 33 rarity balancing, read-only :8787 status Web UI, and qBittorrent/watch-dir seedbox backends" \
+      org.opencontainers.image.source="https://github.com/Raviolli1/Raivo-Archive" \
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3t64 \
     libtorrent-rasterbar2.0t64 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 library \
-    && mkdir -p /data /config \
-    && chown -R library:library /data /config
+    && mkdir -p /data /config /watch \
+    && chown -R library:library /data /config /watch
 
 COPY --from=builder /src/target/release/library-pin /usr/local/bin/library-pin
 
 USER library
 WORKDIR /data
-VOLUME ["/data", "/config"]
+VOLUME ["/data", "/config", "/watch"]
+EXPOSE 6881/tcp 6881/udp 8787/tcp
 
 ENV LIBRARY_PIN_STORAGE_DIR="/data"
 ENTRYPOINT ["/usr/local/bin/library-pin"]

@@ -88,6 +88,7 @@ pub fn candidate_from_tracker_entry(entry: &SwarmTrackerEntry) -> Option<SwarmCa
         magnet_uri: entry.build_magnet_uri(),
         web_seeds: entry.web_seeds.clone(),
         direct_peers: Vec::new(),
+        tracker_seeders: entry.seeders,
     })
 }
 

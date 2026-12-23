@@ -1,6 +1,19 @@
+# Raivo Archive `library-pin` — Full Docker Compose Stack (Clearnet, SOCKS5/VPN, External Seedbox, or Optional I2P)
+#
+# Pulls the prebuilt multi-arch (linux/amd64 + linux/arm64) image from GHCR — zero Rust compilation!
+# For a simpler clearnet / NAS / qBittorrent / watch-dir preset without I2P, see `docker-compose.seedbox.yml`.
+#
+# Quick start (Clearnet VPS / NAS):
+#   LIBRARY_PIN_CURATOR="https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \
+#     docker compose -f deploy/docker-compose.library-pin.yml up -d
+#
+# Quick start (Isolated I2P-only swarms):
+#   LIBRARY_PIN_TRANSPORT=i2p LIBRARY_PIN_CURATOR="..." \
+#     docker compose -f deploy/docker-compose.library-pin.yml --profile i2p up -d
+
 services:
   # Optional I2P SAM v3.1 router sidecar — enable with `--profile i2p` and `LIBRARY_PIN_TRANSPORT=i2p`
-  # when seeding I2P-only swarms. Not started in default clearnet / SOCKS5 modes.
+  # when seeding I2P-only swarms. Not started in default clearnet / SOCKS5 / external-seedbox modes.
   i2pd:
     image: purplei2p/i2pd:latest
     container_name: library-home-i2pd
@@ -19,9 +32,7 @@ services:
       - library_pin_net
 
   library-pin:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile.library-pin
+    image: ghcr.io/raviolli1/library-pin:${LIBRARY_PIN_IMAGE_TAG:-latest}
     container_name: library-home-pin
     restart: unless-stopped
     ports:
@@ -31,7 +42,7 @@ services:
       - "${LIBRARY_PIN_WEB_UI_BIND:-127.0.0.1:8787}:8787/tcp"
     environment:
       LIBRARY_PIN_DISK_BUDGET: "${LIBRARY_PIN_DISK_BUDGET:-500GB}"
-      # Defaults to clearnet so rented VPS / Docker hosts can connect to clearnet Mainline DHT & legacy book swarms.
+      # Defaults to clearnet so rented VPS / Docker hosts connect to clearnet Mainline DHT & legacy book swarms.
       # For I2P-only swarms, set LIBRARY_PIN_TRANSPORT=i2p and start with `--profile i2p`.
       # For a VPN SOCKS5 proxy, set LIBRARY_PIN_TRANSPORT=socks5 and LIBRARY_PIN_SOCKS5_PROXY=host:port.
       LIBRARY_PIN_TRANSPORT: "${LIBRARY_PIN_TRANSPORT:-clearnet}"
@@ -46,6 +57,18 @@ services:
       # Optional built-in read-only Web UI (`/` + `/api/status` + `/healthz`). Set to "" to disable.
       LIBRARY_PIN_WEB_UI: "${LIBRARY_PIN_WEB_UI:-0.0.0.0:8787}"
       LIBRARY_PIN_STORAGE_DIR: "/data"
+      # Optional external client backends (no duplicate embedded libtorrent engine!):
+      # - Set LIBRARY_PIN_QBITTORRENT_URL to drive an existing qBittorrent WebUI API v2 seedbox.
+      # - Or set LIBRARY_PIN_WATCH_DIR=/watch to drop `.torrent`/`.magnet` files for rTorrent/Flood/Deluge/Transmission.
+      LIBRARY_PIN_WATCH_DIR: "${LIBRARY_PIN_WATCH_DIR:-}"
+      LIBRARY_PIN_QBITTORRENT_URL: "${LIBRARY_PIN_QBITTORRENT_URL:-}"
+      LIBRARY_PIN_QBITTORRENT_USER: "${LIBRARY_PIN_QBITTORRENT_USER:-}"
+      LIBRARY_PIN_QBITTORRENT_PASS: "${LIBRARY_PIN_QBITTORRENT_PASS:-}"
+      LIBRARY_PIN_QBITTORRENT_TAG: "${LIBRARY_PIN_QBITTORRENT_TAG:-raivo-archive}"
+      LIBRARY_PIN_QBITTORRENT_CATEGORY: "${LIBRARY_PIN_QBITTORRENT_CATEGORY:-}"
+      LIBRARY_PIN_QBITTORRENT_SAVE_PATH: "${LIBRARY_PIN_QBITTORRENT_SAVE_PATH:-}"
+      LIBRARY_PIN_QBITTORRENT_PAUSED: "${LIBRARY_PIN_QBITTORRENT_PAUSED:-false}"
+      LIBRARY_PIN_QBITTORRENT_KEEP_FILES: "${LIBRARY_PIN_QBITTORRENT_KEEP_FILES:-false}"
       LIBRARY_PIN_CURATOR: "${LIBRARY_PIN_CURATOR:-}"
       LIBRARY_PIN_SWARM_TRACKER: "${LIBRARY_PIN_SWARM_TRACKER:-}"
       LIBRARY_PIN_TRACKER_MAX_SEEDERS: "${LIBRARY_PIN_TRACKER_MAX_SEEDERS:-}"
@@ -61,6 +84,7 @@ services:
     volumes:
       - library_pin_data:/data
       - ./config:/config:ro
+      - ./watch:/watch
     networks:
       - library_pin_net
 

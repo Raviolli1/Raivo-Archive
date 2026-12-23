@@ -184,6 +184,7 @@ pub(crate) async fn pick_export_save_path(
             "md" | "markdown" => ("Export Reading Notes (Markdown)", "Markdown Notes", "md"),
             "json" => ("Export Reading Notes (JSON)", "JSON Notes", "json"),
             "backup" => ("Export Reading State Backup", "Raivo Backup JSON", "json"),
+            "zip" | "seedbox_zip" => ("Export Seedbox Torrent Pack (.zip)", "ZIP Archive", "zip"),
             _ => ("Export EPUB 3.3 Book", "EPUB 3.3 Ebook", "epub"),
         };
         let suggested = if default_name.trim().is_empty() {

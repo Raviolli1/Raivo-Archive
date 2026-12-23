@@ -128,6 +128,7 @@ fn library_pin_once_pins_and_seeds_real_v2_shard_within_disk_budget() {
                 magnet_uri: None,
                 web_seeds: vec![],
                 direct_peers: vec![format!("127.0.0.1:{}", seeder.listen_port())],
+                tracker_seeders: None,
             },
             SwarmCandidate {
                 shard_id: "oversized-shard".into(),
@@ -138,6 +139,7 @@ fn library_pin_once_pins_and_seeds_real_v2_shard_within_disk_budget() {
                 magnet_uri: None,
                 web_seeds: vec![],
                 direct_peers: vec![],
+                tracker_seeders: None,
             },
         ],
     };
@@ -294,6 +296,7 @@ fn library_pin_web_ui_serves_live_dashboard_api_status_and_healthz() {
             magnet_uri: None,
             web_seeds: vec![],
             direct_peers: vec![format!("127.0.0.1:{}", origin.listen_port())],
+            tracker_seeders: None,
         }],
     };
     let catalog_path = tmp.path().join("catalog.json");
@@ -364,4 +367,72 @@ fn library_pin_web_ui_serves_live_dashboard_api_status_and_healthz() {
     let hz: Value = serde_json::from_str(&hz_body).unwrap();
     assert_eq!(hz["ok"], true);
     assert_eq!(hz["seeding"], 1);
+}
+
+#[test]
+fn library_pin_watch_dir_mode_drops_torrent_and_respects_budget_without_transport_flag() {
+    let tmp = tempdir().unwrap();
+    let watch_dir = tmp.path().join("seedbox_watch");
+    let storage_dir = tmp.path().join("pin_storage");
+    let sample_torrent = tmp.path().join("rare_book_pack.torrent");
+    fs::write(&sample_torrent, b"d4:infod4:name9:rare_bookee").unwrap();
+
+    let catalog = PinCatalogFile {
+        schema_version: 1,
+        candidates: vec![
+            SwarmCandidate {
+                shard_id: "rare-book-pack".into(),
+                infohash: "44".repeat(20),
+                size_bytes: 500_000,
+                tier: ShardTier::CoreLibrary,
+                torrent_path: Some(sample_torrent),
+                magnet_uri: None,
+                web_seeds: vec![],
+                direct_peers: vec![],
+                tracker_seeders: Some(1),
+            },
+            SwarmCandidate {
+                shard_id: "too-big-pack".into(),
+                infohash: "55".repeat(20),
+                size_bytes: 50_000_000,
+                tier: ShardTier::CommunityShard,
+                torrent_path: None,
+                magnet_uri: None,
+                web_seeds: vec![],
+                direct_peers: vec![],
+                tracker_seeders: Some(0),
+            },
+        ],
+    };
+    let catalog_path = tmp.path().join("watch_catalog.json");
+    fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).unwrap()).unwrap();
+
+    // Note: intentionally omits `--transport` to verify external watch-dir mode does not fail on I2P!
+    let (ok, stdout, stderr) = run_cli(&[
+        "--disk-budget",
+        "2MB",
+        "--watch-dir",
+        watch_dir.to_str().unwrap(),
+        "--catalog",
+        catalog_path.to_str().unwrap(),
+        "--storage-dir",
+        storage_dir.to_str().unwrap(),
+        "--once",
+    ]);
+    assert!(ok, "watch-dir --once failed:\nstdout={stdout}\nstderr={stderr}");
+
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["transport"], "watch-dir");
+    assert_eq!(report["listen_port"], 0);
+    assert_eq!(report["active_pins"].as_array().unwrap().len(), 1);
+    assert_eq!(report["active_pins"][0]["shard_id"], "rare-book-pack");
+
+    let dropped_files: Vec<_> = fs::read_dir(&watch_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("torrent"))
+        .collect();
+    assert_eq!(dropped_files.len(), 1);
+    assert_eq!(fs::read(&dropped_files[0]).unwrap(), b"d4:infod4:name9:rare_bookee");
 }

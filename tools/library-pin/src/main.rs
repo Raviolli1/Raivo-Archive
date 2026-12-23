@@ -16,8 +16,10 @@ use clap::{Parser, ValueEnum};
 use manifest::{parse_human_size_bytes, SwarmTrackerFilter, BEP44_DEFAULT_SALT};
 use pin_daemon::{
     load_candidates_from_path, parse_byte_budget, parse_curator_specs, BalancerConfig,
-    CuratorCatalogResolver, KillSwitchSupervisor, PinDaemon, PinDaemonConfig, PinDaemonError,
-    PrivacyTransport, SwarmCandidate, SwarmTrackerCatalogResolver,
+    CuratorCatalogResolver, KillSwitchSupervisor, PinBackendConfig, PinDaemon, PinDaemonConfig,
+    PinDaemonError, PrivacyHealthStatus, PrivacyTransport, QbittorrentBackendConfig,
+    QbittorrentDriver, SwarmCandidate, SwarmTrackerCatalogResolver, WatchDirDriver,
+    DEFAULT_QBIT_TAG,
 };
 use tracing::{error, info, warn};
 use web_ui::{DashboardSnapshot, SharedDashboardState, WebUiServer};
@@ -30,7 +32,7 @@ enum TransportMode {
     Socks5,
     /// Exclusive WireGuard / VPN network interface binding with OS-level kill-switch.
     Wireguard,
-    /// Explicit clearnet / loopback mode (institutional mirrors or local testing only).
+    /// Explicit clearnet / loopback mode (rented VPS/seedbox or institutional mirrors).
     Clearnet,
 }
 
@@ -38,16 +40,18 @@ enum TransportMode {
 #[command(
     name = "library-pin",
     version,
-    about = "Library@Home headless auto-pinning daemon with BEP 33 rarity balancing, zero-file curator resolution, swarm tracker feeds, and fail-closed privacy transports"
+    about = "Library@Home headless auto-pinning daemon with BEP 33 rarity balancing, zero-file curator resolution, swarm tracker feeds, external seedbox backends (--qbittorrent-url / --watch-dir), and fail-closed privacy transports"
 )]
 struct Cli {
     /// Maximum disk space budget allocated to auto-pinned shards (e.g. `500GB`, `2TB`, `256MiB`).
     #[arg(long, default_value = "500GB", env = "LIBRARY_PIN_DISK_BUDGET")]
     disk_budget: String,
 
-    /// Privacy seeding transport mode (defaults to fail-closed I2P SAM v3).
-    #[arg(long, value_enum, default_value_t = TransportMode::I2p, env = "LIBRARY_PIN_TRANSPORT")]
-    transport: TransportMode,
+    /// Privacy seeding transport mode. Defaults to fail-closed `i2p` for the embedded libtorrent
+    /// engine, or `clearnet` (for manifest/tracker HTTP fetches) when driving an external
+    /// `--qbittorrent-url` / `--watch-dir` seedbox client.
+    #[arg(long, value_enum, env = "LIBRARY_PIN_TRANSPORT")]
+    transport: Option<TransportMode>,
 
     /// I2P SAM v3.1 bridge address (`host:port`) when `--transport i2p`.
     #[arg(long, default_value = "127.0.0.1:7656", env = "LIBRARY_PIN_I2P_SAM")]
@@ -78,6 +82,47 @@ struct Cli {
     /// Persistent storage directory for pinned shards and atomic `pin_state.json`.
     #[arg(long, default_value = "./library_pin_data", env = "LIBRARY_PIN_STORAGE_DIR")]
     storage_dir: PathBuf,
+
+    /// External backend: drop `.torrent` / `.magnet` files into an existing client's watch
+    /// directory (rTorrent, Flood, Deluge, Transmission, qBittorrent) instead of running a
+    /// duplicate embedded `libtorrent` instance.
+    #[arg(long, value_name = "DIR", env = "LIBRARY_PIN_WATCH_DIR")]
+    watch_dir: Option<PathBuf>,
+
+    /// External backend: drive an existing qBittorrent WebUI API v2 instance directly
+    /// (e.g. `https://seedbox.example.com/qbittorrent`) instead of running a duplicate
+    /// embedded `libtorrent` instance.
+    #[arg(long, value_name = "URL", env = "LIBRARY_PIN_QBITTORRENT_URL")]
+    qbittorrent_url: Option<String>,
+
+    /// Optional username for `--qbittorrent-url`.
+    #[arg(long, env = "LIBRARY_PIN_QBITTORRENT_USER")]
+    qbittorrent_user: Option<String>,
+
+    /// Optional password for `--qbittorrent-url`.
+    #[arg(long, env = "LIBRARY_PIN_QBITTORRENT_PASS")]
+    qbittorrent_pass: Option<String>,
+
+    /// Tag applied to managed torrents pushed via `--qbittorrent-url`.
+    #[arg(long, default_value = DEFAULT_QBIT_TAG, env = "LIBRARY_PIN_QBITTORRENT_TAG")]
+    qbittorrent_tag: String,
+
+    /// Optional category applied to torrents pushed via `--qbittorrent-url`.
+    #[arg(long, env = "LIBRARY_PIN_QBITTORRENT_CATEGORY")]
+    qbittorrent_category: Option<String>,
+
+    /// Optional remote save path applied to torrents pushed via `--qbittorrent-url`.
+    #[arg(long, env = "LIBRARY_PIN_QBITTORRENT_SAVE_PATH")]
+    qbittorrent_save_path: Option<String>,
+
+    /// Add torrents paused/stopped when pushing via `--qbittorrent-url`.
+    #[arg(long, env = "LIBRARY_PIN_QBITTORRENT_PAUSED")]
+    qbittorrent_paused: bool,
+
+    /// Keep payload files on disk when evicting surplus torrents via `--qbittorrent-url`
+    /// (by default surplus evictions delete files so seedbox disk budget is reclaimed).
+    #[arg(long, env = "LIBRARY_PIN_QBITTORRENT_KEEP_FILES")]
+    qbittorrent_keep_files_on_evict: bool,
 
     /// Optional path to a `.torrent` directory, `PinCatalogFile` JSON, or `SignedRootManifest` JSON.
     #[arg(long, env = "LIBRARY_PIN_CATALOG")]
@@ -165,7 +210,7 @@ struct Cli {
     #[arg(long, default_value_t = 5)]
     probe_timeout_secs: u64,
 
-    /// Run strict privacy transport pre-flight check only and exit with JSON report.
+    /// Run strict privacy transport / external backend pre-flight check only and exit with JSON report.
     #[arg(long)]
     probe_only: bool,
 
@@ -193,8 +238,75 @@ fn parse_host_port(spec: &str, flag: &str) -> Result<(String, u16)> {
     Ok((host.to_owned(), port))
 }
 
-fn build_transport(cli: &Cli) -> Result<PrivacyTransport> {
-    match cli.transport {
+fn build_backend(cli: &Cli, http_proxy: Option<String>) -> Result<PinBackendConfig> {
+    let watch_dir = cli
+        .watch_dir
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .cloned();
+    let qbit_url = cli
+        .qbittorrent_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if watch_dir.is_some() && qbit_url.is_some() {
+        bail!("choose either --watch-dir or --qbittorrent-url (not both at once)");
+    }
+
+    if let Some(dir) = watch_dir {
+        return Ok(PinBackendConfig::WatchDir { watch_dir: dir });
+    }
+
+    if let Some(url) = qbit_url {
+        let username = cli
+            .qbittorrent_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let password = cli
+            .qbittorrent_pass
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let category = cli
+            .qbittorrent_category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let save_path = cli
+            .qbittorrent_save_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        return Ok(PinBackendConfig::Qbittorrent(QbittorrentBackendConfig {
+            url,
+            username,
+            password,
+            tag: cli.qbittorrent_tag.clone(),
+            category,
+            save_path,
+            paused: cli.qbittorrent_paused,
+            delete_files_on_evict: !cli.qbittorrent_keep_files_on_evict,
+            http_proxy,
+            timeout: Duration::from_secs(cli.probe_timeout_secs.max(10)),
+        }));
+    }
+
+    Ok(PinBackendConfig::EmbeddedLibtorrent)
+}
+
+fn build_transport(cli: &Cli, is_external_backend: bool) -> Result<PrivacyTransport> {
+    let mode = cli.transport.unwrap_or(if is_external_backend {
+        TransportMode::Clearnet
+    } else {
+        TransportMode::I2p
+    });
+    match mode {
         TransportMode::I2p => {
             let (sam_host, sam_port) = parse_host_port(&cli.i2p_sam, "--i2p-sam")?;
             Ok(PrivacyTransport::I2pSam {
@@ -246,7 +358,7 @@ fn build_transport(cli: &Cli) -> Result<PrivacyTransport> {
             };
             Ok(PrivacyTransport::Clearnet {
                 listen_interfaces: listen,
-                enable_dht: true,
+                enable_dht: !is_external_backend,
                 dht_loopback_mode: cli.dht_loopback,
             })
         }
@@ -271,7 +383,7 @@ fn collect_cycle_candidates(
     }
 
     if let Some(resolver) = curator_resolver {
-        let summary = resolver.resolve_candidates(daemon.session())?;
+        let summary = resolver.resolve_candidates_optional_session(daemon.session())?;
         for fail in &summary.failures {
             warn!(detail = %fail, "curator resolution warning");
         }
@@ -308,12 +420,61 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let budget_bytes = parse_byte_budget(&cli.disk_budget)?;
-    let transport = build_transport(&cli)?;
     let probe_timeout = Duration::from_secs(cli.probe_timeout_secs);
 
+    let manifest_proxy = cli
+        .manifest_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let has_external_backend = cli
+        .watch_dir
+        .as_ref()
+        .is_some_and(|p| !p.as_os_str().is_empty())
+        || cli
+            .qbittorrent_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+    let transport = build_transport(&cli, has_external_backend)?;
+    let effective_pack_proxy = match &transport {
+        PrivacyTransport::Socks5 { host, port, .. } => Some(format!("{host}:{port}")),
+        _ => manifest_proxy.clone(),
+    };
+    let backend = build_backend(&cli, effective_pack_proxy.clone())?;
+
     if cli.probe_only {
-        let supervisor = KillSwitchSupervisor::new(transport, probe_timeout, true);
-        let status = supervisor.preflight_check()?;
+        let status = match backend {
+            PinBackendConfig::EmbeddedLibtorrent => {
+                let supervisor = KillSwitchSupervisor::new(transport, probe_timeout, true);
+                supervisor.preflight_check()?
+            }
+            PinBackendConfig::WatchDir { watch_dir } => {
+                let driver = WatchDirDriver::new(watch_dir)?;
+                PrivacyHealthStatus {
+                    transport: "watch-dir".to_owned(),
+                    healthy: true,
+                    detail: format!("Watch directory writable: {}", driver.watch_dir().display()),
+                }
+            }
+            PinBackendConfig::Qbittorrent(qcfg) => {
+                let mut driver = QbittorrentDriver::connect(qcfg)?;
+                let count = driver.list_torrents(true)?.len();
+                PrivacyHealthStatus {
+                    transport: "qbittorrent".to_owned(),
+                    healthy: true,
+                    detail: format!(
+                        "Connected to qBittorrent {} at {} (tag: {}; {} total torrents)",
+                        driver.client_version(),
+                        driver.base_url(),
+                        driver.tag(),
+                        count
+                    ),
+                }
+            }
+        };
         let out = serde_json::json!({
             "disk_budget_bytes": budget_bytes,
             "privacy_health": status,
@@ -353,23 +514,12 @@ fn main() -> Result<()> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    let manifest_proxy = cli
-        .manifest_proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
 
     if catalog_path.is_none() && raw_curators.is_empty() && raw_trackers.is_empty() {
         bail!(
             "provide --curator <pk:...|raivo://...|pack.json>, --swarm-tracker <url_or_path>, and/or --catalog <path> (unless --probe-only is set)"
         );
     }
-
-    let effective_pack_proxy = match &transport {
-        PrivacyTransport::Socks5 { host, port, .. } => Some(format!("{host}:{port}")),
-        _ => manifest_proxy.clone(),
-    };
 
     let curator_resolver = if !raw_curators.is_empty() {
         let mut specs = Vec::new();
@@ -479,6 +629,7 @@ fn main() -> Result<()> {
     let mut daemon = PinDaemon::start(PinDaemonConfig {
         storage_dir: cli.storage_dir.clone(),
         transport,
+        backend,
         balancer: balancer_cfg,
         download_rate_limit: download_limit,
         upload_rate_limit: upload_limit,
@@ -489,6 +640,7 @@ fn main() -> Result<()> {
     })?;
 
     info!(
+        backend = daemon.backend_name(),
         transport = %daemon.startup_health().transport,
         detail = %daemon.startup_health().detail,
         budget_bytes,
@@ -513,8 +665,8 @@ fn main() -> Result<()> {
         if candidates.is_empty() {
             bail!("configured --curator / --swarm-tracker / --catalog sources yielded zero shard candidates");
         }
-        let scraper = daemon.live_bep33_scraper();
-        let mut report = daemon.run_rebalance_cycle(&candidates, &scraper)?;
+        let scraper = daemon.create_scraper(&candidates);
+        let mut report = daemon.run_rebalance_cycle(&candidates, scraper.as_ref())?;
         if let Some(wait_secs) = cli.wait_for_seed_secs {
             let _ = daemon.wait_for_active_pins_seeding(Duration::from_secs(wait_secs))?;
             report.active_pins = daemon.state().pinned.clone();
@@ -552,8 +704,8 @@ fn main() -> Result<()> {
             &daemon,
         ) {
             Ok(candidates) if !candidates.is_empty() => {
-                let scraper = daemon.live_bep33_scraper();
-                match daemon.run_rebalance_cycle(&candidates, &scraper) {
+                let scraper = daemon.create_scraper(&candidates);
+                match daemon.run_rebalance_cycle(&candidates, scraper.as_ref()) {
                     Ok(rep) => {
                         info!(
                             pinned = rep.active_pins.len(),
@@ -571,7 +723,7 @@ fn main() -> Result<()> {
                     }
                     Err(err) => {
                         let kill_tripped = matches!(err, PinDaemonError::KillSwitchTripped(_));
-                        error!(%err, "rebalance cycle halted (kill-switch or transport error)");
+                        error!(%err, "rebalance cycle halted (kill-switch or backend error)");
                         if let Some(ref state) = dashboard_state {
                             if let Ok(mut guard) = state.write() {
                                 guard.record_cycle_error(&err.to_string(), kill_tripped);

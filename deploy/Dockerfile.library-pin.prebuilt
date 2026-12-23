@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+# Runtime-only container packaging a prebuilt native `library-pin` binary for
+# multi-arch GHCR releases (`linux/amd64` and `linux/arm64`) without QEMU emulation.
+
+FROM ubuntu:24.04 AS runtime
+
+LABEL org.opencontainers.image.title="Raivo Archive library-pin" \
+      org.opencontainers.image.description="Library@Home headless auto-pinning daemon with BEP 33 rarity balancing, read-only :8787 status Web UI, and qBittorrent/watch-dir seedbox backends" \
+      org.opencontainers.image.source="https://github.com/Raviolli1/Raivo-Archive" \
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libssl3t64 \
+    libtorrent-rasterbar2.0t64 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 library \
+    && mkdir -p /data /config /watch \
+    && chown -R library:library /data /config /watch
+
+COPY library-pin /usr/local/bin/library-pin
+RUN chmod 0755 /usr/local/bin/library-pin
+
+USER library
+WORKDIR /data
+VOLUME ["/data", "/config", "/watch"]
+EXPOSE 6881/tcp 6881/udp 8787/tcp
+
+ENV LIBRARY_PIN_STORAGE_DIR="/data"
+ENTRYPOINT ["/usr/local/bin/library-pin"]

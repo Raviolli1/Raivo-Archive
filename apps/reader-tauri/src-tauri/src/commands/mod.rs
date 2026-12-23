@@ -1,5 +1,6 @@
 pub(crate) mod catalog;
 pub(crate) mod library;
+pub(crate) mod seedbox;
 pub(crate) mod sources;
 pub(crate) mod sync_system;
 

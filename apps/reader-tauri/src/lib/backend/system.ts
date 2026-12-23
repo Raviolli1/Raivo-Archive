@@ -225,7 +225,7 @@ export async function pickCodecFile(): Promise<string | null> {
 
 export async function pickExportSavePath(
   defaultName: string,
-  format: 'epub' | 'html' | 'rbk' | 'md' | 'json' | 'backup'
+  format: 'epub' | 'html' | 'rbk' | 'md' | 'json' | 'backup' | 'zip'
 ): Promise<string | null> {
   if (isTauriRuntime()) {
     return invoke<string | null>('pick_export_save_path', { defaultName, format });
@@ -280,7 +280,7 @@ export async function exportReadingStateBackup(
   const payload = {
     schema_version: 1,
     exported_at: Math.floor(Date.now() / 1000),
-    app_version: '0.15.3',
+    app_version: '0.16.0',
     device_label: deviceLabel?.trim() || null,
     reading_progress,
     annotations,

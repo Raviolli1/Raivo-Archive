@@ -10,6 +10,7 @@
 mod downloads;
 mod library;
 mod search;
+mod seedbox;
 mod sources;
 mod sync;
 #[cfg(test)]
@@ -381,6 +382,7 @@ pub struct ReaderEngine {
     nostr_relays_path: PathBuf,
     nostr_identity_path: PathBuf,
     watermarks_path: PathBuf,
+    seedbox_config_path: PathBuf,
     settings: Mutex<ReaderSettings>,
     session: Mutex<Arc<LibtorrentSession>>,
     cache: Mutex<RollingCacheManager>,
@@ -388,6 +390,7 @@ pub struct ReaderEngine {
     subscriptions: Mutex<CuratorSubscriptionStore>,
     opds_catalogs: Mutex<OpdsCatalogStore>,
     nostr_relays: Mutex<NostrRelayStore>,
+    seedbox_config: Mutex<crate::seedbox::SeedboxConfig>,
     shard_cache: Mutex<HashMap<String, CachedCuratorSearcher>>,
     wifi_sync: Mutex<Option<WifiSyncServer>>,
     downloads: Arc<Mutex<HashMap<String, DownloadJob>>>,
@@ -407,6 +410,7 @@ impl ReaderEngine {
         let nostr_identity_path = data_dir.join("nostr_identity.json");
         let watermarks_path = data_dir.join("watermarks.json");
         let annotations_path = data_dir.join("annotations.json");
+        let seedbox_config_path = data_dir.join("seedbox_config.json");
 
         let fallback = if loopback_mode {
             ReaderSettings::loopback_defaults()
@@ -429,6 +433,7 @@ impl ReaderEngine {
         let subscriptions = CuratorSubscriptionStore::load_or_default(&subs_path)?;
         let opds_catalogs = OpdsCatalogStore::load_or_default(&opds_path)?;
         let nostr_relays = NostrRelayStore::load_or_default(&nostr_relays_path)?;
+        let seedbox_config = crate::seedbox::SeedboxConfig::load_or_default(&seedbox_config_path)?;
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
@@ -438,6 +443,7 @@ impl ReaderEngine {
             nostr_relays_path,
             nostr_identity_path,
             watermarks_path,
+            seedbox_config_path,
             settings: Mutex::new(settings),
             session: Mutex::new(session),
             cache: Mutex::new(cache),
@@ -445,6 +451,7 @@ impl ReaderEngine {
             subscriptions: Mutex::new(subscriptions),
             opds_catalogs: Mutex::new(opds_catalogs),
             nostr_relays: Mutex::new(nostr_relays),
+            seedbox_config: Mutex::new(seedbox_config),
             shard_cache: Mutex::new(HashMap::new()),
             wifi_sync: Mutex::new(None),
             downloads: Arc::new(Mutex::new(HashMap::new())),

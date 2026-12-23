@@ -19,6 +19,9 @@ use crate::balancer::{
 };
 use crate::bep33::{LibtorrentBep33Scraper, SwarmScrapeEstimate, SwarmScraper};
 use crate::error::PinDaemonError;
+use crate::external::{
+    effective_magnet_uri, ExternalHintScraper, PinBackendConfig, QbittorrentDriver, WatchDirDriver,
+};
 use crate::privacy::{KillSwitchDecision, KillSwitchSupervisor, PrivacyHealthStatus, PrivacyTransport};
 
 /// On-disk JSON catalog listing shards eligible for volunteer auto-pinning.
@@ -72,6 +75,7 @@ pub fn load_candidates_from_path(path: &Path) -> Result<Vec<SwarmCandidate>, Pin
                     magnet_uri: None,
                     web_seeds: vec![],
                     direct_peers: vec![],
+                    tracker_seeders: None,
                 });
             }
         }
@@ -112,6 +116,7 @@ pub fn candidates_from_signed_manifest(
         magnet_uri: Some(format!("magnet:?xt=urn:btmh:1220{base_hex}")),
         web_seeds: vec![],
         direct_peers: vec![],
+        tracker_seeders: None,
     });
     for delta in &root.payload.delta_segments {
         let dh = hex::encode(normalize_bt2_hash(&delta.bt2_infohash)?);
@@ -124,6 +129,7 @@ pub fn candidates_from_signed_manifest(
             magnet_uri: Some(format!("magnet:?xt=urn:btmh:1220{dh}")),
             web_seeds: vec![],
             direct_peers: vec![],
+            tracker_seeders: None,
         });
     }
     if let Some(ref offline) = root.payload.offline_sqlite_bt2 {
@@ -137,6 +143,7 @@ pub fn candidates_from_signed_manifest(
             magnet_uri: Some(format!("magnet:?xt=urn:btmh:1220{oh}")),
             web_seeds: vec![],
             direct_peers: vec![],
+            tracker_seeders: None,
         });
     }
     Ok(out)
@@ -164,6 +171,10 @@ pub struct PinnedShardRecord {
     pub torrent_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnet_uri: Option<String>,
+    /// File path dropped inside `--watch-dir` (tracked so surplus eviction deletes only
+    /// files written by `library-pin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_file_path: Option<PathBuf>,
     pub pinned_at: u64,
     pub last_estimated_seeds: f64,
     pub bytes_downloaded: u64,
@@ -235,6 +246,7 @@ impl PinStateStore {
 pub struct PinDaemonConfig {
     pub storage_dir: PathBuf,
     pub transport: PrivacyTransport,
+    pub backend: PinBackendConfig,
     pub balancer: BalancerConfig,
     pub download_rate_limit: i32,
     pub upload_rate_limit: i32,
@@ -281,24 +293,33 @@ pub struct RebalanceCycleReport {
     pub total_uploaded_bytes: u64,
 }
 
-/// Running headless `Library@Home` daemon managing a privacy-hardened `libtorrent-rasterbar`
-/// session, `BEP 33` rarity scraping, weighted selection, and disk-budget enforcement.
+enum ActiveBackend {
+    Embedded {
+        session: Arc<LibtorrentSession>,
+        /// Lowercase infohash -> active `libtorrent` handle ID.
+        active_handles: HashMap<String, i64>,
+    },
+    WatchDir(WatchDirDriver),
+    Qbittorrent(Box<QbittorrentDriver>),
+}
+
+/// Running headless `Library@Home` daemon managing either a privacy-hardened embedded
+/// `libtorrent-rasterbar` session, an external `--watch-dir`, or an external `--qbittorrent-url`
+/// seedbox client, alongside rarity balancing and disk-budget enforcement.
 pub struct PinDaemon {
     storage_dir: PathBuf,
     state_path: PathBuf,
     supervisor: KillSwitchSupervisor,
     balancer: WeightedRarityBalancer,
-    session: Arc<LibtorrentSession>,
+    backend: ActiveBackend,
     dht_bootstrap_nodes: Vec<String>,
     scrape_timeout: Duration,
     state: PinStateStore,
-    /// Lowercase infohash -> active `libtorrent` handle ID.
-    active_handles: HashMap<String, i64>,
     startup_health: PrivacyHealthStatus,
 }
 
 impl PinDaemon {
-    /// Verifies privacy transport pre-flight (fail-closed!), starts `libtorrent-rasterbar`,
+    /// Verifies backend/transport pre-flight (fail-closed!), initializes the configured backend,
     /// and restores any previously pinned shards from `pin_state.json`.
     pub fn start(cfg: PinDaemonConfig) -> Result<Self, PinDaemonError> {
         let balancer = WeightedRarityBalancer::new(cfg.balancer)?;
@@ -308,40 +329,84 @@ impl PinDaemon {
             cfg.auto_resume_on_recovery,
         );
 
-        let bootstrap_csv = cfg.dht_bootstrap_nodes.join(",");
-        let (startup_health, session_cfg) = supervisor.build_verified_session_config(
-            cfg.download_rate_limit,
-            cfg.upload_rate_limit,
-            &bootstrap_csv,
-        )?;
-
-        fs::create_dir_all(cfg.storage_dir.join("shards"))?;
+        fs::create_dir_all(&cfg.storage_dir)?;
         let state_path = cfg.storage_dir.join("pin_state.json");
         let state = PinStateStore::load_or_default(&state_path)?;
 
-        let session = Arc::new(LibtorrentSession::new(&session_cfg)?);
-        for node in &cfg.dht_bootstrap_nodes {
-            if let Some((host, port_str)) = node.rsplit_once(':') {
-                if let Ok(port) = port_str.parse::<u16>() {
-                    let _ = session.add_dht_node(host, port);
+        let (startup_health, backend) = match cfg.backend {
+            PinBackendConfig::EmbeddedLibtorrent => {
+                let bootstrap_csv = cfg.dht_bootstrap_nodes.join(",");
+                let (health, session_cfg) = supervisor.build_verified_session_config(
+                    cfg.download_rate_limit,
+                    cfg.upload_rate_limit,
+                    &bootstrap_csv,
+                )?;
+                fs::create_dir_all(cfg.storage_dir.join("shards"))?;
+                let session = Arc::new(LibtorrentSession::new(&session_cfg)?);
+                for node in &cfg.dht_bootstrap_nodes {
+                    if let Some((host, port_str)) = node.rsplit_once(':') {
+                        if let Ok(port) = port_str.parse::<u16>() {
+                            let _ = session.add_dht_node(host, port);
+                        }
+                    }
                 }
+                (
+                    health,
+                    ActiveBackend::Embedded {
+                        session,
+                        active_handles: HashMap::new(),
+                    },
+                )
             }
-        }
+            PinBackendConfig::WatchDir { watch_dir } => {
+                let driver = WatchDirDriver::new(watch_dir)?;
+                let detail = format!(
+                    "External watch-dir ready at {} (no duplicate libtorrent engine)",
+                    driver.watch_dir().display()
+                );
+                let health = PrivacyHealthStatus {
+                    transport: "watch-dir".to_owned(),
+                    healthy: true,
+                    detail,
+                };
+                (health, ActiveBackend::WatchDir(driver))
+            }
+            PinBackendConfig::Qbittorrent(qcfg) => {
+                let mut driver = QbittorrentDriver::connect(qcfg)?;
+                let _ = driver.list_torrents(true)?;
+                let detail = format!(
+                    "Connected to qBittorrent {} at {} (tag: {}; no duplicate libtorrent engine)",
+                    driver.client_version(),
+                    driver.base_url(),
+                    driver.tag()
+                );
+                let health = PrivacyHealthStatus {
+                    transport: "qbittorrent".to_owned(),
+                    healthy: true,
+                    detail,
+                };
+                (health, ActiveBackend::Qbittorrent(Box::new(driver)))
+            }
+        };
 
         let mut daemon = Self {
             storage_dir: cfg.storage_dir,
             state_path,
             supervisor,
             balancer,
-            session,
+            backend,
             dht_bootstrap_nodes: cfg.dht_bootstrap_nodes,
             scrape_timeout: cfg.scrape_timeout,
             state,
-            active_handles: HashMap::new(),
             startup_health,
         };
 
-        daemon.restore_persisted_pins()?;
+        if matches!(daemon.backend, ActiveBackend::Embedded { .. }) {
+            daemon.restore_persisted_pins()?;
+        } else if matches!(daemon.backend, ActiveBackend::Qbittorrent(_)) {
+            daemon.sync_qbit_state(false);
+        }
+
         Ok(daemon)
     }
 
@@ -349,12 +414,26 @@ impl PinDaemon {
         &self.startup_health
     }
 
-    pub fn session(&self) -> &Arc<LibtorrentSession> {
-        &self.session
+    pub fn session(&self) -> Option<&Arc<LibtorrentSession>> {
+        match &self.backend {
+            ActiveBackend::Embedded { session, .. } => Some(session),
+            ActiveBackend::WatchDir(_) | ActiveBackend::Qbittorrent(_) => None,
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            ActiveBackend::Embedded { .. } => "libtorrent",
+            ActiveBackend::WatchDir(_) => "watch-dir",
+            ActiveBackend::Qbittorrent(_) => "qbittorrent",
+        }
     }
 
     pub fn listen_port(&self) -> u16 {
-        self.session.listen_port()
+        match &self.backend {
+            ActiveBackend::Embedded { session, .. } => session.listen_port(),
+            ActiveBackend::WatchDir(_) | ActiveBackend::Qbittorrent(_) => 0,
+        }
     }
 
     pub fn state(&self) -> &PinStateStore {
@@ -366,129 +445,252 @@ impl PinDaemon {
     }
 
     pub fn transport_name(&self) -> &'static str {
-        self.supervisor.transport().name()
-    }
-
-    /// Refreshes live `libtorrent-rasterbar` counters for every pinned shard without touching disk
-    /// and returns structured per-shard telemetry for status dashboards / APIs.
-    pub fn live_shard_statuses(&mut self) -> Vec<LiveShardStatus> {
-        let mut out = Vec::with_capacity(self.state.pinned.len());
-        for rec in &mut self.state.pinned {
-            let live = self
-                .active_handles
-                .get(&rec.infohash.to_ascii_lowercase())
-                .and_then(|&hid| self.session.status(hid).ok());
-
-            let (
-                download_rate_bps,
-                upload_rate_bps,
-                progress_pct,
-                num_peers,
-                num_seeds,
-                is_paused,
-                error_message,
-            ) = if let Some(st) = live {
-                rec.bytes_downloaded = st.total_payload_download;
-                rec.bytes_uploaded = st.total_payload_upload;
-                rec.is_seeding = st.is_seeding;
-                if st.total_size > 0 && rec.size_bytes == 0 {
-                    rec.size_bytes = st.total_size;
-                }
-                let progress = if st.is_seeding || st.is_finished {
-                    100.0
-                } else if st.total_wanted > 0 {
-                    ((st.total_wanted_done as f64 / st.total_wanted as f64) * 100.0)
-                        .clamp(0.0, 100.0)
-                } else if rec.size_bytes > 0 {
-                    ((rec.bytes_downloaded as f64 / rec.size_bytes as f64) * 100.0)
-                        .clamp(0.0, 100.0)
-                } else {
-                    0.0
-                };
-                (
-                    st.download_payload_rate.max(0),
-                    st.upload_payload_rate.max(0),
-                    progress,
-                    st.num_peers.max(0),
-                    st.num_seeds.max(0),
-                    st.is_paused,
-                    st.error_message,
-                )
-            } else {
-                let progress = if rec.is_seeding {
-                    100.0
-                } else if rec.size_bytes > 0 {
-                    ((rec.bytes_downloaded as f64 / rec.size_bytes as f64) * 100.0)
-                        .clamp(0.0, 100.0)
-                } else {
-                    0.0
-                };
-                (0, 0, progress, 0, 0, false, String::new())
-            };
-
-            let ratio_denom = if rec.bytes_downloaded > 0 {
-                rec.bytes_downloaded
-            } else if rec.is_seeding && rec.size_bytes > 0 {
-                rec.size_bytes
-            } else {
-                0
-            };
-            let upload_ratio = if ratio_denom > 0 {
-                rec.bytes_uploaded as f64 / ratio_denom as f64
-            } else {
-                0.0
-            };
-
-            out.push(LiveShardStatus {
-                shard_id: rec.shard_id.clone(),
-                infohash: rec.infohash.clone(),
-                tier: rec.tier,
-                size_bytes: rec.size_bytes,
-                pinned_at: rec.pinned_at,
-                last_estimated_seeds: rec.last_estimated_seeds,
-                bytes_downloaded: rec.bytes_downloaded,
-                bytes_uploaded: rec.bytes_uploaded,
-                upload_ratio,
-                download_rate_bps,
-                upload_rate_bps,
-                progress_pct,
-                num_peers,
-                num_seeds,
-                is_seeding: rec.is_seeding,
-                is_paused,
-                error_message,
-            });
+        match &self.backend {
+            ActiveBackend::Embedded { .. } => self.supervisor.transport().name(),
+            ActiveBackend::WatchDir(_) => "watch-dir",
+            ActiveBackend::Qbittorrent(_) => "qbittorrent",
         }
-        out
     }
 
-    /// Creates a live [`LibtorrentBep33Scraper`] wired to this daemon's session and DHT bootstrap nodes.
+    /// Refreshes live per-shard counters from the active backend (`libtorrent-rasterbar`,
+    /// `--qbittorrent-url`, or `--watch-dir`) without touching disk and returns structured
+    /// telemetry for status dashboards / APIs.
+    pub fn live_shard_statuses(&mut self) -> Vec<LiveShardStatus> {
+        match &mut self.backend {
+            ActiveBackend::Embedded {
+                session,
+                active_handles,
+            } => {
+                let mut out = Vec::with_capacity(self.state.pinned.len());
+                for rec in &mut self.state.pinned {
+                    let live = active_handles
+                        .get(&rec.infohash.to_ascii_lowercase())
+                        .and_then(|&hid| session.status(hid).ok());
+
+                    let (
+                        download_rate_bps,
+                        upload_rate_bps,
+                        progress_pct,
+                        num_peers,
+                        num_seeds,
+                        is_paused,
+                        error_message,
+                    ) = if let Some(st) = live {
+                        rec.bytes_downloaded = st.total_payload_download;
+                        rec.bytes_uploaded = st.total_payload_upload;
+                        rec.is_seeding = st.is_seeding;
+                        if st.total_size > 0 && rec.size_bytes == 0 {
+                            rec.size_bytes = st.total_size;
+                        }
+                        let progress = if st.is_seeding || st.is_finished {
+                            100.0
+                        } else if st.total_wanted > 0 {
+                            ((st.total_wanted_done as f64 / st.total_wanted as f64) * 100.0)
+                                .clamp(0.0, 100.0)
+                        } else if rec.size_bytes > 0 {
+                            ((rec.bytes_downloaded as f64 / rec.size_bytes as f64) * 100.0)
+                                .clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        (
+                            st.download_payload_rate.max(0),
+                            st.upload_payload_rate.max(0),
+                            progress,
+                            st.num_peers.max(0),
+                            st.num_seeds.max(0),
+                            st.is_paused,
+                            st.error_message,
+                        )
+                    } else {
+                        let progress = if rec.is_seeding {
+                            100.0
+                        } else if rec.size_bytes > 0 {
+                            ((rec.bytes_downloaded as f64 / rec.size_bytes as f64) * 100.0)
+                                .clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        (0, 0, progress, 0, 0, false, String::new())
+                    };
+
+                    out.push(build_live_shard_status(
+                        rec,
+                        download_rate_bps,
+                        upload_rate_bps,
+                        progress_pct,
+                        num_peers,
+                        num_seeds,
+                        is_paused,
+                        error_message,
+                    ));
+                }
+                out
+            }
+            ActiveBackend::WatchDir(_) => self
+                .state
+                .pinned
+                .iter()
+                .map(|rec| {
+                    build_live_shard_status(rec, 0, 0, 100.0, 0, 0, false, String::new())
+                })
+                .collect(),
+            ActiveBackend::Qbittorrent(driver) => {
+                let torrents = driver
+                    .list_torrents(false)
+                    .map(|slice| slice.to_vec())
+                    .unwrap_or_default();
+                let mut out = Vec::with_capacity(self.state.pinned.len());
+                for rec in &mut self.state.pinned {
+                    let needle = rec.infohash.to_ascii_lowercase();
+                    if let Some(t) = torrents.iter().find(|t| t.matches_infohash(&needle)) {
+                        rec.bytes_downloaded = t.downloaded_bytes;
+                        rec.bytes_uploaded = t.uploaded_bytes;
+                        rec.is_seeding = t.is_seeding;
+                        if t.size_bytes > 0 {
+                            rec.size_bytes = t.size_bytes;
+                        }
+                        out.push(build_live_shard_status(
+                            rec,
+                            t.download_rate_bps,
+                            t.upload_rate_bps,
+                            t.progress_pct,
+                            t.num_peers,
+                            t.num_seeds,
+                            t.is_paused,
+                            String::new(),
+                        ));
+                    } else {
+                        let progress = if rec.is_seeding { 100.0 } else { 0.0 };
+                        out.push(build_live_shard_status(
+                            rec,
+                            0,
+                            0,
+                            progress,
+                            0,
+                            0,
+                            false,
+                            String::new(),
+                        ));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Creates a live [`LibtorrentBep33Scraper`] wired to this daemon's embedded session.
+    ///
+    /// Panics if called on an external backend (`--watch-dir` / `--qbittorrent-url`);
+    /// prefer [`PinDaemon::create_scraper`] which works across all backends.
     pub fn live_bep33_scraper(&self) -> LibtorrentBep33Scraper {
-        LibtorrentBep33Scraper::new(
-            Arc::clone(&self.session),
-            self.dht_bootstrap_nodes.clone(),
-            self.scrape_timeout,
-        )
+        match &self.backend {
+            ActiveBackend::Embedded { session, .. } => LibtorrentBep33Scraper::new(
+                Arc::clone(session),
+                self.dht_bootstrap_nodes.clone(),
+                self.scrape_timeout,
+            ),
+            ActiveBackend::WatchDir(_) | ActiveBackend::Qbittorrent(_) => {
+                panic!("live_bep33_scraper requires embedded libtorrent backend; use create_scraper()")
+            }
+        }
     }
 
-    /// Executes one full kill-switch check -> BEP 33 scrape -> weighted rebalance -> pin/evict cycle.
+    /// Creates the appropriate [`SwarmScraper`] for the active backend:
+    /// - Embedded `libtorrent`: live `BEP 33` DHT Bloom-filter scraper.
+    /// - External `--watch-dir` / `--qbittorrent-url`: tracker/seedbox hint scraper (no duplicate DHT).
+    pub fn create_scraper(&mut self, candidates: &[SwarmCandidate]) -> Box<dyn SwarmScraper> {
+        match &mut self.backend {
+            ActiveBackend::Embedded { session, .. } => Box::new(LibtorrentBep33Scraper::new(
+                Arc::clone(session),
+                self.dht_bootstrap_nodes.clone(),
+                self.scrape_timeout,
+            )),
+            ActiveBackend::WatchDir(_) => Box::new(ExternalHintScraper::from_candidates_and_hints(
+                candidates,
+                &HashMap::new(),
+            )),
+            ActiveBackend::Qbittorrent(driver) => {
+                let _ = driver.list_torrents(false);
+                let hints = driver.seed_hints();
+                Box::new(ExternalHintScraper::from_candidates_and_hints(
+                    candidates,
+                    &hints,
+                ))
+            }
+        }
+    }
+
+    /// Executes one full health check -> scrape -> weighted rebalance -> pin/evict cycle.
     pub fn run_rebalance_cycle(
         &mut self,
         candidates: &[SwarmCandidate],
         scraper: &dyn SwarmScraper,
     ) -> Result<RebalanceCycleReport, PinDaemonError> {
-        // 1. Strict live kill-switch verification before ANY swarm activity!
-        let privacy_decision = self.supervisor.enforce_live_health(&self.session);
-        if let KillSwitchDecision::Tripped { reason } = privacy_decision {
-            return Err(PinDaemonError::KillSwitchTripped(reason));
-        }
+        // 1. Strict live backend/privacy verification before ANY swarm activity!
+        let privacy_decision = match &mut self.backend {
+            ActiveBackend::Embedded { session, .. } => {
+                let dec = self.supervisor.enforce_live_health(session);
+                if let KillSwitchDecision::Tripped { reason } = dec {
+                    return Err(PinDaemonError::KillSwitchTripped(reason));
+                }
+                dec
+            }
+            ActiveBackend::WatchDir(driver) => {
+                driver.verify_writable()?;
+                KillSwitchDecision::Healthy {
+                    detail: format!("Watch directory writable: {}", driver.watch_dir().display()),
+                }
+            }
+            ActiveBackend::Qbittorrent(driver) => {
+                let count = driver.list_torrents(true)?.len();
+                KillSwitchDecision::Healthy {
+                    detail: format!(
+                        "qBittorrent {} reachable ({} total torrents on seedbox)",
+                        driver.client_version(),
+                        count
+                    ),
+                }
+            }
+        };
 
-        // 2. Refresh live stats for currently pinned torrents
-        self.refresh_active_stats();
+        // 2. Refresh live stats & deduplicate against existing external torrents
+        let external_unmanaged_hashes = match &self.backend {
+            ActiveBackend::Embedded { .. } => {
+                self.refresh_active_stats();
+                std::collections::HashSet::new()
+            }
+            ActiveBackend::WatchDir(_) => std::collections::HashSet::new(),
+            ActiveBackend::Qbittorrent(_) => {
+                self.sync_qbit_state(true);
+                match &self.backend {
+                    ActiveBackend::Qbittorrent(driver) => {
+                        let pinned_set: std::collections::HashSet<String> = self
+                            .state
+                            .pinned
+                            .iter()
+                            .map(|p| p.infohash.to_ascii_lowercase())
+                            .collect();
+                        driver
+                            .existing_hash_set()
+                            .into_iter()
+                            .filter(|h| !pinned_set.contains(h))
+                            .collect()
+                    }
+                    _ => std::collections::HashSet::new(),
+                }
+            }
+        };
 
-        // 3. Scrape unique infohashes across candidates + currently pinned shards
+        let eligible_candidates: Vec<SwarmCandidate> = candidates
+            .iter()
+            .filter(|c| !external_unmanaged_hashes.contains(&c.infohash.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+
+        // 3. Scrape unique infohashes across eligible candidates + currently pinned shards
         let mut estimates: HashMap<String, SwarmScrapeEstimate> = HashMap::new();
-        for ih in candidates
+        for ih in eligible_candidates
             .iter()
             .map(|c| c.infohash.as_str())
             .chain(self.state.pinned.iter().map(|p| p.infohash.as_str()))
@@ -527,17 +729,40 @@ impl PinDaemon {
 
         // 4. Plan weighted anti-stampede pins & surplus evictions strictly within disk budget
         let snapshots = self.state.snapshots();
-        let plan = self.balancer.plan(candidates, &snapshots, &estimates)?;
+        let plan = self
+            .balancer
+            .plan(&eligible_candidates, &snapshots, &estimates)?;
 
         // 5. Execute evictions FIRST so disk footprint never exceeds budget
         for ev in &plan.evict {
             let key = ev.infohash.to_ascii_lowercase();
-            if let Some(hid) = self.active_handles.remove(&key) {
-                let _ = self.session.remove_torrent(hid, true);
-            }
-            let shard_dir = self.shard_save_dir(&ev.shard_id);
-            if shard_dir.exists() {
-                let _ = fs::remove_dir_all(&shard_dir);
+            let prev_record = self
+                .state
+                .pinned
+                .iter()
+                .find(|p| p.infohash.eq_ignore_ascii_case(&ev.infohash))
+                .cloned();
+            match &mut self.backend {
+                ActiveBackend::Embedded {
+                    session,
+                    active_handles,
+                } => {
+                    if let Some(hid) = active_handles.remove(&key) {
+                        let _ = session.remove_torrent(hid, true);
+                    }
+                    let shard_dir = shard_save_dir_for(&self.storage_dir, &ev.shard_id);
+                    if shard_dir.exists() {
+                        let _ = fs::remove_dir_all(&shard_dir);
+                    }
+                }
+                ActiveBackend::WatchDir(driver) => {
+                    if let Some(ref rec) = prev_record {
+                        driver.remove_dropped(rec);
+                    }
+                }
+                ActiveBackend::Qbittorrent(driver) => {
+                    driver.delete_torrent(&ev.infohash)?;
+                }
             }
             self.state
                 .pinned
@@ -545,8 +770,8 @@ impl PinDaemon {
             info!(shard_id = %ev.shard_id, reason = %ev.reason, "evicted surplus shard");
         }
 
-        // 6. Add newly selected pins to the live `libtorrent-rasterbar` session
-        let cand_map: HashMap<String, &SwarmCandidate> = candidates
+        // 6. Add newly selected pins to the active backend
+        let cand_map: HashMap<String, &SwarmCandidate> = eligible_candidates
             .iter()
             .map(|c| (c.infohash.to_ascii_lowercase(), c))
             .collect();
@@ -555,23 +780,43 @@ impl PinDaemon {
         for decision in &plan.pin {
             let key = decision.infohash.to_ascii_lowercase();
             if let Some(cand) = cand_map.get(&key) {
-                let hid = self.attach_candidate(cand)?;
-                self.active_handles.insert(key, hid);
+                let mut watch_file_path: Option<PathBuf> = None;
+                let mut initial_seeding = false;
+
+                match &mut self.backend {
+                    ActiveBackend::Embedded {
+                        session,
+                        active_handles,
+                    } => {
+                        let hid = attach_candidate_to_session(session, &self.storage_dir, cand)?;
+                        active_handles.insert(key, hid);
+                    }
+                    ActiveBackend::WatchDir(driver) => {
+                        watch_file_path = Some(driver.drop_candidate(cand)?);
+                        initial_seeding = true;
+                    }
+                    ActiveBackend::Qbittorrent(driver) => {
+                        driver.add_candidate(cand)?;
+                    }
+                }
+
                 self.state.pinned.push(PinnedShardRecord {
                     shard_id: cand.shard_id.clone(),
                     infohash: cand.infohash.clone(),
                     size_bytes: cand.size_bytes,
                     tier: cand.tier,
                     torrent_path: cand.torrent_path.clone(),
-                    magnet_uri: cand.magnet_uri.clone(),
+                    magnet_uri: Some(effective_magnet_uri(cand)),
+                    watch_file_path,
                     pinned_at: now,
                     last_estimated_seeds: decision.estimated_seeds,
                     bytes_downloaded: 0,
                     bytes_uploaded: 0,
-                    is_seeding: false,
+                    is_seeding: initial_seeding,
                 });
                 info!(
                     shard_id = %cand.shard_id,
+                    backend = self.backend_name(),
                     estimated_seeds = decision.estimated_seeds,
                     size_bytes = cand.size_bytes,
                     "pinned under-replicated shard"
@@ -579,7 +824,14 @@ impl PinDaemon {
             }
         }
 
-        self.refresh_active_stats();
+        match &mut self.backend {
+            ActiveBackend::Embedded { .. } => self.refresh_active_stats(),
+            ActiveBackend::WatchDir(driver) => {
+                driver.sync_magnets_manifest(&self.state.pinned)?;
+            }
+            ActiveBackend::Qbittorrent(_) => self.sync_qbit_state(true),
+        }
+
         self.state.save_atomic(&self.state_path)?;
 
         let total_pinned_bytes = self.state.total_pinned_bytes();
@@ -587,7 +839,7 @@ impl PinDaemon {
 
         Ok(RebalanceCycleReport {
             privacy_decision,
-            transport: self.supervisor.transport().name().to_owned(),
+            transport: self.transport_name().to_owned(),
             listen_port: self.listen_port(),
             scraped_swarms: estimates.len(),
             plan,
@@ -605,7 +857,13 @@ impl PinDaemon {
     ) -> Result<usize, PinDaemonError> {
         let deadline = Instant::now() + timeout;
         loop {
-            self.refresh_active_stats();
+            match &self.backend {
+                ActiveBackend::Embedded { .. } => self.refresh_active_stats(),
+                ActiveBackend::WatchDir(_) => {
+                    return Ok(self.state.pinned.len());
+                }
+                ActiveBackend::Qbittorrent(_) => self.sync_qbit_state(true),
+            }
             let seeding_count = self.state.pinned.iter().filter(|p| p.is_seeding).count();
             if !self.state.pinned.is_empty() && seeding_count == self.state.pinned.len() {
                 self.state.save_atomic(&self.state_path)?;
@@ -621,90 +879,210 @@ impl PinDaemon {
 
     fn restore_persisted_pins(&mut self) -> Result<(), PinDaemonError> {
         let existing = self.state.pinned.clone();
-        for rec in &existing {
-            let cand = SwarmCandidate {
-                shard_id: rec.shard_id.clone(),
-                infohash: rec.infohash.clone(),
-                size_bytes: rec.size_bytes,
-                tier: rec.tier,
-                torrent_path: rec.torrent_path.clone(),
-                magnet_uri: rec.magnet_uri.clone(),
-                web_seeds: vec![],
-                direct_peers: vec![],
-            };
-            match self.attach_candidate(&cand) {
-                Ok(hid) => {
-                    self.active_handles
-                        .insert(rec.infohash.to_ascii_lowercase(), hid);
-                }
-                Err(err) => {
-                    warn!(shard_id = %rec.shard_id, %err, "failed to restore persisted pin");
+        if let ActiveBackend::Embedded {
+            session,
+            active_handles,
+        } = &mut self.backend
+        {
+            for rec in &existing {
+                let cand = SwarmCandidate {
+                    shard_id: rec.shard_id.clone(),
+                    infohash: rec.infohash.clone(),
+                    size_bytes: rec.size_bytes,
+                    tier: rec.tier,
+                    torrent_path: rec.torrent_path.clone(),
+                    magnet_uri: rec.magnet_uri.clone(),
+                    web_seeds: vec![],
+                    direct_peers: vec![],
+                    tracker_seeders: None,
+                };
+                match attach_candidate_to_session(session, &self.storage_dir, &cand) {
+                    Ok(hid) => {
+                        active_handles.insert(rec.infohash.to_ascii_lowercase(), hid);
+                    }
+                    Err(err) => {
+                        warn!(shard_id = %rec.shard_id, %err, "failed to restore persisted pin");
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn attach_candidate(&self, cand: &SwarmCandidate) -> Result<i64, PinDaemonError> {
-        let save_dir = self.shard_save_dir(&cand.shard_id);
-        fs::create_dir_all(&save_dir)?;
+    fn refresh_active_stats(&mut self) {
+        if let ActiveBackend::Embedded {
+            session,
+            active_handles,
+        } = &self.backend
+        {
+            for rec in &mut self.state.pinned {
+                if let Some(&hid) = active_handles.get(&rec.infohash.to_ascii_lowercase()) {
+                    if let Ok(st) = session.status(hid) {
+                        rec.bytes_downloaded = st.total_payload_download;
+                        rec.bytes_uploaded = st.total_payload_upload;
+                        rec.is_seeding = st.is_seeding;
+                    }
+                }
+            }
+        }
+    }
 
-        let handle_id = if let Some(ref tp) = cand.torrent_path {
-            let bytes = fs::read(tp)?;
-            self.session
-                .add_torrent_bytes(&bytes, &save_dir, false, false, false)?
-        } else if let Some(ref magnet) = cand.magnet_uri {
-            self.session
-                .add_magnet_uri(magnet, &save_dir, false, false)?
-        } else {
-            let magnet = if cand.infohash.len() == 64 {
-                format!("magnet:?xt=urn:btmh:1220{}", cand.infohash)
-            } else {
-                format!("magnet:?xt=urn:btih:{}", cand.infohash)
-            };
-            self.session
-                .add_magnet_uri(&magnet, &save_dir, false, false)?
+    /// Synchronizes `self.state.pinned` counters against live qBittorrent torrents and adopts
+    /// any pre-existing torrents carrying our configured `raivo-archive` tag so disk-budget
+    /// enforcement stays accurate across restarts or desktop Seedbox Mode pushes.
+    fn sync_qbit_state(&mut self, force_refresh: bool) {
+        let torrents = match &mut self.backend {
+            ActiveBackend::Qbittorrent(driver) => match driver.list_torrents(force_refresh) {
+                Ok(slice) => slice.to_vec(),
+                Err(err) => {
+                    warn!(%err, "failed refreshing qBittorrent torrents");
+                    return;
+                }
+            },
+            _ => return,
         };
 
-        for url in &cand.web_seeds {
-            let _ = self.session.add_url_seed(handle_id, url);
-        }
-        for peer in &cand.direct_peers {
-            if let Some((ip, port_str)) = peer.rsplit_once(':') {
-                if let Ok(port) = port_str.parse::<u16>() {
-                    let _ = self.session.connect_peer(handle_id, ip, port);
-                }
-            }
-        }
-
-        Ok(handle_id)
-    }
-
-    fn refresh_active_stats(&mut self) {
         for rec in &mut self.state.pinned {
-            if let Some(&hid) = self.active_handles.get(&rec.infohash.to_ascii_lowercase()) {
-                if let Ok(st) = self.session.status(hid) {
-                    rec.bytes_downloaded = st.total_payload_download;
-                    rec.bytes_uploaded = st.total_payload_upload;
-                    rec.is_seeding = st.is_seeding;
+            let needle = rec.infohash.to_ascii_lowercase();
+            if let Some(t) = torrents.iter().find(|t| t.matches_infohash(&needle)) {
+                rec.bytes_downloaded = t.downloaded_bytes;
+                rec.bytes_uploaded = t.uploaded_bytes;
+                rec.is_seeding = t.is_seeding;
+                if t.size_bytes > 0 {
+                    rec.size_bytes = t.size_bytes;
                 }
+            }
+        }
+
+        let now = now_unix_secs();
+        for t in torrents.iter().filter(|t| t.tagged_managed) {
+            let already_tracked = self.state.pinned.iter().any(|rec| {
+                let needle = rec.infohash.to_ascii_lowercase();
+                t.matches_infohash(&needle)
+            });
+            if !already_tracked && !t.hash.is_empty() {
+                let ih = t
+                    .infohash_v2
+                    .clone()
+                    .or_else(|| t.infohash_v1.clone())
+                    .unwrap_or_else(|| t.hash.clone());
+                let name = if t.name.trim().is_empty() {
+                    format!("qbit-{}", &ih[..12.min(ih.len())])
+                } else {
+                    t.name.clone()
+                };
+                self.state.pinned.push(PinnedShardRecord {
+                    shard_id: name.clone(),
+                    infohash: ih,
+                    size_bytes: t.size_bytes,
+                    tier: infer_tier_from_name(&name),
+                    torrent_path: None,
+                    magnet_uri: None,
+                    watch_file_path: None,
+                    pinned_at: now,
+                    last_estimated_seeds: f64::from(t.num_complete.max(t.num_seeds).max(0)),
+                    bytes_downloaded: t.downloaded_bytes,
+                    bytes_uploaded: t.uploaded_bytes,
+                    is_seeding: t.is_seeding,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_live_shard_status(
+    rec: &PinnedShardRecord,
+    download_rate_bps: i32,
+    upload_rate_bps: i32,
+    progress_pct: f64,
+    num_peers: i32,
+    num_seeds: i32,
+    is_paused: bool,
+    error_message: String,
+) -> LiveShardStatus {
+    let ratio_denom = if rec.bytes_downloaded > 0 {
+        rec.bytes_downloaded
+    } else if rec.is_seeding && rec.size_bytes > 0 {
+        rec.size_bytes
+    } else {
+        0
+    };
+    let upload_ratio = if ratio_denom > 0 {
+        rec.bytes_uploaded as f64 / ratio_denom as f64
+    } else {
+        0.0
+    };
+
+    LiveShardStatus {
+        shard_id: rec.shard_id.clone(),
+        infohash: rec.infohash.clone(),
+        tier: rec.tier,
+        size_bytes: rec.size_bytes,
+        pinned_at: rec.pinned_at,
+        last_estimated_seeds: rec.last_estimated_seeds,
+        bytes_downloaded: rec.bytes_downloaded,
+        bytes_uploaded: rec.bytes_uploaded,
+        upload_ratio,
+        download_rate_bps,
+        upload_rate_bps,
+        progress_pct,
+        num_peers,
+        num_seeds,
+        is_seeding: rec.is_seeding,
+        is_paused,
+        error_message,
+    }
+}
+
+fn attach_candidate_to_session(
+    session: &LibtorrentSession,
+    storage_dir: &Path,
+    cand: &SwarmCandidate,
+) -> Result<i64, PinDaemonError> {
+    let save_dir = shard_save_dir_for(storage_dir, &cand.shard_id);
+    fs::create_dir_all(&save_dir)?;
+
+    let handle_id = if let Some(ref tp) = cand.torrent_path {
+        let bytes = fs::read(tp)?;
+        session.add_torrent_bytes(&bytes, &save_dir, false, false, false)?
+    } else if let Some(ref magnet) = cand.magnet_uri {
+        session.add_magnet_uri(magnet, &save_dir, false, false)?
+    } else {
+        let magnet = if cand.infohash.len() == 64 {
+            format!("magnet:?xt=urn:btmh:1220{}", cand.infohash)
+        } else {
+            format!("magnet:?xt=urn:btih:{}", cand.infohash)
+        };
+        session.add_magnet_uri(&magnet, &save_dir, false, false)?
+    };
+
+    for url in &cand.web_seeds {
+        let _ = session.add_url_seed(handle_id, url);
+    }
+    for peer in &cand.direct_peers {
+        if let Some((ip, port_str)) = peer.rsplit_once(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                let _ = session.connect_peer(handle_id, ip, port);
             }
         }
     }
 
-    fn shard_save_dir(&self, shard_id: &str) -> PathBuf {
-        let sanitized: String = shard_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.storage_dir.join("shards").join(sanitized)
-    }
+    Ok(handle_id)
+}
+
+fn shard_save_dir_for(storage_dir: &Path, shard_id: &str) -> PathBuf {
+    let sanitized: String = shard_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    storage_dir.join("shards").join(sanitized)
 }
 
 fn now_unix_secs() -> u64 {
@@ -808,6 +1186,7 @@ mod tests {
                 enable_dht: true,
                 dht_loopback_mode: true,
             },
+            backend: PinBackendConfig::EmbeddedLibtorrent,
             balancer: bcfg,
             download_rate_limit: 0,
             upload_rate_limit: 0,
@@ -830,6 +1209,7 @@ mod tests {
                 magnet_uri: None,
                 web_seeds: vec![],
                 direct_peers: vec![origin_peer.clone()],
+                tracker_seeders: None,
             },
             SwarmCandidate {
                 shard_id: "rare-math-pack".into(),
@@ -840,6 +1220,7 @@ mod tests {
                 magnet_uri: None,
                 web_seeds: vec![],
                 direct_peers: vec![origin_peer],
+                tracker_seeders: None,
             },
         ];
 
@@ -872,5 +1253,340 @@ mod tests {
             fs::read(reader_dir.join("rare_math_pack.bin")).unwrap(),
             rare_data
         );
+    }
+
+    #[test]
+    fn watch_dir_backend_drops_torrents_magnets_and_evicts_surplus_without_libtorrent() {
+        let tmp = tempdir().unwrap();
+        let storage_dir = tmp.path().join("pin_state");
+        let watch_dir = tmp.path().join("seedbox_watch");
+        let sample_torrent = tmp.path().join("rare_shard.torrent");
+        fs::write(&sample_torrent, b"d4:infod4:name4:testee").unwrap();
+
+        let mut bcfg = BalancerConfig::with_budget(1_000_000);
+        bcfg.target_redundancy = 10;
+        bcfg.eviction_surplus_threshold = 20;
+
+        let mut daemon = PinDaemon::start(PinDaemonConfig {
+            storage_dir,
+            transport: PrivacyTransport::Clearnet {
+                listen_interfaces: "127.0.0.1:0".into(),
+                enable_dht: false,
+                dht_loopback_mode: false,
+            },
+            backend: PinBackendConfig::WatchDir {
+                watch_dir: watch_dir.clone(),
+            },
+            balancer: bcfg,
+            download_rate_limit: 0,
+            upload_rate_limit: 0,
+            dht_bootstrap_nodes: vec![],
+            probe_timeout: Duration::from_secs(2),
+            scrape_timeout: Duration::from_secs(2),
+            auto_resume_on_recovery: true,
+        })
+        .unwrap();
+
+        assert!(daemon.session().is_none(), "watch-dir mode must not start duplicate libtorrent");
+        assert_eq!(daemon.listen_port(), 0);
+        assert_eq!(daemon.backend_name(), "watch-dir");
+
+        let ih_tor = "11".repeat(20);
+        let ih_mag = "22".repeat(20);
+        let cands_cycle1 = vec![
+            SwarmCandidate {
+                shard_id: "rare-tor".into(),
+                infohash: ih_tor.clone(),
+                size_bytes: 500_000,
+                tier: ShardTier::CoreLibrary,
+                torrent_path: Some(sample_torrent.clone()),
+                magnet_uri: None,
+                web_seeds: vec![],
+                direct_peers: vec![],
+                tracker_seeders: Some(1),
+            },
+            SwarmCandidate {
+                shard_id: "rare-mag".into(),
+                infohash: ih_mag.clone(),
+                size_bytes: 400_000,
+                tier: ShardTier::CommunityShard,
+                torrent_path: None,
+                magnet_uri: Some(format!("magnet:?xt=urn:btih:{ih_mag}&dn=rare-mag")),
+                web_seeds: vec![],
+                direct_peers: vec![],
+                tracker_seeders: Some(2),
+            },
+        ];
+
+        let scraper1 = daemon.create_scraper(&cands_cycle1);
+        let rep1 = daemon.run_rebalance_cycle(&cands_cycle1, scraper1.as_ref()).unwrap();
+        assert_eq!(rep1.plan.pin.len(), 2);
+        assert_eq!(rep1.transport, "watch-dir");
+
+        let tor_drop = rep1
+            .active_pins
+            .iter()
+            .find(|p| p.shard_id == "rare-tor")
+            .unwrap()
+            .watch_file_path
+            .clone()
+            .unwrap();
+        assert!(tor_drop.is_file());
+        assert_eq!(fs::read(&tor_drop).unwrap(), b"d4:infod4:name4:testee");
+        let magnets_txt = fs::read_to_string(watch_dir.join("raivo_magnets.txt")).unwrap();
+        assert!(magnets_txt.contains(&ih_mag));
+
+        // Cycle 2: `rare-tor` becomes healthy (30 seeds > 20 surplus threshold) and an endangered
+        // 0-seed shard arrives needing its space -> `rare-tor`'s dropped .torrent must be evicted!
+        let ih_new = "33".repeat(20);
+        let cands_cycle2 = vec![
+            SwarmCandidate {
+                shard_id: "rare-tor".into(),
+                infohash: ih_tor.clone(),
+                size_bytes: 500_000,
+                tier: ShardTier::CoreLibrary,
+                torrent_path: Some(sample_torrent),
+                magnet_uri: None,
+                web_seeds: vec![],
+                direct_peers: vec![],
+                tracker_seeders: Some(30),
+            },
+            SwarmCandidate {
+                shard_id: "rare-mag".into(),
+                infohash: ih_mag,
+                size_bytes: 400_000,
+                tier: ShardTier::CommunityShard,
+                torrent_path: None,
+                magnet_uri: None,
+                web_seeds: vec![],
+                direct_peers: vec![],
+                tracker_seeders: Some(2),
+            },
+            SwarmCandidate {
+                shard_id: "endangered-new".into(),
+                infohash: ih_new.clone(),
+                size_bytes: 500_000,
+                tier: ShardTier::SearchIndex,
+                torrent_path: None,
+                magnet_uri: Some(format!("magnet:?xt=urn:btih:{ih_new}")),
+                web_seeds: vec![],
+                direct_peers: vec![],
+                tracker_seeders: Some(0),
+            },
+        ];
+        let scraper2 = daemon.create_scraper(&cands_cycle2);
+        let rep2 = daemon.run_rebalance_cycle(&cands_cycle2, scraper2.as_ref()).unwrap();
+        assert_eq!(rep2.plan.evict.len(), 1);
+        assert_eq!(rep2.plan.evict[0].shard_id, "rare-tor");
+        assert!(!tor_drop.exists(), "evicted .torrent must be removed from watch-dir");
+        assert!(rep2.active_pins.iter().any(|p| p.shard_id == "endangered-new"));
+    }
+
+    #[test]
+    fn qbittorrent_backend_pushes_tagged_torrents_deduplicates_reports_live_ratio_and_evicts() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use crate::external::QbittorrentBackendConfig;
+
+        #[derive(Default)]
+        struct MockQbitState {
+            added_bodies: Vec<String>,
+            deleted_bodies: Vec<String>,
+            torrents_json: String,
+        }
+
+        let existing_unmanaged = "aa".repeat(20);
+        let rare_hash = "bb".repeat(20);
+        let surplus_hash = "cc".repeat(20);
+
+        let state = Arc::new(Mutex::new(MockQbitState {
+            added_bodies: Vec::new(),
+            deleted_bodies: Vec::new(),
+            torrents_json: serde_json::json!([
+                {
+                    "hash": existing_unmanaged,
+                    "name": "user-existing-book-pack",
+                    "state": "uploading",
+                    "progress": 1.0,
+                    "size": 300_000,
+                    "uploaded": 900_000,
+                    "downloaded": 300_000,
+                    "upspeed": 50_000,
+                    "dlspeed": 0,
+                    "num_seeds": 4,
+                    "num_leechs": 1,
+                    "num_complete": 4,
+                    "tags": "personal"
+                },
+                {
+                    "hash": surplus_hash,
+                    "name": "surplus-raivo-shard",
+                    "state": "uploading",
+                    "progress": 1.0,
+                    "size": 600_000,
+                    "uploaded": 1_800_000,
+                    "downloaded": 600_000,
+                    "upspeed": 120_000,
+                    "dlspeed": 0,
+                    "num_seeds": 35,
+                    "num_leechs": 2,
+                    "num_complete": 35,
+                    "tags": "raivo-archive"
+                }
+            ])
+            .to_string(),
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+
+        std::thread::spawn(move || {
+            for stream_res in listener.incoming().take(32) {
+                let Ok(mut stream) = stream_res else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = vec![0u8; 65_536];
+                let mut total = 0usize;
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut buf[total..]) {
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if header_end.is_none() {
+                        if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if total >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap_or(total);
+                let head = String::from_utf8_lossy(&buf[..he]).to_string();
+                let body = String::from_utf8_lossy(&buf[he..total]).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+
+                let response = if first_line.starts_with("POST /api/v2/auth/login") {
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: SID=test-sid; Path=/\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOk.".to_owned()
+                } else if first_line.starts_with("GET /api/v2/app/version") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nv4.6.7".to_owned()
+                } else if first_line.starts_with("GET /api/v2/torrents/info") {
+                    let json = server_state.lock().unwrap().torrents_json.clone();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    )
+                } else if first_line.starts_with("POST /api/v2/torrents/add") {
+                    server_state.lock().unwrap().added_bodies.push(body);
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOk.".to_owned()
+                } else if first_line.starts_with("POST /api/v2/torrents/delete") {
+                    server_state.lock().unwrap().deleted_bodies.push(body);
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                };
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let tmp = tempdir().unwrap();
+        let mut bcfg = BalancerConfig::with_budget(800_000);
+        bcfg.target_redundancy = 10;
+        bcfg.eviction_surplus_threshold = 20;
+
+        let mut daemon = PinDaemon::start(PinDaemonConfig {
+            storage_dir: tmp.path().join("qbit_pin"),
+            transport: PrivacyTransport::Clearnet {
+                listen_interfaces: "127.0.0.1:0".into(),
+                enable_dht: false,
+                dht_loopback_mode: false,
+            },
+            backend: PinBackendConfig::Qbittorrent(QbittorrentBackendConfig {
+                url: format!("http://{addr}"),
+                username: Some("admin".into()),
+                password: Some("secret".into()),
+                tag: "raivo-archive".into(),
+                category: Some("books".into()),
+                save_path: None,
+                paused: false,
+                delete_files_on_evict: true,
+                http_proxy: None,
+                timeout: Duration::from_secs(3),
+            }),
+            balancer: bcfg,
+            download_rate_limit: 0,
+            upload_rate_limit: 0,
+            dht_bootstrap_nodes: vec![],
+            probe_timeout: Duration::from_secs(2),
+            scrape_timeout: Duration::from_secs(2),
+            auto_resume_on_recovery: true,
+        })
+        .unwrap();
+
+        assert!(daemon.session().is_none());
+        assert_eq!(daemon.backend_name(), "qbittorrent");
+        // Pre-existing `raivo-archive`-tagged torrent was adopted with live 3.0x upload ratio!
+        let initial_live = daemon.live_shard_statuses();
+        assert_eq!(initial_live.len(), 1);
+        assert_eq!(initial_live[0].bytes_uploaded, 1_800_000);
+        assert!((initial_live[0].upload_ratio - 3.0).abs() < 0.01);
+
+        // Candidates include:
+        // 1. `existing_unmanaged` (already on seedbox under user's `personal` tag -> MUST BE SKIPPED!)
+        // 2. `rare_hash` (1 seeder, 500 KB -> triggers eviction of 35-seeder `surplus_hash` and pushes `rare_hash`!)
+        let candidates = vec![
+            SwarmCandidate {
+                shard_id: "already-on-box".into(),
+                infohash: existing_unmanaged,
+                size_bytes: 300_000,
+                tier: ShardTier::SearchIndex,
+                torrent_path: None,
+                magnet_uri: None,
+                web_seeds: vec![],
+                direct_peers: vec![],
+                tracker_seeders: Some(0),
+            },
+            SwarmCandidate {
+                shard_id: "rare-book-pack".into(),
+                infohash: rare_hash.clone(),
+                size_bytes: 500_000,
+                tier: ShardTier::CoreLibrary,
+                torrent_path: None,
+                magnet_uri: Some(format!("magnet:?xt=urn:btih:{rare_hash}&dn=rare-book-pack")),
+                web_seeds: vec![],
+                direct_peers: vec![],
+                tracker_seeders: Some(1),
+            },
+        ];
+
+        let scraper = daemon.create_scraper(&candidates);
+        let rep = daemon.run_rebalance_cycle(&candidates, scraper.as_ref()).unwrap();
+        assert_eq!(rep.plan.evict.len(), 1);
+        assert_eq!(rep.plan.evict[0].infohash, surplus_hash);
+        assert_eq!(rep.plan.pin.len(), 1);
+        assert_eq!(rep.plan.pin[0].infohash, rare_hash);
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.deleted_bodies.len(), 1);
+        assert!(guard.deleted_bodies[0].contains(&surplus_hash));
+        assert!(guard.deleted_bodies[0].contains("deleteFiles=true"));
+        assert_eq!(guard.added_bodies.len(), 1);
+        assert!(guard.added_bodies[0].contains(&rare_hash));
+        assert!(guard.added_bodies[0].contains("raivo-archive"));
+        assert!(guard.added_bodies[0].contains("books"));
     }
 }

@@ -21,6 +21,7 @@ pub mod library_import;
 pub mod nostr;
 pub mod opds;
 pub mod publisher;
+pub mod seedbox;
 pub mod seeder;
 pub mod sync_backup;
 pub mod updater;
@@ -82,6 +83,12 @@ pub use publisher::{
     IngestedBook, IngestedCollection, PublishPreview, PublishPreviewSample,
     PublishPreviewSourceStat, PublishShardRequest, PublishShardResult, PublishedShardProfile,
     RpkPublishSummary,
+};
+pub use seedbox::{
+    SaveSeedboxConfigRequest, SeedboxCandidate, SeedboxClientKind, SeedboxConfig,
+    SeedboxConfigView, SeedboxPlan, SeedboxPlanRequest, SeedboxPushReport, SeedboxStatusSnapshot,
+    SeedboxTorrentItem, SeedboxZipExportResult, DEFAULT_SEEDBOX_BUDGET_BYTES,
+    DEFAULT_SEEDBOX_MAX_SEEDERS, DEFAULT_SEEDBOX_TAG,
 };
 pub use seeder::{
     BookLibraryMetadata, CacheSummary, CachedBookEntry, ReadingProgress, ReadingStatus,
