@@ -1045,12 +1045,13 @@ fn cmd_subscribe(
     sub.local_shard_dir = local_shard_dir;
     sub.nostr_relays = nostr_relays;
     sub.mirror_urls = mirror_urls;
+    let cid = sub.curator_id()?;
     store.upsert(sub)?;
 
     let applied_report = match manifest_path {
         Some(mp) => {
             let m = SignedRootManifest::load_json(&mp)?;
-            Some(store.apply_verified_manifest(&alias, m)?)
+            Some(store.apply_verified_manifest(&cid, m)?)
         }
         None => None,
     };

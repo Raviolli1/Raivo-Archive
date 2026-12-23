@@ -333,7 +333,7 @@ impl ReaderEngine {
         let cid = sub.curator_id()?;
         store.upsert(sub)?;
         if let Some(m) = verified_manifest {
-            store.apply_verified_manifest(&alias, m)?;
+            store.apply_verified_manifest(&cid, m)?;
         }
         store.save_atomic(&self.subs_path)?;
         lock_unpoisoned(&self.shard_cache).remove(&cid);
@@ -618,7 +618,8 @@ impl ReaderEngine {
             None
         };
 
-        let resolution = resolver.resolve(&sub.governance, min_seq)?;
+        let resolution =
+            resolver.resolve_with_rotation(&sub.governance, sub.active_key_rotation(), min_seq)?;
         let Some(verified_manifest) = resolution.manifest else {
             return Err(ReaderCoreError::InvalidRequest(format!(
                 "curator '{}' resolved sequence {} over {} without a full signed root manifest",
@@ -640,7 +641,8 @@ impl ReaderEngine {
         }
 
         // Ensure base `index_manifest.json` (and any delta manifests) are cached & SHA-256 verified
-        let cache_dir = self.remote_shard_cache_dir(&curator_id);
+        let effective_curator_id = resolution.curator_id.clone();
+        let cache_dir = self.remote_shard_cache_dir(&effective_curator_id);
         if !mirror_bases.is_empty() {
             ensure_verified_index_manifest(
                 &cache_dir,
@@ -687,10 +689,16 @@ impl ReaderEngine {
 
         {
             let mut store = lock_unpoisoned(&self.subscriptions);
-            store.apply_verified_manifest(&sub.alias, verified_manifest)?;
+            store.apply_verified_manifest(&curator_id, verified_manifest)?;
             store.save_atomic(&self.subs_path)?;
         }
-        lock_unpoisoned(&self.shard_cache).remove(&curator_id);
+        {
+            let mut cache = lock_unpoisoned(&self.shard_cache);
+            cache.remove(&curator_id);
+            if effective_curator_id != curator_id {
+                cache.remove(&effective_curator_id);
+            }
+        }
 
         info!(
             curator = %sub.alias,
@@ -701,7 +709,7 @@ impl ReaderEngine {
 
         Ok(CuratorSyncStatus {
             alias: sub.alias,
-            curator_id,
+            curator_id: effective_curator_id,
             synced: true,
             sequence: resolution.winning_sequence,
             winning_transport: Some(resolution.winning_transport),
@@ -836,10 +844,25 @@ impl ReaderEngine {
         )
         .map_err(|e| ReaderCoreError::InvalidRequest(format!("failed compiling tracker shard: {e}")))?;
 
-        let kp = CuratorKeypair::generate()?;
+        let governance = {
+            let store = lock_unpoisoned(&self.subscriptions);
+            store
+                .subscriptions
+                .iter()
+                .find(|s| {
+                    s.local_shard_dir.as_ref() == Some(&shard_dir)
+                        && s.mirror_urls.is_empty()
+                        && s.nostr_relays.is_empty()
+                })
+                .map(|s| s.governance.clone())
+        };
+        let governance = match governance {
+            Some(gov) => gov,
+            None => GovernancePolicy::single_key(&CuratorKeypair::generate()?.public_key_bytes()),
+        };
         let subscriptions = self.upsert_curator(
             final_alias.clone(),
-            GovernancePolicy::single_key(&kp.public_key_bytes()),
+            governance,
             65,
             Some(shard_dir.clone()),
             vec![],

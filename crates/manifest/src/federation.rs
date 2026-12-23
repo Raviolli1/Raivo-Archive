@@ -14,7 +14,9 @@ use tantivy_p2p_vfs::{
 
 use crate::bep44::BEP44_DEFAULT_SALT;
 use crate::error::ManifestError;
-use crate::model::{GovernancePolicy, SignedRootManifest, VerifiedManifestReport};
+use crate::model::{
+    GovernancePolicy, KeyRotationNotice, SignedRootManifest, VerifiedManifestReport,
+};
 
 /// Client-side subscription to an independent curator or multi-curator quorum.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +37,8 @@ pub struct CuratorSubscription {
     pub last_seen_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_manifest: Option<SignedRootManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_key_rotation: Option<KeyRotationNotice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_shard_dir: Option<PathBuf>,
 }
@@ -67,12 +71,23 @@ impl CuratorSubscription {
             mirror_urls: Vec::new(),
             last_seen_sequence: 0,
             latest_manifest: None,
+            pending_key_rotation: None,
             local_shard_dir: None,
         })
     }
 
     pub fn curator_id(&self) -> Result<String, ManifestError> {
         self.governance.canonical_id()
+    }
+
+    /// Returns the active committed key rotation notice (if any), falling back to the
+    /// `latest_manifest` payload for backward compatibility with pre-existing `subscriptions.json`.
+    pub fn active_key_rotation(&self) -> Option<&KeyRotationNotice> {
+        self.pending_key_rotation.as_ref().or_else(|| {
+            self.latest_manifest
+                .as_ref()
+                .and_then(|m| m.payload.key_rotation.as_ref())
+        })
     }
 }
 
@@ -118,18 +133,67 @@ impl CuratorSubscriptionStore {
         Ok(())
     }
 
-    /// Inserts or updates a subscription by matching `alias` or canonical curator ID.
+    /// Inserts or updates a subscription strictly keyed by canonical curator ID.
+    ///
+    /// - Rejects alias collisions against any existing subscription pinned to a different key/quorum
+    ///   ([`ManifestError::AliasCollision`]).
+    /// - On matching canonical ID, updates mutable configuration while preserving
+    ///   `last_seen_sequence` monotonically, `latest_manifest` (when omitted), and any committed
+    ///   `pending_key_rotation`.
     pub fn upsert(&mut self, sub: CuratorSubscription) -> Result<(), ManifestError> {
         sub.governance.validate()?;
+        if sub.alias.trim().is_empty() {
+            return Err(ManifestError::InvalidManifestField {
+                field: "alias",
+                reason: "subscription alias cannot be empty".into(),
+            });
+        }
         let new_id = sub.curator_id()?;
-        if let Some(existing) = self.subscriptions.iter_mut().find(|s| {
-            s.alias == sub.alias
-                || s.governance
+        let alias_norm = sub.alias.trim();
+
+        if let Some(conflict) = self.subscriptions.iter().find(|s| {
+            s.alias.trim().eq_ignore_ascii_case(alias_norm)
+                && s.governance
                     .canonical_id()
-                    .map(|id| id == new_id)
-                    .unwrap_or(false)
+                    .ok()
+                    .as_deref()
+                    != Some(new_id.as_str())
         }) {
-            *existing = sub;
+            let existing_curator_id = conflict
+                .governance
+                .canonical_id()
+                .unwrap_or_else(|_| conflict.alias.clone());
+            return Err(ManifestError::AliasCollision {
+                alias: sub.alias,
+                existing_curator_id,
+                incoming_curator_id: new_id,
+            });
+        }
+
+        if let Some(existing) = self.subscriptions.iter_mut().find(|s| {
+            s.governance
+                .canonical_id()
+                .map(|id| id == new_id)
+                .unwrap_or(false)
+        }) {
+            existing.alias = sub.alias;
+            existing.trust_priority = sub.trust_priority;
+            existing.enabled = sub.enabled;
+            if !sub.dht_salt.trim().is_empty() {
+                existing.dht_salt = sub.dht_salt;
+            }
+            existing.nostr_relays = sub.nostr_relays;
+            existing.mirror_urls = sub.mirror_urls;
+            if sub.local_shard_dir.is_some() {
+                existing.local_shard_dir = sub.local_shard_dir;
+            }
+            existing.last_seen_sequence = existing.last_seen_sequence.max(sub.last_seen_sequence);
+            if existing.latest_manifest.is_none() {
+                existing.latest_manifest = sub.latest_manifest;
+            }
+            if existing.pending_key_rotation.is_none() {
+                existing.pending_key_rotation = sub.pending_key_rotation;
+            }
         } else {
             self.subscriptions.push(sub);
         }
@@ -169,8 +233,8 @@ impl CuratorSubscriptionStore {
     }
 
     /// Strictly verifies `manifest` against the subscription's pinned governance policy
-    /// (supporting signed `key_rotation` handoff when previously announced by the current
-    /// quorum) and advances `last_seen_sequence` monotonically.
+    /// (enforcing irrevocable committed `key_rotation` handoffs once `sequence >= effective_sequence`)
+    /// and advances `last_seen_sequence` monotonically.
     pub fn apply_verified_manifest(
         &mut self,
         alias_or_id: &str,
@@ -182,34 +246,23 @@ impl CuratorSubscriptionStore {
                 reason: format!("unknown curator subscription '{alias_or_id}'"),
             }
         })?;
-        let min_seq = if sub.last_seen_sequence > 0 {
-            Some(sub.last_seen_sequence)
+        let min_seq = (sub.last_seen_sequence > 0).then_some(sub.last_seen_sequence);
+        let active_rotation = sub.active_key_rotation().cloned();
+
+        let (report, rotated) =
+            manifest.verify_with_rotation(&sub.governance, active_rotation.as_ref(), min_seq)?;
+
+        if rotated {
+            sub.governance = active_rotation
+                .expect("rotated implies active_rotation is Some")
+                .next_governance;
+            sub.pending_key_rotation = manifest.payload.key_rotation.clone();
+        } else if active_rotation.is_some() {
+            // Preserve the committed rotation so a compromised retiring key cannot cancel it
+            // with a pre-cutoff manifest carrying `key_rotation: None`.
+            sub.pending_key_rotation = active_rotation;
         } else {
-            None
-        };
-
-        // Check if a previously verified manifest scheduled a key rotation effective at this sequence.
-        let scheduled_rotation = sub
-            .latest_manifest
-            .as_ref()
-            .and_then(|prev| prev.payload.key_rotation.as_ref())
-            .filter(|rot| manifest.payload.sequence >= rot.effective_sequence)
-            .map(|rot| rot.next_governance.clone());
-
-        let (report, rotated_to) = match manifest.verify(&sub.governance, min_seq) {
-            Ok(rep) => (rep, None),
-            Err(primary_err) => {
-                if let Some(next_gov) = scheduled_rotation {
-                    let rep = manifest.verify(&next_gov, min_seq)?;
-                    (rep, Some(next_gov))
-                } else {
-                    return Err(primary_err);
-                }
-            }
-        };
-
-        if let Some(new_gov) = rotated_to {
-            sub.governance = new_gov;
+            sub.pending_key_rotation = manifest.payload.key_rotation.clone();
         }
         sub.last_seen_sequence = report.sequence;
         sub.latest_manifest = Some(manifest);
@@ -1046,5 +1099,197 @@ mod tests {
         assert!(px.already_subscribed);
         // Unsubscribed Peer Y now sorts ahead of already-subscribed Peer X
         assert_eq!(recs_after[0].alias, "Peer Y Archives");
+    }
+
+    #[test]
+    fn compromised_old_key_cannot_cancel_or_redirect_scheduled_rotation() {
+        let tmp = tempdir().unwrap();
+        let store_path = tmp.path().join("subscriptions.json");
+
+        let old_k = CuratorKeypair::generate().unwrap();
+        let new_k1 = CuratorKeypair::generate().unwrap();
+        let new_k2 = CuratorKeypair::generate().unwrap();
+        let evil_k = CuratorKeypair::generate().unwrap();
+        let old_gov = GovernancePolicy::single_key(&old_k.public_key_bytes());
+        let new_quorum = GovernancePolicy::threshold_quorum(
+            2,
+            vec![new_k1.public_key_bytes(), new_k2.public_key_bytes()],
+            None,
+        )
+        .unwrap();
+        let evil_gov = GovernancePolicy::single_key(&evil_k.public_key_bytes());
+
+        let mut store = CuratorSubscriptionStore::default();
+        store
+            .upsert(CuratorSubscription::new("archive", old_gov.clone(), 80).unwrap())
+            .unwrap();
+
+        let make_m = |pubkey: String, seq: u64, rot: Option<KeyRotationNotice>, signers: &[&CuratorKeypair]| {
+            let mut m = SignedRootManifest::sign_new(
+                RootManifestPayload {
+                    schema_version: MANIFEST_SCHEMA_VERSION,
+                    curator_pubkey: pubkey,
+                    curator_name: "Archive".into(),
+                    sequence: seq,
+                    timestamp: 1_797_724_800 + seq,
+                    base_index_bt2: format!("btmh:1220{}", "aa".repeat(32)),
+                    base_manifest_sha256: "bb".repeat(32),
+                    delta_segments: vec![],
+                    offline_sqlite_bt2: None,
+                    bootstrap_relays: vec![],
+                    key_rotation: rot,
+                    recommended_curators: vec![],
+                    codec_artifacts: vec![],
+                },
+                signers[0],
+            )
+            .unwrap();
+            for s in &signers[1..] {
+                m.co_sign(s).unwrap();
+            }
+            m
+        };
+
+        let committed_rot = KeyRotationNotice {
+            next_governance: new_quorum.clone(),
+            effective_sequence: 15,
+            reason: Some("Upgrade to 2-of-2".into()),
+        };
+        store
+            .apply_verified_manifest(
+                "archive",
+                make_m(old_k.ed25519_uri(), 10, Some(committed_rot.clone()), &[&old_k]),
+            )
+            .unwrap();
+
+        // Attempting to redirect rotation to evil_k before cutoff MUST fail.
+        let evil_rot = KeyRotationNotice {
+            next_governance: evil_gov,
+            effective_sequence: 12,
+            reason: Some("Redirect".into()),
+        };
+        assert!(matches!(
+            store.apply_verified_manifest(
+                "archive",
+                make_m(old_k.ed25519_uri(), 11, Some(evil_rot), &[&old_k]),
+            ),
+            Err(ManifestError::InvalidManifestField {
+                field: "key_rotation",
+                ..
+            })
+        ));
+
+        // Grace-window update seq=12 with key_rotation: None succeeds, but MUST preserve pending_key_rotation!
+        store
+            .apply_verified_manifest(
+                "archive",
+                make_m(old_k.ed25519_uri(), 12, None, &[&old_k]),
+            )
+            .unwrap();
+        assert_eq!(
+            store.find("archive").unwrap().pending_key_rotation,
+            Some(committed_rot)
+        );
+
+        // At cutoff seq=15, compromised old key with key_rotation: None MUST be rejected!
+        assert!(store
+            .apply_verified_manifest(
+                "archive",
+                make_m(old_k.ed25519_uri(), 15, None, &[&old_k]),
+            )
+            .is_err());
+
+        // New quorum manifest at seq=15 activates rotation and clears pending_key_rotation.
+        let rep = store
+            .apply_verified_manifest(
+                "archive",
+                make_m(
+                    new_quorum.canonical_id().unwrap(),
+                    15,
+                    None,
+                    &[&new_k1, &new_k2],
+                ),
+            )
+            .unwrap();
+        assert_eq!(rep.sequence, 15);
+        assert_eq!(rep.threshold_required, 2);
+
+        store.save_atomic(&store_path).unwrap();
+        let reloaded = CuratorSubscriptionStore::load_or_default(&store_path).unwrap();
+        let sub = reloaded.find("archive").unwrap();
+        assert_eq!(sub.governance, new_quorum);
+        assert!(sub.pending_key_rotation.is_none());
+        assert_eq!(sub.last_seen_sequence, 15);
+    }
+
+    #[test]
+    fn upsert_rejects_alias_collision_and_preserves_rollback_watermark_and_rotation() {
+        let key_a = CuratorKeypair::generate().unwrap();
+        let key_b = CuratorKeypair::generate().unwrap();
+        let key_next = CuratorKeypair::generate().unwrap();
+        let gov_a = GovernancePolicy::single_key(&key_a.public_key_bytes());
+        let gov_b = GovernancePolicy::single_key(&key_b.public_key_bytes());
+        let gov_next = GovernancePolicy::single_key(&key_next.public_key_bytes());
+
+        let mut store = CuratorSubscriptionStore::default();
+        store
+            .upsert(CuratorSubscription::new("Starter", gov_a.clone(), 75).unwrap())
+            .unwrap();
+
+        let rot = KeyRotationNotice {
+            next_governance: gov_next,
+            effective_sequence: 50,
+            reason: None,
+        };
+        let m42 = SignedRootManifest::sign_new(
+            RootManifestPayload {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                curator_pubkey: key_a.ed25519_uri(),
+                curator_name: "Starter".into(),
+                sequence: 42,
+                timestamp: 1_797_724_842,
+                base_index_bt2: format!("btmh:1220{}", "11".repeat(32)),
+                base_manifest_sha256: "22".repeat(32),
+                delta_segments: vec![],
+                offline_sqlite_bt2: None,
+                bootstrap_relays: vec![],
+                key_rotation: Some(rot.clone()),
+                recommended_curators: vec![],
+                codec_artifacts: vec![],
+            },
+            &key_a,
+        )
+        .unwrap();
+        store.apply_verified_manifest("Starter", m42.clone()).unwrap();
+
+        // Attacker trying exact or case/whitespace alias collision with different key MUST fail.
+        for colliding_alias in ["Starter", " starter "] {
+            let err = store
+                .upsert(CuratorSubscription::new(colliding_alias, gov_b.clone(), 99).unwrap())
+                .unwrap_err();
+            assert!(
+                matches!(err, ManifestError::AliasCollision { .. }),
+                "expected AliasCollision for {colliding_alias:?}, got {err:?}"
+            );
+        }
+        let intact = store.find("Starter").unwrap();
+        assert_eq!(intact.governance, gov_a);
+        assert_eq!(intact.last_seen_sequence, 42);
+        assert_eq!(intact.latest_manifest, Some(m42.clone()));
+        assert_eq!(intact.pending_key_rotation, Some(rot.clone()));
+
+        // Re-upserting the SAME canonical ID updates mutable config without wiping watermark/manifest/rotation.
+        let mut updated = CuratorSubscription::new("Starter", gov_a.clone(), 90).unwrap();
+        updated.mirror_urls = vec!["https://new-mirror.example.invalid".into()];
+        store.upsert(updated).unwrap();
+        let after = store.find("Starter").unwrap();
+        assert_eq!(after.trust_priority, 90);
+        assert_eq!(
+            after.mirror_urls,
+            vec!["https://new-mirror.example.invalid".to_owned()]
+        );
+        assert_eq!(after.last_seen_sequence, 42);
+        assert_eq!(after.latest_manifest, Some(m42));
+        assert_eq!(after.pending_key_rotation, Some(rot));
     }
 }

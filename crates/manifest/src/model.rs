@@ -161,6 +161,42 @@ impl GovernancePolicy {
         }
     }
 
+    /// Returns `true` only when a single-key BEP 44 record signed by `dht_slot_pubkey()` is
+    /// sufficient to satisfy this governance policy.
+    ///
+    /// Returns `false` for M-of-N quorums (`threshold >= 2`) and for `1-of-N` quorums whose
+    /// `dht_slot_pubkey` is not itself an authorized signer.
+    pub fn bep44_is_authoritative(&self) -> Result<bool, ManifestError> {
+        self.validate()?;
+        Ok(self.required_threshold() == 1
+            && self.normalized_signers()?.contains(&self.dht_slot_pubkey()?))
+    }
+
+    /// Returns `true` when a manifest's `payload.curator_pubkey` matches this pinned policy.
+    ///
+    /// Prevents cross-curator replay across feeds that share overlapping signers.
+    pub fn matches_manifest_curator_pubkey(
+        &self,
+        manifest_curator_pubkey: &str,
+    ) -> Result<bool, ManifestError> {
+        self.validate()?;
+        let trimmed = manifest_curator_pubkey.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        match self {
+            GovernancePolicy::SingleKey { public_key } => {
+                let expected = parse_ed25519_pubkey(public_key)?;
+                Ok(parse_ed25519_pubkey(trimmed)
+                    .map(|actual| actual == expected)
+                    .unwrap_or(false))
+            }
+            GovernancePolicy::ThresholdQuorum { .. } => {
+                Ok(trimmed.eq_ignore_ascii_case(&self.canonical_id()?))
+            }
+        }
+    }
+
     /// Canonical identifier string for this curator governance policy:
     /// - `pk:<z-base-32>` for `SingleKey`
     /// - `quorum:<m>-of-<n>:<first-16-hex-of-sha256>` for `ThresholdQuorum`
@@ -351,6 +387,12 @@ impl RootManifestPayload {
                 reason: "sequence must be >= 1".into(),
             });
         }
+        if self.curator_pubkey.trim().is_empty() {
+            return Err(ManifestError::InvalidManifestField {
+                field: "curator_pubkey",
+                reason: "curator_pubkey cannot be empty".into(),
+            });
+        }
         if self.curator_name.trim().is_empty() {
             return Err(ManifestError::InvalidManifestField {
                 field: "curator_name",
@@ -532,11 +574,12 @@ impl SignedRootManifest {
     ///
     /// Security checks enforced:
     /// 1. Payload schema and hash field integrity.
-    /// 2. Anti-rollback: `payload.sequence >= min_sequence` (when provided).
-    /// 3. Zero duplicate signers (prevents ballot-stuffing a 2-of-3 quorum with 1 key).
-    /// 4. Strict Ed25519 (`verify_strict`) over domain-separated canonical JSON for every signature.
-    /// 5. Every signature must come from an authorized signer in `policy`.
-    /// 6. Total distinct valid authorized signatures `>= policy.required_threshold()`.
+    /// 2. Cross-curator replay binding: `payload.curator_pubkey` matches `policy`.
+    /// 3. Anti-rollback: `payload.sequence >= min_sequence` (when provided).
+    /// 4. Zero duplicate signers (prevents ballot-stuffing a 2-of-3 quorum with 1 key).
+    /// 5. Strict Ed25519 (`verify_strict`) over domain-separated canonical JSON for every signature.
+    /// 6. Every signature must come from an authorized signer in `policy`.
+    /// 7. Total distinct valid authorized signatures `>= policy.required_threshold()`.
     pub fn verify(
         &self,
         policy: &GovernancePolicy,
@@ -544,6 +587,17 @@ impl SignedRootManifest {
     ) -> Result<VerifiedManifestReport, ManifestError> {
         policy.validate()?;
         self.payload.validate()?;
+
+        if !policy.matches_manifest_curator_pubkey(&self.payload.curator_pubkey)? {
+            return Err(ManifestError::InvalidManifestField {
+                field: "curator_pubkey",
+                reason: format!(
+                    "manifest curator_pubkey '{}' does not match pinned governance policy '{}'",
+                    self.payload.curator_pubkey,
+                    policy.canonical_id()?
+                ),
+            });
+        }
 
         if let Some(min_seq) = min_sequence {
             if self.payload.sequence < min_seq {
@@ -589,6 +643,42 @@ impl SignedRootManifest {
             threshold_required: required,
             payload_sha256_hex: hex::encode(self.payload.payload_sha256()?),
         })
+    }
+
+    /// Verifies a manifest against `policy` while enforcing an irrevocable `pending_rotation`.
+    ///
+    /// - When `sequence >= rot.effective_sequence`, verifies **exclusively** against
+    ///   `rot.next_governance` (never falling back to the retiring `policy`).
+    /// - When `sequence < rot.effective_sequence`, verifies against `policy` and forbids
+    ///   replacing or redirecting the committed `pending_rotation`.
+    ///
+    /// Returns `(report, rotated)`.
+    pub fn verify_with_rotation(
+        &self,
+        policy: &GovernancePolicy,
+        pending_rotation: Option<&KeyRotationNotice>,
+        min_sequence: Option<u64>,
+    ) -> Result<(VerifiedManifestReport, bool), ManifestError> {
+        if let Some(rot) = pending_rotation {
+            rot.next_governance.validate()?;
+            if self.payload.sequence >= rot.effective_sequence {
+                let report = self.verify(&rot.next_governance, min_sequence)?;
+                return Ok((report, true));
+            }
+            let report = self.verify(policy, min_sequence)?;
+            if let Some(ref incoming_rot) = self.payload.key_rotation {
+                if incoming_rot != rot {
+                    return Err(ManifestError::InvalidManifestField {
+                        field: "key_rotation",
+                        reason: "retiring governance cannot modify or replace an already-committed pending key rotation".into(),
+                    });
+                }
+            }
+            Ok((report, false))
+        } else {
+            let report = self.verify(policy, min_sequence)?;
+            Ok((report, false))
+        }
     }
 
     pub fn save_json(&self, path: &Path) -> Result<(), ManifestError> {
@@ -890,5 +980,135 @@ mod tests {
             description: None,
         });
         assert!(ok_payload.validate().is_ok());
+    }
+
+    #[test]
+    fn verify_blocks_cross_curator_replay_and_checks_bep44_authority() {
+        let k1 = CuratorKeypair::generate().unwrap();
+        let k2 = CuratorKeypair::generate().unwrap();
+        let k3 = CuratorKeypair::generate().unwrap();
+        let k4 = CuratorKeypair::generate().unwrap();
+
+        let q_a = GovernancePolicy::threshold_quorum(
+            2,
+            vec![
+                k1.public_key_bytes(),
+                k2.public_key_bytes(),
+                k3.public_key_bytes(),
+            ],
+            None,
+        )
+        .unwrap();
+        let q_b = GovernancePolicy::threshold_quorum(
+            2,
+            vec![
+                k1.public_key_bytes(),
+                k2.public_key_bytes(),
+                k4.public_key_bytes(),
+            ],
+            None,
+        )
+        .unwrap();
+        let q_1_of_2_ext_slot = GovernancePolicy::threshold_quorum(
+            1,
+            vec![k1.public_key_bytes(), k2.public_key_bytes()],
+            Some(k4.public_key_bytes()),
+        )
+        .unwrap();
+        let single_k1 = GovernancePolicy::single_key(&k1.public_key_bytes());
+        let single_k2 = GovernancePolicy::single_key(&k2.public_key_bytes());
+
+        assert!(single_k1.bep44_is_authoritative().unwrap());
+        assert!(!q_a.bep44_is_authoritative().unwrap());
+        assert!(!q_1_of_2_ext_slot.bep44_is_authoritative().unwrap());
+
+        // Manifest from Quorum A signed by k1 & k2 cannot be replayed onto Quorum B.
+        let mut m_qa = SignedRootManifest::sign_new(
+            sample_payload(q_a.canonical_id().unwrap(), 5),
+            &k1,
+        )
+        .unwrap();
+        m_qa.co_sign(&k2).unwrap();
+        assert!(m_qa.verify(&q_a, None).is_ok());
+        assert!(matches!(
+            m_qa.verify(&q_b, None),
+            Err(ManifestError::InvalidManifestField {
+                field: "curator_pubkey",
+                ..
+            })
+        ));
+
+        // SingleKey k1 manifest works with both ed25519: and pk: forms, but fails on k2 or 1-of-2 quorum.
+        let m_k1_ed = SignedRootManifest::sign_new(sample_payload(k1.ed25519_uri(), 1), &k1).unwrap();
+        let m_k1_pk = SignedRootManifest::sign_new(sample_payload(k1.pkarr_uri(), 1), &k1).unwrap();
+        assert!(m_k1_ed.verify(&single_k1, None).is_ok());
+        assert!(m_k1_pk.verify(&single_k1, None).is_ok());
+        assert!(m_k1_ed.verify(&single_k2, None).is_err());
+        let q_1_of_2 = GovernancePolicy::threshold_quorum(
+            1,
+            vec![k1.public_key_bytes(), k2.public_key_bytes()],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            m_k1_ed.verify(&q_1_of_2, None),
+            Err(ManifestError::InvalidManifestField {
+                field: "curator_pubkey",
+                ..
+            })
+        ));
+        let m_q12 = SignedRootManifest::sign_new(
+            sample_payload(q_1_of_2.canonical_id().unwrap(), 1),
+            &k1,
+        )
+        .unwrap();
+        assert!(m_q12.verify(&single_k1, None).is_err());
+    }
+
+    #[test]
+    fn verify_with_rotation_enforces_cutoff_and_forbids_redirection() {
+        let old_k = CuratorKeypair::generate().unwrap();
+        let new_k = CuratorKeypair::generate().unwrap();
+        let evil_k = CuratorKeypair::generate().unwrap();
+        let old_gov = GovernancePolicy::single_key(&old_k.public_key_bytes());
+        let new_gov = GovernancePolicy::single_key(&new_k.public_key_bytes());
+        let evil_gov = GovernancePolicy::single_key(&evil_k.public_key_bytes());
+
+        let rot = KeyRotationNotice {
+            next_governance: new_gov.clone(),
+            effective_sequence: 15,
+            reason: Some("Planned key rotation".into()),
+        };
+
+        // Pre-cutoff redirect to attacker key MUST fail.
+        let mut redirect_payload = sample_payload(old_k.ed25519_uri(), 12);
+        redirect_payload.key_rotation = Some(KeyRotationNotice {
+            next_governance: evil_gov,
+            effective_sequence: 13,
+            reason: Some("Hijack".into()),
+        });
+        let redirect_m = SignedRootManifest::sign_new(redirect_payload, &old_k).unwrap();
+        assert!(matches!(
+            redirect_m.verify_with_rotation(&old_gov, Some(&rot), Some(10)),
+            Err(ManifestError::InvalidManifestField {
+                field: "key_rotation",
+                ..
+            })
+        ));
+
+        // At cutoff seq=15, old key with key_rotation: None MUST fail.
+        let old_cutoff = SignedRootManifest::sign_new(sample_payload(old_k.ed25519_uri(), 15), &old_k).unwrap();
+        assert!(old_cutoff
+            .verify_with_rotation(&old_gov, Some(&rot), Some(10))
+            .is_err());
+
+        // At cutoff seq=15, new governance MUST succeed and report rotated = true.
+        let new_cutoff = SignedRootManifest::sign_new(sample_payload(new_k.ed25519_uri(), 15), &new_k).unwrap();
+        let (rep, rotated) = new_cutoff
+            .verify_with_rotation(&old_gov, Some(&rot), Some(10))
+            .unwrap();
+        assert!(rotated);
+        assert_eq!(rep.sequence, 15);
+        assert_eq!(rep.curator_id, new_gov.canonical_id().unwrap());
     }
 }

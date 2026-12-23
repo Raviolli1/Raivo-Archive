@@ -24,7 +24,9 @@ use sha2::{Digest, Sha256};
 use crate::bep44::{CompactDhtPointer, SignedBep44Record, BEP44_DEFAULT_SALT};
 use crate::error::ManifestError;
 use crate::keygen::CuratorKeypair;
-use crate::model::{GovernancePolicy, SignedRootManifest, VerifiedManifestReport};
+use crate::model::{
+    GovernancePolicy, KeyRotationNotice, SignedRootManifest, VerifiedManifestReport,
+};
 
 /// NIP-78 / NIP-33 parameterized replaceable event kind used to mirror signed library manifests.
 pub const NOSTR_MANIFEST_KIND: u32 = 30078;
@@ -348,7 +350,26 @@ impl NostrEnvelopeTransport {
         policy: &GovernancePolicy,
         min_sequence: Option<u64>,
     ) -> Result<Option<(SignedRootManifest, VerifiedManifestReport)>, ManifestError> {
+        self.fetch_latest_verified_with_rotation(policy, None, min_sequence)
+    }
+
+    /// Queries the Nostr relay for `kind: 30078` events tagged `#d = curator_id` (and the pending
+    /// rotated curator ID when `pending_rotation` is set), verifying every candidate via
+    /// [`SignedRootManifest::verify_with_rotation`].
+    pub fn fetch_latest_verified_with_rotation(
+        &self,
+        policy: &GovernancePolicy,
+        pending_rotation: Option<&KeyRotationNotice>,
+        min_sequence: Option<u64>,
+    ) -> Result<Option<(SignedRootManifest, VerifiedManifestReport)>, ManifestError> {
         let curator_id = policy.canonical_id()?;
+        let mut d_tags = vec![curator_id.clone()];
+        if let Some(rot) = pending_rotation {
+            let next_id = rot.next_governance.canonical_id()?;
+            if next_id != curator_id {
+                d_tags.push(next_id);
+            }
+        }
         let mut ws = WsClient::connect(&self.relay_url, self.socks5_proxy.as_deref(), self.timeout)?;
 
         let sub_id = "dlib-manifest-sub";
@@ -357,7 +378,7 @@ impl NostrEnvelopeTransport {
             sub_id,
             {
                 "kinds": [NOSTR_MANIFEST_KIND],
-                "#d": [curator_id],
+                "#d": d_tags,
                 "limit": 32
             }
         ]);
@@ -373,7 +394,11 @@ impl NostrEnvelopeTransport {
                     if let Some(ev_val) = arr.get(2) {
                         if let Ok(ev) = serde_json::from_value::<NostrManifestEvent>(ev_val.clone()) {
                             if let Ok(manifest) = ev.extract_manifest() {
-                                if let Ok(report) = manifest.verify(policy, min_sequence) {
+                                if let Ok((report, _)) = manifest.verify_with_rotation(
+                                    policy,
+                                    pending_rotation,
+                                    min_sequence,
+                                ) {
                                     let replace = match &best {
                                         None => true,
                                         Some((_, prev)) => report.sequence > prev.sequence,
@@ -444,6 +469,15 @@ impl TorOnionHttpTransport {
         policy: &GovernancePolicy,
         min_sequence: Option<u64>,
     ) -> Result<(SignedRootManifest, VerifiedManifestReport), ManifestError> {
+        self.fetch_verified_with_rotation(policy, None, min_sequence)
+    }
+
+    pub fn fetch_verified_with_rotation(
+        &self,
+        policy: &GovernancePolicy,
+        pending_rotation: Option<&KeyRotationNotice>,
+        min_sequence: Option<u64>,
+    ) -> Result<(SignedRootManifest, VerifiedManifestReport), ManifestError> {
         let trimmed = self.url.trim();
         let path_part = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
         let already_json = path_part.to_ascii_lowercase().ends_with(".json");
@@ -484,7 +518,7 @@ impl TorOnionHttpTransport {
                 }
             }
         };
-        let report = manifest.verify(policy, min_sequence)?;
+        let (report, _) = manifest.verify_with_rotation(policy, pending_rotation, min_sequence)?;
         Ok((manifest, report))
     }
 }
@@ -1015,8 +1049,17 @@ impl LocalFileMirrorTransport {
         policy: &GovernancePolicy,
         min_sequence: Option<u64>,
     ) -> Result<(SignedRootManifest, VerifiedManifestReport), ManifestError> {
+        self.fetch_verified_with_rotation(policy, None, min_sequence)
+    }
+
+    pub fn fetch_verified_with_rotation(
+        &self,
+        policy: &GovernancePolicy,
+        pending_rotation: Option<&KeyRotationNotice>,
+        min_sequence: Option<u64>,
+    ) -> Result<(SignedRootManifest, VerifiedManifestReport), ManifestError> {
         let manifest = SignedRootManifest::load_json(&self.path)?;
-        let report = manifest.verify(policy, min_sequence)?;
+        let (report, _) = manifest.verify_with_rotation(policy, pending_rotation, min_sequence)?;
         Ok((manifest, report))
     }
 }
@@ -1097,39 +1140,115 @@ impl MultiTransportResolver {
         policy: &GovernancePolicy,
         min_sequence: Option<u64>,
     ) -> Result<MultiTransportResolution, ManifestError> {
+        self.resolve_with_rotation(policy, None, min_sequence)
+    }
+
+    /// Same as [`Self::resolve`], but additionally enforces an irrevocable `pending_rotation`:
+    /// - Full manifests at `sequence >= effective_sequence` are verified exclusively against
+    ///   `pending_rotation.next_governance`.
+    /// - Non-authoritative 1-of-1 `BEP 44` DHT pointers on M-of-N quorums (and retiring-key
+    ///   pointers at/after `effective_sequence`) can NEVER win resolution or advance anti-rollback
+    ///   watermarks.
+    pub fn resolve_with_rotation(
+        &self,
+        policy: &GovernancePolicy,
+        pending_rotation: Option<&KeyRotationNotice>,
+        min_sequence: Option<u64>,
+    ) -> Result<MultiTransportResolution, ManifestError> {
         let curator_id = policy.canonical_id()?;
+        let next_curator_id = pending_rotation
+            .map(|r| r.next_governance.canonical_id())
+            .transpose()?;
         let mut watermarks = match &self.watermark_path {
             Some(p) => Some(AntiRollbackWatermarkStore::load_or_default(p)?),
             None => None,
         };
-        let stored_min = watermarks
-            .as_ref()
-            .and_then(|w| w.min_sequence_for(&curator_id));
+        let stored_min = watermarks.as_ref().and_then(|w| {
+            let cur = w.min_sequence_for(&curator_id);
+            let next = next_curator_id
+                .as_deref()
+                .and_then(|nid| w.min_sequence_for(nid));
+            match (cur, next) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        });
         let effective_min = match (min_sequence, stored_min) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        let dht_authoritative = policy.bep44_is_authoritative()?;
 
         let mut outcomes = Vec::new();
         let mut best_manifest: Option<(String, SignedRootManifest, VerifiedManifestReport)> = None;
-        let mut verified_dht: Option<CompactDhtPointer> = None;
+        let mut authoritative_dht: Option<CompactDhtPointer> = None;
+        let mut advisory_dht: Option<CompactDhtPointer> = None;
 
         // 1. Primary: Mainline DHT BEP 44 / PKARR
         if let Some(ref dht) = self.dht {
             match dht.resolve_verified(policy, effective_min) {
                 Ok(Some((ptr, _))) => {
-                    outcomes.push(TransportOutcome {
-                        transport: "bep44-dht".into(),
-                        verified: true,
-                        sequence: Some(ptr.sequence),
-                        detail: format!(
-                            "verified BEP 44 pointer (base={})",
-                            ptr.base_index_bt2_uri()
-                        ),
-                    });
-                    verified_dht = Some(ptr);
+                    if let Some(rot) = pending_rotation {
+                        if ptr.sequence >= rot.effective_sequence {
+                            outcomes.push(TransportOutcome {
+                                transport: "bep44-dht".into(),
+                                verified: false,
+                                sequence: Some(ptr.sequence),
+                                detail: format!(
+                                    "ignored superseded retiring-key BEP 44 pointer at seq {} >= key rotation effective_sequence {}",
+                                    ptr.sequence, rot.effective_sequence
+                                ),
+                            });
+                        } else if !dht_authoritative {
+                            outcomes.push(TransportOutcome {
+                                transport: "bep44-dht".into(),
+                                verified: false,
+                                sequence: Some(ptr.sequence),
+                                detail: format!(
+                                    "advisory 1-of-1 BEP 44 pointer cannot satisfy {}-of-N quorum or advance anti-rollback watermark",
+                                    policy.required_threshold()
+                                ),
+                            });
+                            advisory_dht = Some(ptr);
+                        } else {
+                            outcomes.push(TransportOutcome {
+                                transport: "bep44-dht".into(),
+                                verified: true,
+                                sequence: Some(ptr.sequence),
+                                detail: format!(
+                                    "verified BEP 44 pointer (base={})",
+                                    ptr.base_index_bt2_uri()
+                                ),
+                            });
+                            authoritative_dht = Some(ptr);
+                        }
+                    } else if !dht_authoritative {
+                        outcomes.push(TransportOutcome {
+                            transport: "bep44-dht".into(),
+                            verified: false,
+                            sequence: Some(ptr.sequence),
+                            detail: format!(
+                                "advisory 1-of-1 BEP 44 pointer cannot satisfy {}-of-N quorum or advance anti-rollback watermark",
+                                policy.required_threshold()
+                            ),
+                        });
+                        advisory_dht = Some(ptr);
+                    } else {
+                        outcomes.push(TransportOutcome {
+                            transport: "bep44-dht".into(),
+                            verified: true,
+                            sequence: Some(ptr.sequence),
+                            detail: format!(
+                                "verified BEP 44 pointer (base={})",
+                                ptr.base_index_bt2_uri()
+                            ),
+                        });
+                        authoritative_dht = Some(ptr);
+                    }
                 }
                 Ok(None) => {
                     outcomes.push(TransportOutcome {
@@ -1153,7 +1272,11 @@ impl MultiTransportResolver {
         // 2. Secondary: Nostr relays (kind: 30078)
         for relay in &self.nostr_relays {
             let label = format!("nostr:{}", relay.relay_url());
-            match relay.fetch_latest_verified(policy, effective_min) {
+            match relay.fetch_latest_verified_with_rotation(
+                policy,
+                pending_rotation,
+                effective_min,
+            ) {
                 Ok(Some((m, rep))) => {
                     outcomes.push(TransportOutcome {
                         transport: label.clone(),
@@ -1189,7 +1312,7 @@ impl MultiTransportResolver {
         // 3. Secondary: Tor .onion (SOCKS5h) / HTTP mirrors
         for mirror in &self.http_mirrors {
             let label = format!("http:{}", mirror.url());
-            match mirror.fetch_verified(policy, effective_min) {
+            match mirror.fetch_verified_with_rotation(policy, pending_rotation, effective_min) {
                 Ok((m, rep)) => {
                     outcomes.push(TransportOutcome {
                         transport: label.clone(),
@@ -1217,7 +1340,7 @@ impl MultiTransportResolver {
         // 4. Local/synced file mirrors
         for mirror in &self.file_mirrors {
             let label = format!("file:{}", mirror.path().display());
-            match mirror.fetch_verified(policy, effective_min) {
+            match mirror.fetch_verified_with_rotation(policy, pending_rotation, effective_min) {
                 Ok((m, rep)) => {
                     outcomes.push(TransportOutcome {
                         transport: label.clone(),
@@ -1242,34 +1365,56 @@ impl MultiTransportResolver {
             }
         }
 
-        let (winning_transport, winning_sequence, manifest, manifest_report, dht_ahead) =
-            match (best_manifest, &verified_dht) {
-                (Some((t, m, rep)), Some(ptr)) => {
-                    if ptr.sequence > rep.sequence {
-                        ("bep44-dht".to_owned(), ptr.sequence, Some(m), Some(rep), true)
-                    } else {
-                        (t, rep.sequence, Some(m), Some(rep), false)
-                    }
-                }
-                (Some((t, m, rep)), None) => (t, rep.sequence, Some(m), Some(rep), false),
-                (None, Some(ptr)) => ("bep44-dht".to_owned(), ptr.sequence, None, None, true),
-                (None, None) => return Err(ManifestError::Unresolvable),
-            };
-
-        if let (Some(ref mut wm), Some(ref path)) = (&mut watermarks, &self.watermark_path) {
-            wm.advance(&curator_id, winning_sequence)?;
-            wm.save_atomic(path)?;
-        }
-
-        Ok(MultiTransportResolution {
-            curator_id,
+        let (
             winning_transport,
             winning_sequence,
             manifest,
             manifest_report,
-            dht_base_index_bt2: verified_dht.as_ref().map(CompactDhtPointer::base_index_bt2_uri),
-            dht_sequence: verified_dht.as_ref().map(|p| p.sequence),
-            dht_payload_sha256: verified_dht
+            exposed_dht,
+            dht_ahead,
+        ) = match (best_manifest, authoritative_dht) {
+            (Some((t, m, rep)), Some(ptr)) => {
+                if ptr.sequence > rep.sequence {
+                    ("bep44-dht".to_owned(), ptr.sequence, Some(m), Some(rep), Some(ptr), true)
+                } else {
+                    (t, rep.sequence, Some(m), Some(rep), Some(ptr), false)
+                }
+            }
+            (Some((t, m, rep)), None) => {
+                // Only expose an advisory non-authoritative DHT pointer if it matches the
+                // quorum-verified manifest verbatim (same sequence and payload SHA-256).
+                let matching_advisory = advisory_dht.filter(|ptr| {
+                    ptr.sequence == rep.sequence
+                        && ptr.manifest_payload_sha256_hex() == rep.payload_sha256_hex
+                });
+                (t, rep.sequence, Some(m), Some(rep), matching_advisory, false)
+            }
+            (None, Some(ptr)) => ("bep44-dht".to_owned(), ptr.sequence, None, None, Some(ptr), true),
+            (None, None) => return Err(ManifestError::Unresolvable),
+        };
+
+        let winning_curator_id = manifest_report
+            .as_ref()
+            .map(|r| r.curator_id.clone())
+            .unwrap_or_else(|| curator_id.clone());
+
+        if let (Some(ref mut wm), Some(ref path)) = (&mut watermarks, &self.watermark_path) {
+            wm.advance(&curator_id, winning_sequence)?;
+            if winning_curator_id != curator_id {
+                wm.advance(&winning_curator_id, winning_sequence)?;
+            }
+            wm.save_atomic(path)?;
+        }
+
+        Ok(MultiTransportResolution {
+            curator_id: winning_curator_id,
+            winning_transport,
+            winning_sequence,
+            manifest,
+            manifest_report,
+            dht_base_index_bt2: exposed_dht.as_ref().map(CompactDhtPointer::base_index_bt2_uri),
+            dht_sequence: exposed_dht.as_ref().map(|p| p.sequence),
+            dht_payload_sha256: exposed_dht
                 .as_ref()
                 .map(CompactDhtPointer::manifest_payload_sha256_hex),
             dht_ahead_of_mirrors: dht_ahead,
@@ -2345,5 +2490,145 @@ mod tests {
             "expected directory mirror to fetch /catalog/root_manifest.json, got: {}",
             requested_path.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn live_loopback_dht_single_key_cannot_bypass_m_of_n_quorum_or_brick_watermark() {
+        let dir = tempdir().unwrap();
+        let cfg = loopback_dht_session_config();
+        let nodes: Vec<Arc<LibtorrentSession>> = (0..4)
+            .map(|_| Arc::new(LibtorrentSession::new(&cfg).unwrap()))
+            .collect();
+        let ports: Vec<u16> = nodes.iter().map(|n| n.listen_port()).collect();
+        for (i, node) in nodes.iter().enumerate() {
+            for (j, &p) in ports.iter().enumerate() {
+                if i != j {
+                    node.add_dht_node("127.0.0.1", p).unwrap();
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(800));
+
+        let k1 = CuratorKeypair::generate().unwrap();
+        let k2 = CuratorKeypair::generate().unwrap();
+        let k3 = CuratorKeypair::generate().unwrap();
+        let policy = GovernancePolicy::threshold_quorum(
+            2,
+            vec![
+                k1.public_key_bytes(),
+                k2.public_key_bytes(),
+                k3.public_key_bytes(),
+            ],
+            Some(k1.public_key_bytes()),
+        )
+        .unwrap();
+        let cid = policy.canonical_id().unwrap();
+
+        // Compromised single key k1 publishes a valid BEP 44 pointer with seq = i64::MAX
+        // and a malicious base_index_bt2 directly to the live loopback DHT mesh.
+        let evil_manifest = make_manifest(cid.clone(), i64::MAX as u64, 0xee, &[&k1]);
+        let dht_pub = LibtorrentBep44Transport::with_default_salt(
+            Arc::clone(&nodes[0]),
+            Duration::from_secs(10),
+        );
+        let pub_rep = dht_pub.publish(&k1, &evil_manifest, None).unwrap();
+        assert!(pub_rep.dht_nodes_stored >= 1);
+
+        // Genuine 2-of-3 quorum manifest at seq=12 on a mirror.
+        let genuine_12 = make_manifest(cid.clone(), 12, 0x12, &[&k2, &k3]);
+        let mirror_path = dir.path().join("quorum_12.json");
+        genuine_12.save_json(&mirror_path).unwrap();
+
+        let wm_path = dir.path().join("watermarks.json");
+        let dht_reader = LibtorrentBep44Transport::with_default_salt(
+            Arc::clone(&nodes[3]),
+            Duration::from_secs(10),
+        );
+
+        // 1. DHT-only resolution MUST fail Unresolvable and MUST NOT touch watermarks.json!
+        let dht_only = MultiTransportResolver::new()
+            .with_dht(LibtorrentBep44Transport::with_default_salt(
+                Arc::clone(&nodes[2]),
+                Duration::from_secs(10),
+            ))
+            .with_watermark_store(&wm_path);
+        assert!(matches!(
+            dht_only.resolve(&policy, None),
+            Err(ManifestError::Unresolvable)
+        ));
+        let wm_empty = AntiRollbackWatermarkStore::load_or_default(&wm_path).unwrap();
+        assert_eq!(wm_empty.min_sequence_for(&cid), None);
+
+        // 2. DHT + mirror MUST select the 2-of-3 quorum manifest at seq=12, NOT i64::MAX,
+        //    never leak the attacker's dht_base_index_bt2, and advance watermark only to 12.
+        let resolver = MultiTransportResolver::new()
+            .with_dht(dht_reader)
+            .add_file_mirror(LocalFileMirrorTransport::new(&mirror_path))
+            .with_watermark_store(&wm_path);
+        let res = resolver.resolve(&policy, None).unwrap();
+        assert_eq!(res.winning_sequence, 12);
+        assert!(!res.dht_ahead_of_mirrors);
+        assert!(res.dht_base_index_bt2.is_none());
+        assert_eq!(res.manifest.as_ref(), Some(&genuine_12));
+        let wm_after_12 = AntiRollbackWatermarkStore::load_or_default(&wm_path).unwrap();
+        assert_eq!(wm_after_12.min_sequence_for(&cid), Some(12));
+
+        // 3. Subsequent legitimate 2-of-3 manifest at seq=13 MUST still succeed!
+        let genuine_13 = make_manifest(cid.clone(), 13, 0x13, &[&k2, &k3]);
+        genuine_13.save_json(&mirror_path).unwrap();
+        let res13 = MultiTransportResolver::new()
+            .add_file_mirror(LocalFileMirrorTransport::new(&mirror_path))
+            .with_watermark_store(&wm_path)
+            .resolve(&policy, None)
+            .unwrap();
+        assert_eq!(res13.winning_sequence, 13);
+    }
+
+    #[test]
+    fn resolve_with_rotation_rejects_retiring_key_at_cutoff_and_accepts_new_quorum() {
+        let dir = tempdir().unwrap();
+        let old_k = CuratorKeypair::generate().unwrap();
+        let new_k1 = CuratorKeypair::generate().unwrap();
+        let new_k2 = CuratorKeypair::generate().unwrap();
+        let old_gov = GovernancePolicy::single_key(&old_k.public_key_bytes());
+        let new_gov = GovernancePolicy::threshold_quorum(
+            2,
+            vec![new_k1.public_key_bytes(), new_k2.public_key_bytes()],
+            None,
+        )
+        .unwrap();
+        let old_id = old_gov.canonical_id().unwrap();
+        let new_id = new_gov.canonical_id().unwrap();
+        let rot = KeyRotationNotice {
+            next_governance: new_gov.clone(),
+            effective_sequence: 11,
+            reason: Some("Rotate to 2-of-2".into()),
+        };
+
+        // Mirror A serves compromised retiring key's manifest at cutoff seq=11 (MUST be rejected).
+        let old_m11_path = dir.path().join("old_11.json");
+        make_manifest(old_k.ed25519_uri(), 11, 0xee, &[&old_k])
+            .save_json(&old_m11_path)
+            .unwrap();
+        // Mirror B serves genuine new quorum manifest at cutoff seq=11 (MUST win).
+        let new_m11 = make_manifest(new_id.clone(), 11, 0xaa, &[&new_k1, &new_k2]);
+        let new_m11_path = dir.path().join("new_11.json");
+        new_m11.save_json(&new_m11_path).unwrap();
+
+        let wm_path = dir.path().join("wm.json");
+        let res = MultiTransportResolver::new()
+            .add_file_mirror(LocalFileMirrorTransport::new(&old_m11_path))
+            .add_file_mirror(LocalFileMirrorTransport::new(&new_m11_path))
+            .with_watermark_store(&wm_path)
+            .resolve_with_rotation(&old_gov, Some(&rot), Some(10))
+            .unwrap();
+
+        assert_eq!(res.winning_sequence, 11);
+        assert_eq!(res.curator_id, new_id);
+        assert_eq!(res.manifest.as_ref(), Some(&new_m11));
+
+        let wm = AntiRollbackWatermarkStore::load_or_default(&wm_path).unwrap();
+        assert_eq!(wm.min_sequence_for(&old_id), Some(11));
+        assert_eq!(wm.min_sequence_for(&new_id), Some(11));
     }
 }

@@ -19,6 +19,17 @@ pub struct SampleBootstrapResult {
     pub shard_dir: PathBuf,
 }
 
+fn load_or_create_sample_key(path: &std::path::Path, label: &str) -> Result<CuratorKeypair, String> {
+    if path.is_file() {
+        if let Ok((kp, _)) = CuratorKeypair::load_key_file(path) {
+            return Ok(kp);
+        }
+    }
+    let kp = CuratorKeypair::generate().map_err(|e| e.to_string())?;
+    let _ = kp.save_key_file(path, label);
+    Ok(kp)
+}
+
 /// Compiles a verified public-domain sample catalog (EPUB + PDF) and subscribes two independent
 /// curators so federated search, 1-click reader opening, and KOReader OPDS sync work immediately.
 pub fn bootstrap_sample_public_domain_library(
@@ -215,9 +226,9 @@ pub fn bootstrap_sample_public_domain_library(
     )
     .map_err(|e| e.to_string())?;
 
-    let k1 = CuratorKeypair::generate().map_err(|e| e.to_string())?;
-    let k2 = CuratorKeypair::generate().map_err(|e| e.to_string())?;
-    let k3 = CuratorKeypair::generate().map_err(|e| e.to_string())?;
+    let k1 = load_or_create_sample_key(&sample_root.join("sample_k1.key.json"), "sample-science")?;
+    let k2 = load_or_create_sample_key(&sample_root.join("sample_k2.key.json"), "sample-classics")?;
+    let k3 = load_or_create_sample_key(&sample_root.join("sample_k3.key.json"), "sample-errata")?;
 
     // Compile a 3rd sample shard vouched for via Web-of-Trust `recommended_curators`
     // so new users can test 1-click recommended curator discovery immediately!

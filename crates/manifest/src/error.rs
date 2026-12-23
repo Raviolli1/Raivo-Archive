@@ -20,6 +20,12 @@ pub enum ManifestError {
     UnauthorizedSigner(String),
     #[error("invalid governance policy: {0}")]
     InvalidGovernancePolicy(String),
+    #[error("curator alias '{alias}' is already pinned to {existing_curator_id} and cannot be overwritten by {incoming_curator_id}")]
+    AliasCollision {
+        alias: String,
+        existing_curator_id: String,
+        incoming_curator_id: String,
+    },
     #[error("unsupported manifest schema version {0}")]
     UnsupportedSchemaVersion(u32),
     #[error("invalid manifest field '{field}': {reason}")]

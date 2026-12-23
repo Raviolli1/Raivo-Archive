@@ -22,6 +22,10 @@ on:
         description: "Public-domain classics distilled into a real .rpk solid pack + Stage A raivo-dict-en-prose-v1.zdict (0 = disable)"
         required: false
         default: "30"
+      min_sequence:
+        description: "Optional minimum manifest sequence floor"
+        required: false
+        default: "0"
 
 permissions:
   contents: write
@@ -112,17 +116,74 @@ jobs:
 
       - name: Determine next monotonic manifest sequence number
         id: seq
+        env:
+          GH_PAGES_REMOTE: "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          MIN_SEQ_INPUT: ${{ inputs.min_sequence || '0' }}
         run: |
-          NEXT_SEQ=1
-          LIVE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/catalog/root_manifest.json"
-          if curl -fsSL --max-time 15 "$LIVE_URL" -o /tmp/starter_build/prev_manifest.json 2>/dev/null; then
-            PREV_SEQ=$(python3 -c 'import json; d=json.load(open("/tmp/starter_build/prev_manifest.json")); print(int(d["payload"]["sequence"]))' 2>/dev/null || echo 0)
-            if [ "$PREV_SEQ" -ge 1 ]; then
-              NEXT_SEQ=$((PREV_SEQ + 1))
-            fi
+          set -euo pipefail
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          LIVE_URL="https://${OWNER_LOWER}.github.io/${{ github.event.repository.name }}/catalog/root_manifest.json"
+
+          # Validate optional floor input is a non-negative integer.
+          if ! [[ "$MIN_SEQ_INPUT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid min_sequence input '$MIN_SEQ_INPUT' (expected non-negative integer)."
+            exit 1
           fi
+
+          # Fail closed if git ls-remote fails due to network/auth error (do NOT swallow errors).
+          LS_OUT=$(git ls-remote --heads "$GH_PAGES_REMOTE" refs/heads/gh-pages)
+          PREV_GH_PAGES_SHA=$(printf '%s\n' "$LS_OUT" | awk '{print $1}')
+
+          if [ -n "$PREV_GH_PAGES_SHA" ]; then
+            git fetch --no-tags --depth=1 "$GH_PAGES_REMOTE" refs/heads/gh-pages:refs/remotes/origin/gh-pages
+            git show refs/remotes/origin/gh-pages:catalog/root_manifest.json > /tmp/starter_build/prev_git_manifest.json
+            GIT_SEQ=$(python3 -c '
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          seq = int(d["payload"]["sequence"])
+          if seq < 1:
+              raise SystemExit("prev gh-pages manifest sequence must be >= 1")
+          print(seq)
+          ' /tmp/starter_build/prev_git_manifest.json)
+          else
+            GIT_SEQ=0
+          fi
+
+          HTTP_CODE=$(curl -sS --retry 3 --retry-delay 3 --max-time 15 -o /tmp/starter_build/prev_live_manifest.json -w '%{http_code}' "$LIVE_URL" || echo "000")
+          if [ "$HTTP_CODE" = "200" ]; then
+            LIVE_SEQ=$(python3 -c '
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          seq = int(d["payload"]["sequence"])
+          if seq < 1:
+              raise SystemExit("live Pages manifest sequence must be >= 1")
+          print(seq)
+          ' /tmp/starter_build/prev_live_manifest.json)
+            if [ "$LIVE_SEQ" -gt "$GIT_SEQ" ]; then
+              PREV_SEQ="$LIVE_SEQ"
+            else
+              PREV_SEQ="$GIT_SEQ"
+            fi
+          elif [ -z "$PREV_GH_PAGES_SHA" ] && [ "$HTTP_CODE" != "404" ]; then
+            echo "::error::Cannot verify initial bootstrap: live Pages returned HTTP $HTTP_CODE"
+            exit 1
+          else
+            PREV_SEQ="$GIT_SEQ"
+          fi
+
+          NEXT_SEQ=$((PREV_SEQ + 1))
+          if [ "$MIN_SEQ_INPUT" -gt "$NEXT_SEQ" ]; then
+            NEXT_SEQ="$MIN_SEQ_INPUT"
+          fi
+          if [ "$NEXT_SEQ" -le "$PREV_SEQ" ] || [ "$NEXT_SEQ" -lt 1 ]; then
+            echo "::error::Computed NEXT_SEQ=$NEXT_SEQ is not strictly greater than PREV_SEQ=$PREV_SEQ"
+            exit 1
+          fi
+
+          echo "prev_sequence=$PREV_SEQ" >> "$GITHUB_OUTPUT"
           echo "next_sequence=$NEXT_SEQ" >> "$GITHUB_OUTPUT"
-          echo "Publishing monotonic manifest sequence #$NEXT_SEQ"
+          echo "prev_gh_pages_sha=$PREV_GH_PAGES_SHA" >> "$GITHUB_OUTPUT"
+          echo "Publishing monotonic manifest sequence #$NEXT_SEQ (prev=#$PREV_SEQ, git=#$GIT_SEQ, http=$HTTP_CODE)"
 
       - name: Sign root_manifest.json and assemble static GitHub Pages bundle
         env:
@@ -183,12 +244,28 @@ jobs:
             --out-site-dir /tmp/starter_build/site
 
       - name: Publish static site to gh-pages branch
+        env:
+          PREV_SEQ: ${{ steps.seq.outputs.prev_sequence }}
+          NEXT_SEQ: ${{ steps.seq.outputs.next_sequence }}
+          PREV_GH_PAGES_SHA: ${{ steps.seq.outputs.prev_gh_pages_sha }}
+          GH_PAGES_REMOTE: "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
         run: |
+          set -euo pipefail
+          python3 -c '
+          import json, sys
+          d = json.load(open("/tmp/starter_build/site/catalog/root_manifest.json"))
+          actual = int(d["payload"]["sequence"])
+          prev_seq = int(sys.argv[1])
+          next_seq = int(sys.argv[2])
+          if actual != next_seq or actual <= prev_seq:
+              raise SystemExit(f"manifest sequence mismatch: actual={actual}, expected={next_seq}, prev={prev_seq}")
+          ' "$PREV_SEQ" "$NEXT_SEQ"
+
           cd /tmp/starter_build/site
           git init -b gh-pages
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Publish Public-Domain Starter Catalog seq #${{ steps.seq.outputs.next_sequence }}"
-          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          git push --force origin gh-pages
+          git commit -m "Publish Public-Domain Starter Catalog seq #${NEXT_SEQ}"
+          git remote add origin "$GH_PAGES_REMOTE"
+          git push --force-with-lease="refs/heads/gh-pages:${PREV_GH_PAGES_SHA}" origin gh-pages
