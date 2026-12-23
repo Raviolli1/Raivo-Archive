@@ -964,6 +964,11 @@ mod tests {
     #[test]
     fn public_download_and_verify_rejects_missing_checksums_untrusted_url_and_bad_filename() {
         let tmp = tempdir().unwrap();
+        let os_asset_name = match std::env::consts::OS {
+            "windows" => "Raivo.Archive_0.16.1_x64_en-US.msi",
+            "macos" => "Raivo.Archive_0.16.1_aarch64.dmg",
+            _ => "Raivo.Archive_0.16.1_amd64.AppImage",
+        };
         let base_check = UpdateCheckResult {
             current_version: "0.16.0".into(),
             latest_version: "0.16.1".into(),
@@ -972,11 +977,10 @@ mod tests {
             release_url: "https://github.com/Raviolli1/Raivo-Archive/releases/tag/v0.16.1".into(),
             release_notes: String::new(),
             published_at: None,
-            installer_asset_name: Some("Raivo.Archive_0.16.1_amd64.AppImage".into()),
-            installer_download_url: Some(
-                "https://github.com/Raviolli1/Raivo-Archive/releases/download/v0.16.1/Raivo.Archive_0.16.1_amd64.AppImage"
-                    .into(),
-            ),
+            installer_asset_name: Some(os_asset_name.into()),
+            installer_download_url: Some(format!(
+                "https://github.com/Raviolli1/Raivo-Archive/releases/download/v0.16.1/{os_asset_name}"
+            )),
             installer_size_bytes: Some(128),
             checksums_url: Some(
                 "https://github.com/Raviolli1/Raivo-Archive/releases/download/v0.16.1/SHA256SUMS.txt"
@@ -995,14 +999,37 @@ mod tests {
 
         // 2. Arbitrary attacker download URL MUST be rejected before any network call.
         let mut evil_url = base_check.clone();
-        evil_url.installer_download_url = Some("https://evil.invalid/Raivo.AppImage".into());
+        evil_url.installer_download_url = Some(format!("https://evil.invalid/{os_asset_name}"));
         let err = download_and_verify_update(&evil_url, tmp.path(), None, Duration::from_secs(2))
             .unwrap_err();
         assert!(err.to_string().contains("official GitHub Releases"));
 
+        for (target_os, asset) in [
+            ("windows", "Raivo.Archive_0.16.1_x64_en-US.msi"),
+            ("macos", "Raivo.Archive_0.16.1_aarch64.dmg"),
+            ("linux", "Raivo.Archive_0.16.1_amd64.AppImage"),
+        ] {
+            let mut target_evil = base_check.clone();
+            target_evil.installer_asset_name = Some(asset.into());
+            target_evil.installer_download_url = Some(format!("https://evil.invalid/{asset}"));
+            let err = download_and_verify_update_inner(
+                &target_evil,
+                tmp.path(),
+                None,
+                Duration::from_secs(2),
+                target_os,
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("official GitHub Releases"),
+                "expected GitHub Releases rejection for {target_os}/{asset}, got: {err}"
+            );
+        }
+
         // 3. Loopback HTTP URL MUST be rejected in the public production entry point.
         let mut local_http = base_check.clone();
-        local_http.installer_download_url = Some("http://127.0.0.1:9/Raivo.AppImage".into());
+        local_http.installer_download_url = Some(format!("http://127.0.0.1:9/{os_asset_name}"));
         assert!(
             download_and_verify_update(&local_http, tmp.path(), None, Duration::from_secs(2))
                 .is_err()
