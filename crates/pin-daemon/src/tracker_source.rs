@@ -153,14 +153,18 @@ impl SwarmTrackerCatalogResolver {
     ///   - `Socks5`: routes strictly through the configured `SOCKS5h` proxy.
     ///   - `I2pSam`: fails closed for remote URLs unless `--manifest-proxy` is set.
     pub fn resolve_candidates(&self) -> SwarmTrackerResolutionSummary {
+        let clean_proxy = self
+            .manifest_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let (allow_direct_http, effective_proxy): (bool, Option<String>) = match &self.transport {
             PrivacyTransport::Clearnet { .. } | PrivacyTransport::WireGuardInterface { .. } => {
-                (true, self.manifest_proxy.clone())
+                (true, clean_proxy)
             }
-            PrivacyTransport::Socks5 { host, port, .. } => {
-                (false, Some(format!("{host}:{port}")))
-            }
-            PrivacyTransport::I2pSam { .. } => (false, self.manifest_proxy.clone()),
+            PrivacyTransport::Socks5 { host, port, .. } => (false, Some(format!("{host}:{port}"))),
+            PrivacyTransport::I2pSam { .. } => (false, clean_proxy),
         };
 
         let mut raw_all = Vec::new();
@@ -172,7 +176,8 @@ impl SwarmTrackerCatalogResolver {
             if trimmed.is_empty() {
                 continue;
             }
-            let is_remote = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+            let low = trimmed.to_ascii_lowercase();
+            let is_remote = low.starts_with("http://") || low.starts_with("https://");
             if is_remote && !allow_direct_http && effective_proxy.is_none() {
                 let mode_name = match &self.transport {
                     PrivacyTransport::I2pSam { .. } => "i2p-sam",

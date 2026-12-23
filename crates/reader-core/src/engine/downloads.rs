@@ -417,6 +417,11 @@ impl ReaderEngine {
             .is_some_and(|r| r.container_type != ContainerType::LooseFile);
 
         // Tier 1: Direct Hot BitTorrent v2 swarm transfer when local .torrent file is available
+        if lock_unpoisoned(&self.session).is_paused() {
+            return Err(ReaderCoreError::DownloadFailed(
+                "P2P downloads are halted while the privacy kill-switch is active".into(),
+            ));
+        }
         if let Some(ref tp) = req.hot_v2_torrent_path {
             if tp.is_file() {
                 self.enter_download_phase(job, control, DownloadState::FetchingHot, 20.0)?;
@@ -500,6 +505,11 @@ impl ReaderEngine {
                 || req.cold_torrent_path.as_ref().is_some_and(|p| p.is_file())
                 || (!self.loopback_mode && record.v1_infohash.is_some());
             if should_try_p2p {
+                if lock_unpoisoned(&self.session).is_paused() {
+                    return Err(ReaderCoreError::DownloadFailed(
+                        "P2P downloads are halted while the privacy kill-switch is active".into(),
+                    ));
+                }
                 let cas_dir = self.slicer_cas_dir();
                 let cfg = build_session_config(&lock_unpoisoned(&self.settings), self.loopback_mode);
                 match HybridArchiveClient::new(&cas_dir, &cfg) {

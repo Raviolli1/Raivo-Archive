@@ -1081,13 +1081,15 @@ fn attach_candidate_to_session(
         session.add_magnet_uri(&magnet, &canon_save, false, false)?
     };
 
-    for url in &cand.web_seeds {
-        let _ = session.add_url_seed(handle_id, url);
-    }
-    for peer in &cand.direct_peers {
-        if let Some((ip, port_str)) = peer.rsplit_once(':') {
-            if let Ok(port) = port_str.parse::<u16>() {
-                let _ = session.connect_peer(handle_id, ip, port);
+    if !session.is_i2p_only() {
+        for url in &cand.web_seeds {
+            let _ = session.add_url_seed(handle_id, url);
+        }
+        for peer in &cand.direct_peers {
+            if let Some((ip, port_str)) = peer.rsplit_once(':') {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    let _ = session.connect_peer(handle_id, ip, port);
+                }
             }
         }
     }

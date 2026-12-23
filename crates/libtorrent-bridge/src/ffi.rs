@@ -122,6 +122,10 @@ pub mod ffi {
         fn pause_session(self: &BridgeSession);
         fn resume_session(self: &BridgeSession);
         fn is_session_paused(self: &BridgeSession) -> bool;
+        fn is_i2p_only(self: &BridgeSession) -> bool;
+        fn is_proxied(self: &BridgeSession) -> bool;
+        fn has_outgoing_interface(self: &BridgeSession) -> bool;
+        fn torrent_is_i2p(self: &BridgeSession, handle_id: i64) -> Result<bool>;
         fn pop_i2p_errors(self: &BridgeSession) -> Vec<String>;
 
         fn add_torrent_bytes(

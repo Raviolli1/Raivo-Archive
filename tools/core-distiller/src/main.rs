@@ -969,10 +969,16 @@ fn run_seed(
     let mut cfg = default_session_config();
     cfg.listen_interfaces = listen.to_string();
     cfg.upload_rate_limit = upload_limit;
-    if let Some(host) = i2p_host {
+    if let Some(host) = i2p_host.map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.listen_interfaces = "127.0.0.1:0".to_string();
+        cfg.enable_dht = false;
+        cfg.enable_lsd = false;
+        cfg.enable_upnp = false;
+        cfg.enable_natpmp = false;
+        cfg.anonymous_mode = true;
         cfg.i2p_hostname = host.to_string();
         cfg.i2p_port = i2p_port;
-        cfg.anonymous_mode = true;
+        cfg.user_agent = String::new();
     }
 
     let session = LibtorrentSession::new(&cfg)?;

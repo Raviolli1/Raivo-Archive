@@ -33,6 +33,10 @@ public:
     void pause_session() const;
     void resume_session() const;
     bool is_session_paused() const;
+    bool is_i2p_only() const;
+    bool is_proxied() const;
+    bool has_outgoing_interface() const;
+    bool torrent_is_i2p(int64_t handle_id) const;
     rust::Vec<rust::String> pop_i2p_errors() const;
 
     int64_t add_torrent_bytes(rust::Slice<const uint8_t> torrent_bytes,

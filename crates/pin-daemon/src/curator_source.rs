@@ -73,6 +73,33 @@ pub fn parse_curator_specs(
     pack_socks5_proxy: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<CuratorSeedSpec>, PinDaemonError> {
+    parse_curator_specs_with_policy(
+        raw,
+        default_dht_salt,
+        extra_relays,
+        extra_mirrors,
+        &PrivacyTransport::Clearnet {
+            listen_interfaces: "0.0.0.0:0".into(),
+            enable_dht: true,
+            dht_loopback_mode: false,
+        },
+        pack_socks5_proxy,
+        timeout,
+    )
+}
+
+/// Parses one curator specification while strictly enforcing `transport` privacy isolation:
+/// remote `http://` / `https://` and `raivo://pack?url=...` fetches fail closed under `I2pSam`
+/// when no non-empty `manifest_proxy` is configured, and route via SOCKS5h in `Socks5` mode.
+pub fn parse_curator_specs_with_policy(
+    raw: &str,
+    default_dht_salt: &str,
+    extra_relays: &[String],
+    extra_mirrors: &[String],
+    transport: &PrivacyTransport,
+    manifest_proxy: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<CuratorSeedSpec>, PinDaemonError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(PinDaemonError::InvalidCatalog(
@@ -80,8 +107,34 @@ pub fn parse_curator_specs(
         ));
     }
 
+    let clean_proxy = manifest_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let (allow_direct_http, effective_proxy): (bool, Option<String>) = match transport {
+        PrivacyTransport::Clearnet { .. } | PrivacyTransport::WireGuardInterface { .. } => {
+            (true, clean_proxy)
+        }
+        PrivacyTransport::Socks5 { host, port, .. } => (false, Some(format!("{host}:{port}"))),
+        PrivacyTransport::I2pSam { .. } => (false, clean_proxy),
+    };
+
+    let fetch_pack_guarded = |url: &str| -> Result<CuratorPack, PinDaemonError> {
+        if !allow_direct_http && effective_proxy.is_none() {
+            return Err(PinDaemonError::PrivacyPreflightFailed(format!(
+                "refusing clearnet HTTP fetch for remote --curator URL '{url}' while I2P SAM privacy isolation is active (configure --manifest-proxy <host:port> or pass a local file / raivo://subscribe URI)"
+            )));
+        }
+        Ok(fetch_curator_pack_from_url(
+            url,
+            effective_proxy.as_deref(),
+            timeout,
+        )?)
+    };
+
+    let trimmed_low = trimmed.to_ascii_lowercase();
     let mut specs: Vec<CuratorSeedSpec> =
-        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("raivo://") {
+        if trimmed_low.starts_with("raivo://") {
             match parse_raivo_uri(trimmed)? {
                 RaivoLink::Subscribe(inv) => vec![CuratorSeedSpec {
                     alias: inv.alias,
@@ -91,14 +144,10 @@ pub fn parse_curator_specs(
                     mirror_urls: inv.mirror_urls,
                 }],
                 RaivoLink::PackInline(pack) => specs_from_pack(pack),
-                RaivoLink::PackUrl { url, .. } => {
-                    let pack = fetch_curator_pack_from_url(&url, pack_socks5_proxy, timeout)?;
-                    specs_from_pack(pack)
-                }
+                RaivoLink::PackUrl { url, .. } => specs_from_pack(fetch_pack_guarded(&url)?),
             }
-        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            let pack = fetch_curator_pack_from_url(trimmed, pack_socks5_proxy, timeout)?;
-            specs_from_pack(pack)
+        } else if trimmed_low.starts_with("http://") || trimmed_low.starts_with("https://") {
+            specs_from_pack(fetch_pack_guarded(trimmed)?)
         } else if Path::new(trimmed).is_file() {
             let content = fs::read_to_string(trimmed)?;
             if let Ok(pack) = CuratorPack::from_json_str(&content) {
@@ -241,18 +290,24 @@ impl CuratorCatalogResolver {
         let manifests_dir = self.storage_dir.join("resolved_manifests");
         fs::create_dir_all(&manifests_dir)?;
 
+        let clean_proxy = self
+            .manifest_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let (allow_dht, allow_direct_net, effective_proxy): (bool, bool, Option<String>) =
             match &self.transport {
                 PrivacyTransport::Clearnet { enable_dht, .. } => {
-                    (*enable_dht, true, self.manifest_proxy.clone())
+                    (*enable_dht, true, clean_proxy)
                 }
                 PrivacyTransport::WireGuardInterface { enable_dht, .. } => {
-                    (*enable_dht, true, self.manifest_proxy.clone())
+                    (*enable_dht, true, clean_proxy)
                 }
                 PrivacyTransport::Socks5 { host, port, .. } => {
                     (false, false, Some(format!("{host}:{port}")))
                 }
-                PrivacyTransport::I2pSam { .. } => (false, false, self.manifest_proxy.clone()),
+                PrivacyTransport::I2pSam { .. } => (false, false, clean_proxy),
             };
 
         let mut resolved = Vec::new();
@@ -516,5 +571,110 @@ mod tests {
         let r4 = resolver.resolve_candidates(&session).unwrap();
         assert_eq!(r4.resolved[0].sequence, 2);
         assert_eq!(r4.candidates.len(), 2);
+    }
+
+    #[test]
+    fn i2p_parse_curator_specs_fails_closed_for_remote_urls_but_allows_offline_specs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let kp = CuratorKeypair::generate().unwrap();
+        let invite = CuratorInvite {
+            alias: "Offline Curator".into(),
+            governance: GovernancePolicy::single_key(&kp.public_key_bytes()),
+            description: None,
+            trust_priority: 80,
+            dht_salt: BEP44_DEFAULT_SALT.into(),
+            nostr_relays: vec![],
+            mirror_urls: vec![],
+            local_shard_dir: None,
+        };
+        let uri = invite.to_uri().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_bg = Arc::clone(&hit);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok(_) => hit_bg.store(true, Ordering::SeqCst),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let i2p = PrivacyTransport::I2pSam {
+            sam_host: "127.0.0.1".into(),
+            sam_port: 7656,
+            inbound_quantity: 2,
+            outbound_quantity: 2,
+            inbound_length: 2,
+            outbound_length: 2,
+        };
+
+        // Remote HTTP URL with None and Some("") proxy MUST fail closed without connecting!
+        for proxy in [None, Some(""), Some("   ")] {
+            let err = parse_curator_specs_with_policy(
+                &format!("http://{addr}/pack.json"),
+                BEP44_DEFAULT_SALT,
+                &[],
+                &[],
+                &i2p,
+                proxy,
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, PinDaemonError::PrivacyPreflightFailed(_)),
+                "expected PrivacyPreflightFailed, got {err:?}"
+            );
+
+            let pack_url = format!("raivo://pack?url=http%3A%2F%2F{addr}%2Fpack.json");
+            let err2 = parse_curator_specs_with_policy(
+                &pack_url,
+                BEP44_DEFAULT_SALT,
+                &[],
+                &[],
+                &i2p,
+                proxy,
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err2, PinDaemonError::PrivacyPreflightFailed(_)),
+                "expected PrivacyPreflightFailed for raivo://pack?url, got {err2:?}"
+            );
+        }
+
+        // Inline subscribe URI and raw pk: key continue to work offline under I2P.
+        assert!(parse_curator_specs_with_policy(
+            &uri,
+            BEP44_DEFAULT_SALT,
+            &[],
+            &[],
+            &i2p,
+            None,
+            Duration::from_secs(2),
+        )
+        .is_ok());
+        assert!(parse_curator_specs_with_policy(
+            &kp.ed25519_uri(),
+            BEP44_DEFAULT_SALT,
+            &[],
+            &[],
+            &i2p,
+            None,
+            Duration::from_secs(2),
+        )
+        .is_ok());
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        assert!(!hit.load(Ordering::SeqCst), "I2P mode leaked HTTP request before preflight");
     }
 }

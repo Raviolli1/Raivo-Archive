@@ -283,6 +283,28 @@ impl LibtorrentSession {
         self.inner.is_session_paused()
     }
 
+    pub fn is_i2p_only(&self) -> bool {
+        self.inner.is_i2p_only()
+    }
+
+    pub fn is_proxied(&self) -> bool {
+        self.inner.is_proxied()
+    }
+
+    pub fn has_outgoing_interface(&self) -> bool {
+        self.inner.has_outgoing_interface()
+    }
+
+    /// Returns `true` only when no I2P SAM bridge, proxy, or outgoing VPN interface binding
+    /// is configured, meaning direct Rust `TcpStream` connections cannot bypass privacy routing.
+    pub fn allows_direct_clearnet_tcp(&self) -> bool {
+        !self.is_i2p_only() && !self.is_proxied() && !self.has_outgoing_interface()
+    }
+
+    pub fn torrent_is_i2p(&self, handle_id: i64) -> Result<bool, BridgeError> {
+        Ok(self.inner.torrent_is_i2p(handle_id)?)
+    }
+
     /// Drains any `lt::i2p_alert` errors recorded since the last poll.
     pub fn pop_i2p_errors(&self) -> Vec<String> {
         self.inner.pop_i2p_errors()
@@ -722,5 +744,95 @@ mod tests {
         let st_after = harvester.status(harv_h).unwrap();
         assert_eq!(st_after.have_pieces, 0);
         assert_eq!(st_after.total_payload_download, 0);
+    }
+
+    #[test]
+    fn i2p_only_session_isolates_torrents_and_rejects_clearnet_calls() {
+        let dir = tempdir().unwrap();
+        let sample = dir.path().join("i2p_sample.bin");
+        fs::write(&sample, vec![0x5au8; 32_768]).unwrap();
+        let created = create_torrent(
+            &sample,
+            16_384,
+            true,
+            vec!["https://example.org/clearnet-seed.bin".into()],
+            "i2p-isolation-test",
+        )
+        .unwrap();
+
+        let mut cfg = loopback_session_config();
+        cfg.i2p_hostname = "127.0.0.1".into();
+        cfg.i2p_port = 1;
+        cfg.enable_dht = true; // Must be forcibly overridden by BridgeSession!
+        cfg.enable_lsd = true;
+        cfg.enable_upnp = true;
+        cfg.enable_natpmp = true;
+
+        let session = LibtorrentSession::new(&cfg).unwrap();
+        assert!(session.is_i2p_only());
+        assert!(!session.allows_direct_clearnet_tcp());
+
+        // .torrent with clearnet WebSeed must be tagged i2p_torrent and stripped of WebSeeds.
+        let hid = session
+            .add_torrent_bytes(&created.torrent_bytes, dir.path(), false, false, true)
+            .unwrap();
+        assert!(session.torrent_is_i2p(hid).unwrap());
+        let exported = session.export_torrent_bytes(hid).unwrap();
+        let exported_meta = TorrentMeta::from_bytes(&exported).unwrap();
+        assert_eq!(
+            exported_meta.v2_infohash_hex().as_deref(),
+            Some(created.v2_infohash.as_str())
+        );
+        assert!(
+            !exported
+                .windows(b"clearnet-seed.bin".len())
+                .any(|w| w == b"clearnet-seed.bin"),
+            "clearnet WebSeeds must be stripped in I2P-only mode"
+        );
+        assert!(
+            !exported
+                .windows(b"url-list".len())
+                .any(|w| w == b"url-list"),
+            "exported torrent must not carry url-list in I2P-only mode"
+        );
+
+        // Bare clearnet magnet with clearnet tracker + WebSeed + .i2p tracker must be tagged i2p_torrent.
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\
+            &tr=http%3A%2F%2Ftracker.example.org%2Fannounce\
+            &ws=https%3A%2F%2Fexample.org%2Fbook.epub\
+            &tr=http%3A%2F%2Flegit.i2p%2Fannounce";
+        let mhid = session
+            .add_magnet_uri(magnet, dir.path(), false, true)
+            .unwrap();
+        assert!(session.torrent_is_i2p(mhid).unwrap());
+
+        // Every direct clearnet peer, WebSeed, and Mainline DHT call MUST fail closed.
+        assert!(session.connect_peer(hid, "127.0.0.1", 6881).is_err());
+        assert!(session
+            .add_url_seed(hid, "https://example.org/leak.bin")
+            .is_err());
+        assert!(session
+            .dht_get_peers_blocking(
+                "0123456789abcdef0123456789abcdef01234567",
+                Duration::from_millis(50)
+            )
+            .is_err());
+        assert!(session.add_dht_node("127.0.0.1", 6881).is_err());
+        assert!(session
+            .dht_announce("0123456789abcdef0123456789abcdef01234567", 6881, true)
+            .is_err());
+        assert!(session
+            .dht_get_mutable_bep44(&[1u8; 32], "salt", Duration::from_millis(50))
+            .is_err());
+        assert!(session
+            .dht_put_mutable_bep44(&[1u8; 32], "salt", 1, b"i1e", &[2u8; 64], Duration::from_millis(50))
+            .is_err());
+        assert!(session
+            .dht_scrape_bep33_blocking(
+                "0123456789abcdef0123456789abcdef01234567",
+                &[],
+                Duration::from_millis(50)
+            )
+            .is_err());
     }
 }

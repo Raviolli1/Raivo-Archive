@@ -447,12 +447,63 @@ pub fn probe_network_interface(interface: &str) -> Result<String, PinDaemonError
     probe_network_interface_in_sysfs(Path::new("/sys/class/net"), interface)
 }
 
+/// Parses `netsh interface show interface` output (both detailed key-value and tabular formats)
+/// without matching `"disconnected"` via substring `.contains("connected")`.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_netsh_interface_connected(stdout: &str) -> bool {
+    let mut saw_connect_state = false;
+    let mut connect_connected = false;
+    let mut admin_disabled = false;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim().to_ascii_lowercase();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if matches!(key, "administrative state" | "admin state") && val == "disabled" {
+                admin_disabled = true;
+            } else if matches!(key, "connect state" | "state") {
+                saw_connect_state = true;
+                connect_connected = val == "connected";
+            }
+        }
+    }
+
+    if saw_connect_state {
+        return connect_connected && !admin_disabled;
+    }
+
+    // Fallback for tabular `netsh interface show interface` output:
+    // Admin State    State          Type             Interface Name
+    // Enabled        Connected      Dedicated        wg0
+    for raw_line in stdout.lines() {
+        let tokens: Vec<String> = raw_line
+            .split_ascii_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        if tokens.len() >= 2 && tokens[0] == "enabled" && tokens[1] == "connected" {
+            return true;
+        }
+    }
+
+    false
+}
+
 #[cfg(windows)]
 pub fn probe_network_interface(interface: &str) -> Result<String, PinDaemonError> {
-    if interface.trim().is_empty() {
-        return Err(PinDaemonError::InvalidConfig(
-            "invalid empty network interface name".into(),
-        ));
+    if interface.trim().is_empty()
+        || interface.contains("..")
+        || interface.contains('/')
+        || interface.contains('\\')
+        || interface.contains('"')
+        || interface.chars().any(char::is_control)
+    {
+        return Err(PinDaemonError::InvalidConfig(format!(
+            "invalid Windows network interface name '{interface}'"
+        )));
     }
     let output = std::process::Command::new("netsh")
         .args(["interface", "show", "interface", &format!("name={interface}")])
@@ -463,8 +514,7 @@ pub fn probe_network_interface(interface: &str) -> Result<String, PinDaemonError
             ))
         })?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let lower = stdout.to_ascii_lowercase();
-    if output.status.success() && lower.contains("connected") {
+    if output.status.success() && parse_windows_netsh_interface_connected(&stdout) {
         Ok(format!("Windows interface '{interface}' connected"))
     } else {
         Err(PinDaemonError::PrivacyPreflightFailed(format!(
@@ -914,5 +964,62 @@ mod tests {
         assert!(cfg.proxy_peer_connections);
         assert!(cfg.proxy_tracker_connections);
         assert!(!cfg.enable_dht);
+    }
+
+    #[test]
+    fn windows_netsh_parser_distinguishes_connected_from_disconnected_and_disabled() {
+        let detailed_connected = "\
+wg0
+   Type:                 Dedicated
+   Administrative state: Enabled
+   Connect state:        Connected
+";
+        assert!(parse_windows_netsh_interface_connected(detailed_connected));
+
+        let detailed_disconnected = "\
+wg0
+   Type:                 Dedicated
+   Administrative state: Enabled
+   Connect state:        Disconnected
+";
+        assert!(!parse_windows_netsh_interface_connected(
+            detailed_disconnected
+        ));
+
+        let detailed_disabled = "\
+wg0
+   Type:                 Dedicated
+   Administrative state: Disabled
+   Connect state:        Connected
+";
+        assert!(!parse_windows_netsh_interface_connected(detailed_disabled));
+
+        let tabular_connected = "\
+Admin State    State          Type             Interface Name
+-------------------------------------------------------------------------
+Enabled        Connected      Dedicated        wg0
+";
+        assert!(parse_windows_netsh_interface_connected(tabular_connected));
+
+        let tabular_disconnected = "\
+Admin State    State          Type             Interface Name
+-------------------------------------------------------------------------
+Enabled        Disconnected   Dedicated        wg0
+";
+        assert!(!parse_windows_netsh_interface_connected(
+            tabular_disconnected
+        ));
+
+        let tabular_disabled = "\
+Admin State    State          Type             Interface Name
+-------------------------------------------------------------------------
+Disabled       Disconnected   Dedicated        wg0
+";
+        assert!(!parse_windows_netsh_interface_connected(tabular_disabled));
+
+        assert!(!parse_windows_netsh_interface_connected(""));
+        assert!(!parse_windows_netsh_interface_connected(
+            "Interface wg0 was disconnected."
+        ));
     }
 }

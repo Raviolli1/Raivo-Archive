@@ -355,6 +355,11 @@ impl ReaderEngine {
             )));
         };
 
+        if lock_unpoisoned(&self.session).is_paused() {
+            return Err(ReaderCoreError::DownloadFailed(
+                "P2P downloads are halted while the privacy kill-switch is active".into(),
+            ));
+        }
         let cfg = build_session_config(&lock_unpoisoned(&self.settings), self.loopback_mode);
         let client = HybridArchiveClient::new(self.slicer_cas_dir(), &cfg)?;
         let fetcher = self.make_codec_http_fetcher();
@@ -439,6 +444,11 @@ impl ReaderEngine {
             }
 
             if client_opt.is_none() {
+                if lock_unpoisoned(&self.session).is_paused() {
+                    return Err(ReaderCoreError::DownloadFailed(
+                        "P2P downloads are halted while the privacy kill-switch is active".into(),
+                    ));
+                }
                 let cfg = build_session_config(&lock_unpoisoned(&self.settings), self.loopback_mode);
                 client_opt = Some(HybridArchiveClient::new(self.slicer_cas_dir(), &cfg)?);
             }

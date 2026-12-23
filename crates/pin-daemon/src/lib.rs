@@ -29,8 +29,8 @@ pub use bep33::{
     BEP33_FILTER_BITS, BEP33_FILTER_BYTES,
 };
 pub use curator_source::{
-    parse_curator_specs, CuratorCatalogResolver, CuratorResolutionSummary, CuratorSeedSpec,
-    ResolvedCuratorStatus,
+    parse_curator_specs, parse_curator_specs_with_policy, CuratorCatalogResolver,
+    CuratorResolutionSummary, CuratorSeedSpec, ResolvedCuratorStatus,
 };
 pub use daemon::{
     candidates_from_signed_manifest, load_candidates_from_path, LiveShardStatus, PinCatalogFile,

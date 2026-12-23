@@ -66,6 +66,8 @@ pub enum ClientError {
         artifact_sha256: String,
         reason: String,
     },
+    #[error("privacy transport policy blocked network operation: {0}")]
+    PrivacyTransportBlocked(String),
 }
 
 /// Optional HTTP(S)/Tor mirror transport supplied by higher layers (such as `reader-core`)
@@ -221,6 +223,15 @@ impl HybridArchiveClient {
         self.active_hot_handles.lock().unwrap().len()
     }
 
+    fn ensure_session_active(&self) -> Result<(), ClientError> {
+        if self.session.is_paused() {
+            return Err(ClientError::PrivacyTransportBlocked(
+                "libtorrent session is paused by privacy kill-switch".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Resumes seeding every standalone BitTorrent v2 swarm persisted in `hot_catalog.jsonl`.
     pub fn resume_hot_swarms(&self) -> Result<usize, ClientError> {
         let entries = self.cas.list_hot_entries()?;
@@ -284,6 +295,7 @@ impl HybridArchiveClient {
                 return Ok((path, FetchTier::LocalCache, 0));
             }
         }
+        self.ensure_session_active()?;
 
         let Some(tbytes) = torrent_bytes else {
             return Err(ClientError::NoTransportSource);
@@ -301,13 +313,15 @@ impl HybridArchiveClient {
             .session
             .add_torrent_bytes(tbytes, &stage_dir, false, false, false)?;
 
-        for url in web_seeds {
-            let _ = self.session.add_url_seed(hid, url);
-        }
-        for peer in peers {
-            let _ = self
-                .session
-                .connect_peer(hid, &peer.ip().to_string(), peer.port());
+        if !self.session.is_i2p_only() {
+            for url in web_seeds {
+                let _ = self.session.add_url_seed(hid, url);
+            }
+            for peer in peers {
+                let _ = self
+                    .session
+                    .connect_peer(hid, &peer.ip().to_string(), peer.port());
+            }
         }
 
         let wait_res = self.session.wait_for_seeding(hid, timeout);
@@ -384,6 +398,7 @@ impl HybridArchiveClient {
         let Some(tbytes) = torrent_bytes else {
             return Err(ClientError::NoTransportSource);
         };
+        self.ensure_session_active()?;
 
         let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_dir = self
@@ -397,13 +412,15 @@ impl HybridArchiveClient {
             .session
             .add_torrent_bytes(tbytes, &stage_dir, false, false, false)?;
 
-        for url in web_seeds {
-            let _ = self.session.add_url_seed(hid, url);
-        }
-        for peer in peers {
-            let _ = self
-                .session
-                .connect_peer(hid, &peer.ip().to_string(), peer.port());
+        if !self.session.is_i2p_only() {
+            for url in web_seeds {
+                let _ = self.session.add_url_seed(hid, url);
+            }
+            for peer in peers {
+                let _ = self
+                    .session
+                    .connect_peer(hid, &peer.ip().to_string(), peer.port());
+            }
         }
 
         let wait_res = self.session.wait_for_seeding(hid, timeout);
@@ -490,6 +507,7 @@ impl HybridArchiveClient {
                 return Ok((path, FetchTier::LocalCache, 0));
             }
         }
+        self.ensure_session_active()?;
 
         let mut errors: Vec<String> = Vec::new();
 
@@ -652,6 +670,7 @@ impl HybridArchiveClient {
         timeout: Duration,
         tag: &str,
     ) -> Result<(Vec<u8>, u64), ClientError> {
+        self.ensure_session_active()?;
         let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_dir = self
             .cas
@@ -672,15 +691,17 @@ impl HybridArchiveClient {
                 .add_magnet_uri(&magnet, &stage_dir, false, false)?
         };
 
-        if torrent_bytes.is_some() {
-            for url in web_seeds {
-                let _ = self.session.add_url_seed(hid, url);
+        if !self.session.is_i2p_only() {
+            if torrent_bytes.is_some() {
+                for url in web_seeds {
+                    let _ = self.session.add_url_seed(hid, url);
+                }
             }
-        }
-        for peer in peers {
-            let _ = self
-                .session
-                .connect_peer(hid, &peer.ip().to_string(), peer.port());
+            for peer in peers {
+                let _ = self
+                    .session
+                    .connect_peer(hid, &peer.ip().to_string(), peer.port());
+            }
         }
 
         let wait_res = self.session.wait_for_seeding(hid, timeout);
@@ -756,6 +777,9 @@ impl HybridArchiveClient {
                         promoted_v2_torrent: v2_bytes,
                     });
                 }
+                Err(ClientError::PrivacyTransportBlocked(msg)) => {
+                    return Err(ClientError::PrivacyTransportBlocked(msg));
+                }
                 Err(err) => {
                     warn!(error = %err, "Hot Tier BitTorrent v2 fetch missed; falling back to Cold Tier");
                 }
@@ -803,6 +827,7 @@ impl HybridArchiveClient {
         hot_v2_torrent: &[u8],
         req: &FetchRequest,
     ) -> Result<(Vec<u8>, u64), ClientError> {
+        self.ensure_session_active()?;
         let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_dir = self
             .cas
@@ -815,13 +840,15 @@ impl HybridArchiveClient {
             .session
             .add_torrent_bytes(hot_v2_torrent, &stage_dir, false, false, false)?;
 
-        for url in &req.web_seeds {
-            let _ = self.session.add_url_seed(hid, url);
-        }
-        for peer in &req.hot_peers {
-            let _ = self
-                .session
-                .connect_peer(hid, &peer.ip().to_string(), peer.port());
+        if !self.session.is_i2p_only() {
+            for url in &req.web_seeds {
+                let _ = self.session.add_url_seed(hid, url);
+            }
+            for peer in &req.hot_peers {
+                let _ = self
+                    .session
+                    .connect_peer(hid, &peer.ip().to_string(), peer.port());
+            }
         }
 
         let wait_res = self.session.wait_for_seeding(hid, req.hot_timeout);
@@ -843,9 +870,16 @@ impl HybridArchiveClient {
     }
 
     fn fetch_from_cold_tier(&self, req: &FetchRequest) -> Result<(Vec<u8>, u64), ClientError> {
+        self.ensure_session_active()?;
+        let direct_wire_allowed = self.session.allows_direct_clearnet_tcp();
+
         // 3a. Resolve Cold Tier peers (explicit list + optional Mainline DHT lookup).
         let mut peers = req.cold_peers.clone();
-        if peers.is_empty() && self.dht_enabled {
+        if peers.is_empty()
+            && self.dht_enabled
+            && !self.session.is_i2p_only()
+            && !self.session.is_proxied()
+        {
             if let Some(ref v1_ih) = req.record.v1_infohash {
                 if let Ok(found) = self
                     .session
@@ -878,7 +912,9 @@ impl HybridArchiveClient {
                 .and_then(|ih| self.cas.get_rpk_dict_for_swarm(ih).ok().flatten())
             {
                 Some(cached)
-            } else if let (Some(p0_sha1), false) = (req.rpk_piece0_sha1, peers.is_empty()) {
+            } else if let (true, Some(p0_sha1), false) =
+                (direct_wire_allowed, req.rpk_piece0_sha1, peers.is_empty())
+            {
                 match fetch_rpk_dictionary_from_peers(
                     &req.record,
                     p0_sha1,
@@ -986,8 +1022,8 @@ impl HybridArchiveClient {
             }
         };
 
-        // Prefer zero-metadata BEP 3 wire slicer whenever peer addresses are known.
-        if !peers.is_empty() {
+        // Prefer zero-metadata BEP 3 wire slicer whenever direct TCP is allowed and peer addresses are known.
+        if direct_wire_allowed && !peers.is_empty() {
             match slice_record_from_peers_with_codec_resolvers(
                 &req.record,
                 &peers,
@@ -1023,6 +1059,11 @@ impl HybridArchiveClient {
 
         // 3b. Fallback: libtorrent-rasterbar selective piece-range prioritization.
         let Some(ref cold_tbytes) = req.cold_torrent_bytes else {
+            if !direct_wire_allowed {
+                return Err(ClientError::PrivacyTransportBlocked(
+                    "direct BEP 3 TCP wire slicing is disabled under I2P / SOCKS5 / WireGuard privacy isolation and no cold .torrent bytes were supplied for proxied libtorrent fallback".into(),
+                ));
+            }
             return Err(ClientError::NoTransportSource);
         };
 
@@ -1045,10 +1086,12 @@ impl HybridArchiveClient {
                 req.record.end_piece,
                 priority::TOP,
             )?;
-            for peer in &peers {
-                let _ = self
-                    .session
-                    .connect_peer(hid, &peer.ip().to_string(), peer.port());
+            if !self.session.is_i2p_only() {
+                for peer in &peers {
+                    let _ = self
+                        .session
+                        .connect_peer(hid, &peer.ip().to_string(), peer.port());
+                }
             }
 
             self.session.wait_for_piece_range(
@@ -1268,4 +1311,135 @@ fn collect_stage_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ClientE
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libtorrent_bridge::{loopback_session_config, proxy_type};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    fn sample_cold_record() -> ContainerOffsetRecord {
+        ContainerOffsetRecord {
+            file_sha256: Some("a".repeat(64)),
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            v2_infohash: None,
+            torrent_name: "cold_pack".into(),
+            torrent_file_index: 0,
+            torrent_file_path: "cold_pack.zip".into(),
+            inner_path: Some("book.epub".into()),
+            container_type: ContainerType::Zip,
+            piece_length: 16_384,
+            torrent_total_length: 16_384,
+            start_piece: 0,
+            end_piece: 0,
+            piece_sha1_list: vec![[0u8; 20]],
+            global_byte_offset: 0,
+            intra_piece_offset: 0,
+            container_byte_offset: 0,
+            byte_length: 1024,
+            uncompressed_length: 1024,
+            compression_flag: CompressionFlag::None,
+            raw_compression_method: 0,
+            crc32: None,
+            local_header_offset: None,
+        }
+    }
+
+    #[test]
+    fn privacy_and_kill_switch_block_direct_bep3_wire_slicer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let tcp_hit = Arc::new(AtomicBool::new(false));
+        let tcp_hit_bg = Arc::clone(&tcp_hit);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok(_) => tcp_hit_bg.store(true, Ordering::SeqCst),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let make_req = || {
+            let mut req = FetchRequest::from_record(sample_cold_record());
+            req.cold_peers = vec![peer_addr];
+            req.cold_torrent_bytes = None;
+            req.cold_timeout = Duration::from_millis(400);
+            req.auto_promote = false;
+            req
+        };
+
+        // 1. Kill-switch paused session
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let client = HybridArchiveClient::new(dir.path(), &loopback_session_config()).unwrap();
+            client.session().pause();
+            let err = client.fetch_or_promote(&make_req()).unwrap_err();
+            assert!(
+                matches!(err, ClientError::PrivacyTransportBlocked(_)),
+                "paused session must block fetch_or_promote, got {err:?}"
+            );
+        }
+
+        // 2. I2P SAM session
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = loopback_session_config();
+            cfg.i2p_hostname = "127.0.0.1".into();
+            cfg.i2p_port = 1;
+            let client = HybridArchiveClient::new(dir.path(), &cfg).unwrap();
+            let err = client.fetch_or_promote(&make_req()).unwrap_err();
+            assert!(
+                matches!(err, ClientError::PrivacyTransportBlocked(_)),
+                "I2P session must block direct BEP 3 TCP wire slice, got {err:?}"
+            );
+        }
+
+        // 3. SOCKS5 proxied session
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = loopback_session_config();
+            cfg.proxy_type = proxy_type::SOCKS5;
+            cfg.proxy_hostname = "127.0.0.1".into();
+            cfg.proxy_port = 1;
+            let client = HybridArchiveClient::new(dir.path(), &cfg).unwrap();
+            let err = client.fetch_or_promote(&make_req()).unwrap_err();
+            assert!(
+                matches!(err, ClientError::PrivacyTransportBlocked(_)),
+                "SOCKS5 session must block direct BEP 3 TCP wire slice, got {err:?}"
+            );
+        }
+
+        // 4. WireGuard / outgoing interface bound session
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = loopback_session_config();
+            cfg.outgoing_interfaces = "wg0".into();
+            let client = HybridArchiveClient::new(dir.path(), &cfg).unwrap();
+            let err = client.fetch_or_promote(&make_req()).unwrap_err();
+            assert!(
+                matches!(err, ClientError::PrivacyTransportBlocked(_)),
+                "WireGuard-bound session must block direct BEP 3 TCP wire slice, got {err:?}"
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        assert!(
+            !tcp_hit.load(Ordering::SeqCst),
+            "BEP 3 wire slicer leaked a raw TCP connection while privacy/kill-switch was active!"
+        );
+    }
 }

@@ -372,32 +372,64 @@ pub fn normalize_seedbox_url(raw: &str) -> Result<String, ReaderCoreError> {
             "Seedbox URL must start with http:// or https://".into(),
         ));
     }
+    if trimmed.contains('\\') {
+        return Err(ReaderCoreError::InvalidRequest(
+            "Seedbox URL must not contain backslashes ('\\')".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+        ReaderCoreError::InvalidRequest(format!("Invalid seedbox URL '{trimmed}': {e}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ReaderCoreError::InvalidRequest(
+            "Seedbox URL must be a valid http:// or https:// URL with a host".into(),
+        ));
+    }
     Ok(trimmed.to_owned())
 }
 
-/// Returns `true` when `url` targets loopback (`127.0.0.1`, `localhost`, `[::1]`).
+/// Returns `true` when `url` strictly targets loopback (`127.0.0.0/8`, `localhost`, `[::1]`).
+/// Rejects backslashes and uses WHATWG URL parsing to prevent `https://evil.com\@127.0.0.1` confusion.
 pub fn is_loopback_http_url(url: &str) -> bool {
-    let stripped = url
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| url.trim().strip_prefix("http://"))
-        .unwrap_or("");
-    let authority = stripped.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
     };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if unbracketed.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 fn origin_from_url(url: &str) -> String {
     extract_clean_origin(url).unwrap_or_else(|| split_url_credentials(url).clean_url)
+}
+
+fn is_onion_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    parsed.host_str().is_some_and(|h| {
+        let norm = h
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        norm == "onion" || norm.ends_with(".onion")
+    })
 }
 
 fn build_http_client(
@@ -409,17 +441,42 @@ fn build_http_client(
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("raivo-archive/", env!("CARGO_PKG_VERSION")));
+    let clean_proxy = socks5_proxy.map(str::trim).filter(|s| !s.is_empty());
     if is_loopback_http_url(target_url) {
         builder = builder.no_proxy();
-    } else if let Some(proxy_addr) = socks5_proxy {
-        let proxy_url = if proxy_addr.contains("://") {
+    } else if let Some(proxy_addr) = clean_proxy {
+        let proxy_url = if let Some(rest) = proxy_addr
+            .len()
+            .checked_sub(9)
+            .and_then(|_| {
+                proxy_addr
+                    .get(..9)
+                    .filter(|p| p.eq_ignore_ascii_case("socks5://"))
+                    .map(|_| &proxy_addr[9..])
+            })
+        {
+            format!("socks5h://{rest}")
+        } else if proxy_addr.contains("://") {
             proxy_addr.to_owned()
         } else {
             format!("socks5h://{proxy_addr}")
         };
+        if is_onion_http_url(target_url)
+            && !proxy_url
+                .get(..10)
+                .is_some_and(|p| p.eq_ignore_ascii_case("socks5h://"))
+        {
+            return Err(ReaderCoreError::InvalidRequest(
+                "refusing to resolve .onion seedbox URL without a SOCKS5h proxy (DNS leak protection)".into(),
+            ));
+        }
         let proxy = reqwest::Proxy::all(&proxy_url)
             .map_err(|e| ReaderCoreError::InvalidRequest(format!("invalid SOCKS5 proxy: {e}")))?;
         builder = builder.proxy(proxy);
+    } else if is_onion_http_url(target_url) {
+        return Err(ReaderCoreError::InvalidRequest(
+            "refusing to resolve .onion seedbox URL without a SOCKS5h proxy (DNS leak protection)".into(),
+        ));
     }
     builder
         .build()
@@ -2663,5 +2720,20 @@ mod tests {
         assert_eq!(snap.client_version, "v4.6.5");
         assert!(!snap.url.contains("proxypass"));
         assert!(!snap.url.contains("proxyuser"));
+    }
+
+    #[test]
+    fn is_loopback_http_url_rejects_backslash_and_userinfo_confusion() {
+        assert!(!is_loopback_http_url("https://evil.com\\@127.0.0.1/api"));
+        assert!(!is_loopback_http_url("http://evil.com\\@localhost:8080"));
+        assert!(!is_loopback_http_url("http://127.0.0.1@evil.com:8080"));
+        assert!(!is_loopback_http_url("http://localhost.evil.com:8080"));
+        assert!(normalize_seedbox_url("https://evil.com\\@127.0.0.1/api").is_err());
+
+        assert!(is_loopback_http_url("http://127.0.0.1:8080"));
+        assert!(is_loopback_http_url("https://localhost/qbit"));
+        assert!(is_loopback_http_url("http://[::1]:8080"));
+        assert!(is_loopback_http_url("http://user:pass@127.0.0.1:8080"));
+        assert!(is_loopback_http_url("http://localhost.:8080"));
     }
 }

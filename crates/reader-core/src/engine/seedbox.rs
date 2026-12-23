@@ -578,34 +578,67 @@ impl ReaderEngine {
         warnings: &mut Vec<String>,
     ) -> HashMap<String, Vec<u8>> {
         let mut out = HashMap::new();
-        let proxy = self.resolve_http_proxy_policy().ok().flatten();
+        let http_policy = self.resolve_http_proxy_policy();
+        let mut warned_i2p_blocked = false;
 
         for cand in selected {
             if let Some(ref p) = cand.torrent_path {
                 if let Ok(bytes) = fs::read(p) {
-                    if TorrentMeta::from_bytes(&bytes).is_ok() {
-                        out.insert(cand.infohash.clone(), bytes);
-                        continue;
+                    match verify_seedbox_torrent_matches_candidate(
+                        &bytes,
+                        &cand.infohash,
+                        cand.secondary_infohash.as_deref(),
+                    ) {
+                        Ok(_) => {
+                            out.insert(cand.infohash.clone(), bytes);
+                            continue;
+                        }
+                        Err(reason) => {
+                            warnings.push(format!(
+                                "Rejected local .torrent '{}' for '{}': {}; using magnet link instead.",
+                                p.display(),
+                                cand.name,
+                                reason
+                            ));
+                        }
                     }
                 }
             }
             if let Some(ref url) = cand.torrent_url {
+                let proxy = match &http_policy {
+                    Ok(p) => p.as_deref(),
+                    Err(err) => {
+                        if !warned_i2p_blocked {
+                            warned_i2p_blocked = true;
+                            warnings.push(format!(
+                                "Skipped remote HTTP .torrent fetch under privacy isolation ({err}); using magnet links instead."
+                            ));
+                        }
+                        continue;
+                    }
+                };
                 match fetch_url_bytes(
                     url,
-                    proxy.as_deref(),
+                    proxy,
                     Duration::from_secs(8),
                     MAX_SEEDBOX_TORRENT_BYTES,
                     None,
                 ) {
-                    Ok(bytes) if TorrentMeta::from_bytes(&bytes).is_ok() => {
-                        out.insert(cand.infohash.clone(), bytes);
-                    }
-                    Ok(_) => {
-                        warnings.push(format!(
-                            "Mirror '{}' did not return a valid .torrent file for '{}'; using magnet link instead.",
-                            url, cand.name
-                        ));
-                    }
+                    Ok(bytes) => match verify_seedbox_torrent_matches_candidate(
+                        &bytes,
+                        &cand.infohash,
+                        cand.secondary_infohash.as_deref(),
+                    ) {
+                        Ok(_) => {
+                            out.insert(cand.infohash.clone(), bytes);
+                        }
+                        Err(reason) => {
+                            warnings.push(format!(
+                                "Rejected .torrent from '{}' for '{}': {}; using magnet link instead.",
+                                url, cand.name, reason
+                            ));
+                        }
+                    },
                     Err(_) => {
                         // Silently fall back to magnet URI when mirror does not publish shard.torrent
                     }
@@ -613,5 +646,220 @@ impl ReaderEngine {
             }
         }
         out
+    }
+}
+
+fn normalize_infohash_hex(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    low.strip_prefix("urn:btmh:1220")
+        .or_else(|| low.strip_prefix("btmh:1220"))
+        .or_else(|| low.strip_prefix("urn:btih:"))
+        .or_else(|| low.strip_prefix("btih:"))
+        .unwrap_or(&low)
+        .to_owned()
+}
+
+pub(crate) fn verify_seedbox_torrent_matches_candidate(
+    bytes: &[u8],
+    expected_infohash: &str,
+    expected_secondary: Option<&str>,
+) -> Result<TorrentMeta, String> {
+    let meta = TorrentMeta::from_bytes(bytes).map_err(|e| format!("invalid .torrent: {e}"))?;
+    let expected = normalize_infohash_hex(expected_infohash);
+    if !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected infohash contains non-hex characters".into());
+    }
+    match expected.len() {
+        64 => {
+            let actual = meta.v2_infohash_hex();
+            if actual.as_deref() != Some(expected.as_str()) {
+                return Err(format!(
+                    "v2 infohash mismatch (expected {expected}, got {})",
+                    actual.unwrap_or_else(|| "<missing>".into())
+                ));
+            }
+        }
+        40 => {
+            let actual = meta.v1_infohash_hex();
+            if actual.as_deref() != Some(expected.as_str()) {
+                return Err(format!(
+                    "v1 infohash mismatch (expected {expected}, got {})",
+                    actual.unwrap_or_else(|| "<missing>".into())
+                ));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "invalid expected infohash length {} (expected 40 or 64 hex chars)",
+                expected.len()
+            ));
+        }
+    }
+
+    if let Some(raw_sec) = expected_secondary {
+        let sec = normalize_infohash_hex(raw_sec);
+        if !sec.is_empty() {
+            match sec.len() {
+                40 => {
+                    if let Some(actual_v1) = meta.v1_infohash_hex() {
+                        if actual_v1 != sec {
+                            return Err(format!(
+                                "secondary v1 infohash mismatch (expected {sec}, got {actual_v1})"
+                            ));
+                        }
+                    }
+                }
+                64 => {
+                    if let Some(actual_v2) = meta.v2_infohash_hex() {
+                        if actual_v2 != sec {
+                            return Err(format!(
+                                "secondary v2 infohash mismatch (expected {sec}, got {actual_v2})"
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    #[test]
+    fn verify_seedbox_torrent_accepts_match_and_rejects_substitution() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("legit.bin");
+        let f2 = dir.path().join("evil.bin");
+        fs::write(&f1, vec![0x11u8; 32_768]).unwrap();
+        fs::write(&f2, vec![0x22u8; 32_768]).unwrap();
+
+        let t1 = libtorrent_bridge::create_torrent(&f1, 16_384, false, vec![], "legit").unwrap();
+        let t2 = libtorrent_bridge::create_torrent(&f2, 16_384, false, vec![], "evil").unwrap();
+
+        assert!(verify_seedbox_torrent_matches_candidate(
+            &t1.torrent_bytes,
+            &t1.v2_infohash,
+            Some(&t1.v1_infohash),
+        )
+        .is_ok());
+        assert!(verify_seedbox_torrent_matches_candidate(
+            &t1.torrent_bytes,
+            &format!("btmh:1220{}", t1.v2_infohash),
+            None,
+        )
+        .is_ok());
+        assert!(verify_seedbox_torrent_matches_candidate(
+            &t1.torrent_bytes,
+            &t1.v1_infohash,
+            None,
+        )
+        .is_ok());
+
+        // Substituting t2 for t1's expected infohash MUST fail!
+        let err = verify_seedbox_torrent_matches_candidate(
+            &t2.torrent_bytes,
+            &t1.v2_infohash,
+            Some(&t1.v1_infohash),
+        )
+        .unwrap_err();
+        assert!(err.contains("mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn resolve_seedbox_torrent_bytes_fails_closed_under_i2p_and_rejects_substituted_torrent() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("book_a.bin");
+        let f2 = dir.path().join("book_b.bin");
+        fs::write(&f1, vec![0x33u8; 32_768]).unwrap();
+        fs::write(&f2, vec![0x44u8; 32_768]).unwrap();
+        let t1 = libtorrent_bridge::create_torrent(&f1, 16_384, true, vec![], "a").unwrap();
+        let t2 = libtorrent_bridge::create_torrent(&f2, 16_384, true, vec![], "b").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_bg = Arc::clone(&hit);
+        let serve_bytes = t2.torrent_bytes.clone();
+
+        // Spawn server that returns the SUBSTITUTED torrent t2 for any request.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        hit_bg.store(true, Ordering::SeqCst);
+                        let mut buf = [0u8; 1024];
+                        let _ = s.read(&mut buf);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            serve_bytes.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&serve_bytes);
+                        let _ = s.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let engine = ReaderEngine::open(&dir.path().join("engine"), true).unwrap();
+        let cand = SeedboxCandidate {
+            name: "Book A".into(),
+            infohash: t1.v2_infohash.clone(),
+            secondary_infohash: None,
+            magnet_uri: build_magnet_uri(&t1.v2_infohash, "Book A", &[], &[]),
+            size_bytes: 32_768,
+            estimated_seeders: Some(1),
+            tier: "rpk_pack".into(),
+            source: "test".into(),
+            has_torrent_file: true,
+            already_on_seedbox: false,
+            torrent_path: None,
+            torrent_url: Some(format!("http://{addr}/shard.torrent")),
+        };
+
+        // 1. Under I2P SAM, resolve_seedbox_torrent_bytes MUST NOT hit clearnet HTTP.
+        lock_unpoisoned(&engine.settings).privacy_transport = PrivacyTransport::I2pSam {
+            sam_host: "127.0.0.1".into(),
+            sam_port: 7656,
+            inbound_quantity: 2,
+            outbound_quantity: 2,
+            inbound_length: 2,
+            outbound_length: 2,
+        };
+        let mut i2p_warnings = Vec::new();
+        let i2p_map = engine.resolve_seedbox_torrent_bytes(std::slice::from_ref(&cand), &mut i2p_warnings);
+        assert!(i2p_map.is_empty());
+        assert!(!hit.load(Ordering::SeqCst), "I2P mode must not fetch HTTP .torrent");
+        assert!(i2p_warnings.iter().any(|w| w.contains("privacy isolation")));
+
+        // 2. Under Clearnet, server returns substituted t2 for t1 -> MUST be rejected!
+        lock_unpoisoned(&engine.settings).privacy_transport = PrivacyTransport::Clearnet {
+            listen_interfaces: "127.0.0.1:0".into(),
+            enable_dht: false,
+            dht_loopback_mode: true,
+        };
+        let mut sub_warnings = Vec::new();
+        let sub_map = engine.resolve_seedbox_torrent_bytes(&[cand], &mut sub_warnings);
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+
+        assert!(hit.load(Ordering::SeqCst), "clearnet mode should have queried mirror");
+        assert!(sub_map.is_empty(), "substituted torrent must be rejected");
+        assert!(sub_warnings.iter().any(|w| w.contains("mismatch")));
     }
 }

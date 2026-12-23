@@ -15,7 +15,7 @@ use anyhow::{anyhow, bail, Result};
 use clap::{Parser, ValueEnum};
 use manifest::{parse_human_size_bytes, SwarmTrackerFilter, BEP44_DEFAULT_SALT};
 use pin_daemon::{
-    load_candidates_from_path, parse_byte_budget, parse_curator_specs, BalancerConfig,
+    load_candidates_from_path, parse_byte_budget, parse_curator_specs_with_policy, BalancerConfig,
     CuratorCatalogResolver, KillSwitchSupervisor, PinBackendConfig, PinDaemon, PinDaemonConfig,
     PinDaemonError, PrivacyHealthStatus, PrivacyTransport, QbittorrentBackendConfig,
     QbittorrentDriver, SwarmCandidate, SwarmTrackerCatalogResolver, WatchDirDriver,
@@ -522,14 +522,22 @@ fn main() -> Result<()> {
     }
 
     let curator_resolver = if !raw_curators.is_empty() {
+        // Fail closed BEFORE issuing any remote --curator HTTP/pack fetch if the VPN/I2P/SOCKS5
+        // privacy transport is unavailable.
+        if matches!(backend, PinBackendConfig::EmbeddedLibtorrent)
+            || !matches!(transport, PrivacyTransport::Clearnet { .. })
+        {
+            KillSwitchSupervisor::new(transport.clone(), probe_timeout, true).preflight_check()?;
+        }
         let mut specs = Vec::new();
         for raw in &raw_curators {
-            specs.extend(parse_curator_specs(
+            specs.extend(parse_curator_specs_with_policy(
                 raw,
                 &cli.dht_salt,
                 &extra_relays,
                 &extra_mirrors,
-                effective_pack_proxy.as_deref(),
+                &transport,
+                manifest_proxy.as_deref(),
                 Duration::from_secs(15),
             )?);
         }

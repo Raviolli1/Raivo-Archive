@@ -169,6 +169,91 @@ std::string endpoint_key(const lt::udp::endpoint& ep) {
     return ep.address().to_string() + ":" + std::to_string(ep.port());
 }
 
+std::string ascii_lower(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return s;
+}
+
+bool is_i2p_url(const std::string& url) {
+    if (url.empty()) {
+        return false;
+    }
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7f || c == '\\') {
+            return false;
+        }
+    }
+    auto scheme_end = url.find("://");
+    if (scheme_end == std::string::npos) {
+        return false;
+    }
+    std::string scheme = ascii_lower(url.substr(0, scheme_end));
+    if (scheme != "http" && scheme != "https" && scheme != "udp") {
+        return false;
+    }
+    std::string rest = url.substr(scheme_end + 3);
+    auto auth_end = rest.find_first_of("/?#");
+    std::string authority = auth_end == std::string::npos ? rest : rest.substr(0, auth_end);
+    auto at_pos = authority.rfind('@');
+    if (at_pos != std::string::npos) {
+        authority = authority.substr(at_pos + 1);
+    }
+    if (authority.empty() || authority.front() == '[') {
+        return false;
+    }
+    auto colon_pos = authority.rfind(':');
+    std::string host = colon_pos == std::string::npos ? authority : authority.substr(0, colon_pos);
+    host = ascii_lower(std::move(host));
+    while (!host.empty() && host.back() == '.') {
+        host.pop_back();
+    }
+    return host.size() > 4 && host.compare(host.size() - 4, 4, ".i2p") == 0;
+}
+
+void sanitize_atp_for_i2p(lt::add_torrent_params& atp) {
+    atp.flags |= lt::torrent_flags::i2p_torrent;
+
+    std::vector<std::string> kept_trackers;
+    std::vector<int> kept_tiers;
+    for (size_t i = 0; i < atp.trackers.size(); ++i) {
+        if (is_i2p_url(atp.trackers[i])) {
+            kept_trackers.push_back(atp.trackers[i]);
+            kept_tiers.push_back(i < atp.tracker_tiers.size() ? atp.tracker_tiers[i] : 0);
+        }
+    }
+    atp.trackers = std::move(kept_trackers);
+    atp.tracker_tiers = std::move(kept_tiers);
+    atp.url_seeds.clear();
+    atp.http_seeds.clear();
+    atp.peers.clear();
+    atp.dht_nodes.clear();
+}
+
+void strip_clearnet_from_handle(lt::torrent_handle& h) {
+    std::vector<lt::announce_entry> kept_trackers;
+    bool changed_trackers = false;
+    for (const auto& tr : h.trackers()) {
+        if (is_i2p_url(tr.url)) {
+            kept_trackers.push_back(tr);
+        } else {
+            changed_trackers = true;
+        }
+    }
+    if (changed_trackers) {
+        h.replace_trackers(kept_trackers);
+    }
+    for (const auto& url : h.url_seeds()) {
+        h.remove_url_seed(url);
+    }
+    for (const auto& url : h.http_seeds()) {
+        h.remove_http_seed(url);
+    }
+}
+
 }  // namespace
 
 struct PieceCacheKey {
@@ -216,6 +301,9 @@ struct DirectScrapeReply {
 
 struct BridgeSession::Impl {
     std::unique_ptr<lt::session> session;
+    bool i2p_only = false;
+    bool proxied = false;
+    bool has_outgoing_interface = false;
     mutable std::mutex mutex;
     mutable int64_t next_id = 1;
     mutable std::unordered_map<int64_t, lt::torrent_handle> handles;
@@ -438,7 +526,19 @@ BridgeSession::BridgeSession(const SessionConfig& cfg) : impl_(std::make_unique<
         sp.set_bool(lt::settings_pack::proxy_tracker_connections, cfg.proxy_tracker_connections);
     }
 
-    if (!cfg.i2p_hostname.empty()) {
+    impl_->proxied = (cfg.proxy_type != 0 && !cfg.proxy_hostname.empty());
+    impl_->has_outgoing_interface = !cfg.outgoing_interfaces.empty();
+    impl_->i2p_only = !cfg.i2p_hostname.empty();
+
+    if (impl_->i2p_only) {
+        sp.set_str(lt::settings_pack::listen_interfaces, "127.0.0.1:0");
+        sp.set_bool(lt::settings_pack::enable_dht, false);
+        sp.set_bool(lt::settings_pack::enable_lsd, false);
+        sp.set_bool(lt::settings_pack::enable_upnp, false);
+        sp.set_bool(lt::settings_pack::enable_natpmp, false);
+        sp.set_bool(lt::settings_pack::anonymous_mode, true);
+        sp.set_str(lt::settings_pack::dht_bootstrap_nodes, "");
+        sp.set_str(lt::settings_pack::user_agent, "");
         sp.set_str(lt::settings_pack::i2p_hostname, std::string(cfg.i2p_hostname));
         sp.set_int(lt::settings_pack::i2p_port, cfg.i2p_port);
         sp.set_bool(lt::settings_pack::allow_i2p_mixed, false);
@@ -484,6 +584,27 @@ bool BridgeSession::is_session_paused() const {
     return impl_->session->is_paused();
 }
 
+bool BridgeSession::is_i2p_only() const {
+    return impl_->i2p_only;
+}
+
+bool BridgeSession::is_proxied() const {
+    return impl_->proxied;
+}
+
+bool BridgeSession::has_outgoing_interface() const {
+    return impl_->has_outgoing_interface;
+}
+
+bool BridgeSession::torrent_is_i2p(int64_t handle_id) const {
+    lt::torrent_handle h;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        h = impl_->lookup_locked(handle_id);
+    }
+    return (h.flags() & lt::torrent_flags::i2p_torrent) != lt::torrent_flags_t{};
+}
+
 rust::Vec<rust::String> BridgeSession::pop_i2p_errors() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->drain_alerts_locked();
@@ -515,7 +636,12 @@ int64_t BridgeSession::add_torrent_bytes(rust::Slice<const uint8_t> torrent_byte
     if (opts.seed_mode) {
         atp.flags |= lt::torrent_flags::seed_mode;
     }
-    if (opts.paused) {
+    if (impl_->i2p_only) {
+        sanitize_atp_for_i2p(atp);
+        // Always add paused first so clearnet trackers/webseeds embedded in `atp.ti`
+        // are stripped before the torrent can initiate any network announcement.
+        atp.flags |= lt::torrent_flags::paused;
+    } else if (opts.paused) {
         atp.flags |= lt::torrent_flags::paused;
     } else {
         atp.flags &= ~lt::torrent_flags::paused;
@@ -528,6 +654,13 @@ int64_t BridgeSession::add_torrent_bytes(rust::Slice<const uint8_t> torrent_byte
     lt::torrent_handle h = impl_->session->add_torrent(std::move(atp), ec);
     if (ec) {
         throw std::runtime_error("failed to add torrent: " + ec.message());
+    }
+
+    if (impl_->i2p_only) {
+        strip_clearnet_from_handle(h);
+        if (!opts.paused) {
+            h.resume();
+        }
     }
 
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -545,7 +678,10 @@ int64_t BridgeSession::add_magnet_uri(rust::Str magnet_uri,
     }
     atp.save_path = std::string(opts.save_path);
     atp.flags &= ~lt::torrent_flags::auto_managed;
-    if (opts.paused) {
+    if (impl_->i2p_only) {
+        sanitize_atp_for_i2p(atp);
+        atp.flags |= lt::torrent_flags::paused;
+    } else if (opts.paused) {
         atp.flags |= lt::torrent_flags::paused;
     } else {
         atp.flags &= ~lt::torrent_flags::paused;
@@ -557,6 +693,13 @@ int64_t BridgeSession::add_magnet_uri(rust::Str magnet_uri,
     lt::torrent_handle h = impl_->session->add_torrent(std::move(atp), ec);
     if (ec) {
         throw std::runtime_error("failed to add magnet torrent: " + ec.message());
+    }
+
+    if (impl_->i2p_only) {
+        strip_clearnet_from_handle(h);
+        if (!opts.paused) {
+            h.resume();
+        }
     }
 
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -713,6 +856,10 @@ rust::Vec<uint8_t> BridgeSession::read_piece_blocking(int64_t handle_id,
 }
 
 void BridgeSession::connect_peer(int64_t handle_id, rust::Str ip, uint16_t port) const {
+    if (impl_->i2p_only) {
+        throw std::runtime_error(
+            "refusing clearnet IP connect_peer while I2P-only isolation is active");
+    }
     lt::torrent_handle h;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -727,6 +874,10 @@ void BridgeSession::connect_peer(int64_t handle_id, rust::Str ip, uint16_t port)
 }
 
 void BridgeSession::add_url_seed(int64_t handle_id, rust::Str url) const {
+    if (impl_->i2p_only) {
+        throw std::runtime_error(
+            "refusing clearnet HTTP add_url_seed while I2P-only isolation is active");
+    }
     lt::torrent_handle h;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -814,6 +965,10 @@ rust::Vec<uint8_t> BridgeSession::export_torrent_bytes(int64_t handle_id) const 
 
 rust::Vec<rust::String> BridgeSession::dht_get_peers_blocking(rust::Str infohash_hex,
                                                               uint32_t timeout_ms) const {
+    if (impl_->i2p_only) {
+        throw std::runtime_error(
+            "refusing clearnet Mainline DHT call while I2P-only isolation is active");
+    }
     std::string ih_str(infohash_hex);
     lt::sha1_hash ih = parse_dht_target_hash(ih_str);
     std::string norm_hex = bytes_to_hex(ih.data(), ih.size());
@@ -846,10 +1001,18 @@ rust::Vec<rust::String> BridgeSession::dht_get_peers_blocking(rust::Str infohash
 }
 
 void BridgeSession::add_dht_node(rust::Str host, uint16_t port) const {
+    if (impl_->i2p_only) {
+        throw std::runtime_error(
+            "refusing clearnet Mainline DHT call while I2P-only isolation is active");
+    }
     impl_->session->add_dht_node(std::make_pair(std::string(host), static_cast<int>(port)));
 }
 
 void BridgeSession::dht_announce(rust::Str infohash_hex, uint16_t port, bool is_seed) const {
+    if (impl_->i2p_only) {
+        throw std::runtime_error(
+            "refusing clearnet Mainline DHT call while I2P-only isolation is active");
+    }
     lt::sha1_hash ih = parse_dht_target_hash(std::string(infohash_hex));
     lt::dht::announce_flags_t flags = is_seed ? lt::dht::announce::seed : lt::dht::announce_flags_t{};
     impl_->session->dht_announce(ih, static_cast<int>(port), flags);
@@ -859,6 +1022,10 @@ DhtScrapeResult BridgeSession::dht_scrape_bep33_blocking(
     rust::Str infohash_hex,
     rust::Slice<const rust::String> extra_nodes,
     uint32_t timeout_ms) const {
+    if (impl_->i2p_only) {
+        throw std::runtime_error(
+            "refusing clearnet Mainline DHT call while I2P-only isolation is active");
+    }
     lt::sha1_hash ih = parse_dht_target_hash(std::string(infohash_hex));
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 
@@ -1048,6 +1215,10 @@ uint32_t BridgeSession::dht_put_mutable_bep44(rust::Slice<const uint8_t> public_
                                               rust::Slice<const uint8_t> bencoded_value,
                                               rust::Slice<const uint8_t> signature,
                                               uint32_t timeout_ms) const {
+    if (impl_->i2p_only) {
+        throw std::runtime_error(
+            "refusing clearnet Mainline DHT call while I2P-only isolation is active");
+    }
     if (public_key.size() != 32) {
         throw std::invalid_argument("BEP 44 public_key must be exactly 32 bytes");
     }
@@ -1115,6 +1286,10 @@ uint32_t BridgeSession::dht_put_mutable_bep44(rust::Slice<const uint8_t> public_
 DhtMutableItem BridgeSession::dht_get_mutable_bep44(rust::Slice<const uint8_t> public_key,
                                                     rust::Str salt,
                                                     uint32_t timeout_ms) const {
+    if (impl_->i2p_only) {
+        throw std::runtime_error(
+            "refusing clearnet Mainline DHT call while I2P-only isolation is active");
+    }
     if (public_key.size() != 32) {
         throw std::invalid_argument("BEP 44 public_key must be exactly 32 bytes");
     }

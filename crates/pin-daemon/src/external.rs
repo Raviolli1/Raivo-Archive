@@ -360,9 +360,13 @@ fn format_qbit_proxy_error(outcome: ProxyChallengeOutcome) -> Option<PinDaemonEr
 impl QbittorrentDriver {
     pub fn connect(cfg: QbittorrentBackendConfig) -> Result<Self, PinDaemonError> {
         let raw_url = cfg.normalized_url();
-        if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+        let raw_low = raw_url.to_ascii_lowercase();
+        if (!raw_low.starts_with("http://") && !raw_low.starts_with("https://"))
+            || raw_url.contains('\\')
+            || reqwest::Url::parse(&raw_url).is_err()
+        {
             return Err(PinDaemonError::InvalidConfig(format!(
-                "invalid --qbittorrent-url '{raw_url}' (must start with http:// or https://)"
+                "invalid --qbittorrent-url '{raw_url}' (must be a valid http:// or https:// URL without backslashes)"
             )));
         }
 
@@ -396,21 +400,54 @@ impl QbittorrentDriver {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("raivo-library-pin/", env!("CARGO_PKG_VERSION")));
 
+        let target_is_onion = reqwest::Url::parse(&base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .is_some_and(|h| {
+                let norm = h
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                norm == "onion" || norm.ends_with(".onion")
+            });
+        let clean_proxy = cfg
+            .http_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         if is_loopback_http_url(&base_url) {
             builder = builder.no_proxy();
-        } else if let Some(ref proxy) = cfg.http_proxy {
-            let trimmed = proxy.trim();
-            if !trimmed.is_empty() {
-                let proxy_url = if trimmed.contains("://") {
-                    trimmed.to_owned()
-                } else {
-                    format!("socks5h://{trimmed}")
-                };
-                let p = reqwest::Proxy::all(&proxy_url).map_err(|e| {
-                    PinDaemonError::ExternalBackend(format!("invalid proxy '{proxy_url}': {e}"))
-                })?;
-                builder = builder.proxy(p);
+        } else if let Some(trimmed) = clean_proxy {
+            let proxy_url = if let Some(rest) = trimmed
+                .get(..9)
+                .filter(|p| p.eq_ignore_ascii_case("socks5://"))
+                .map(|_| &trimmed[9..])
+            {
+                format!("socks5h://{rest}")
+            } else if trimmed.contains("://") {
+                trimmed.to_owned()
+            } else {
+                format!("socks5h://{trimmed}")
+            };
+            if target_is_onion
+                && !proxy_url
+                    .get(..10)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("socks5h://"))
+            {
+                return Err(PinDaemonError::ExternalBackend(
+                    "refusing to resolve .onion qBittorrent URL without a SOCKS5h proxy (DNS leak protection)".into(),
+                ));
             }
+            let p = reqwest::Proxy::all(&proxy_url).map_err(|e| {
+                PinDaemonError::ExternalBackend(format!("invalid proxy '{proxy_url}': {e}"))
+            })?;
+            builder = builder.proxy(p);
+        } else if target_is_onion {
+            return Err(PinDaemonError::ExternalBackend(
+                "refusing to resolve .onion qBittorrent URL without a SOCKS5h proxy (DNS leak protection)".into(),
+            ));
         }
 
         let client = builder.build().map_err(|e| {
@@ -1128,21 +1165,27 @@ fn atomic_write_file(dest: &Path, data: &[u8]) -> Result<(), PinDaemonError> {
 }
 
 fn is_loopback_http_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port
-            .trim_start_matches('[')
-            .split(']')
-            .next()
-            .unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
     };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if unbracketed.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 fn url_encode(raw: &str) -> String {
@@ -1353,6 +1396,20 @@ mod tests {
                 "symlink itself should be left untouched"
             );
         }
+    }
+
+    #[test]
+    fn is_loopback_http_url_rejects_backslash_and_userinfo_confusion() {
+        assert!(!is_loopback_http_url("https://evil.com\\@127.0.0.1/api"));
+        assert!(!is_loopback_http_url("http://evil.com\\@localhost:8080"));
+        assert!(!is_loopback_http_url("http://127.0.0.1@evil.com:8080"));
+        assert!(!is_loopback_http_url("http://localhost.evil.com:8080"));
+
+        assert!(is_loopback_http_url("http://127.0.0.1:8080"));
+        assert!(is_loopback_http_url("https://localhost/qbit"));
+        assert!(is_loopback_http_url("http://[::1]:8080"));
+        assert!(is_loopback_http_url("http://user:pass@127.0.0.1:8080"));
+        assert!(is_loopback_http_url("http://localhost.:8080"));
     }
 }
 
