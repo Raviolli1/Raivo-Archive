@@ -46,7 +46,7 @@ Open [GitHub Releases](https://github.com/Raviolli1/Raivo-Archive/releases) and 
     ```bash
     sudo apt install ./Raivo.Archive_<version>_amd64.deb
     ```
-- **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.15.0`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—on Windows and macOS Raivo Archive downloads your architecture-matched installer, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the `.msi` or mounts the `.dmg` automatically (on Linux it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
+- **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.15.1`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—on Windows and macOS Raivo Archive downloads your architecture-matched installer, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the `.msi` or mounts the `.dmg` automatically (on Linux it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
 
 ### 2. Try It Right Away (Expanded Multi-Source Public-Domain & Open-Access Catalog)
 When you open Raivo Archive for the first time, click **Connect Public-Domain Starter Catalog** in the **Discover** tab:
@@ -446,7 +446,7 @@ $env:VCPKG_DEFAULT_TRIPLET = "x64-windows-static-md-rel"
 cd apps\reader-tauri
 npm ci
 npx @tauri-apps/cli@2 build --bundles msi
-# Output: target\release\bundle\msi\Raivo Archive_0.15.0_x64_en-US.msi
+# Output: target\release\bundle\msi\Raivo Archive_0.15.1_x64_en-US.msi
 ```
 
 ### macOS (Apple Silicon & Intel `.dmg` via Homebrew)
@@ -460,7 +460,7 @@ npm --prefix apps/reader-tauri ci
 # Bundle Homebrew dylibs into Contents/Frameworks, ad-hoc sign, and build a self-contained .dmg
 scripts/package-macos-dmg.sh \
   "target/release/bundle/macos/Raivo Archive.app" \
-  "Raivo.Archive_0.15.0_$(uname -m).dmg"
+  "Raivo.Archive_0.15.1_$(uname -m).dmg"
 ```
 
 ### Linux (Ubuntu 24.04 / Debian — `.deb`, `.AppImage` & `.flatpak`)
@@ -479,7 +479,7 @@ make test
 (cd apps/reader-tauri && APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true npx @tauri-apps/cli@2 build --bundles deb,appimage)
 
 # Build a sandboxed single-file .flatpak (requires Flathub org.gnome.Platform//49 & org.gnome.Sdk//49)
-scripts/build-linux-flatpak.sh target/release/reader-tauri Raivo.Archive_0.15.0_x86_64.flatpak
+scripts/build-linux-flatpak.sh target/release/reader-tauri Raivo.Archive_0.15.1_x86_64.flatpak
 
 # Or launch directly without packaging
 cargo run --release -p reader-tauri

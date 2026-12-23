@@ -1722,13 +1722,7 @@ fn extract_xml_tag_text(xml: &str, tag_name: &str) -> Option<String> {
 }
 
 fn decode_xml_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
+    crate::epub::decode_xml_entities(input)
 }
 
 /// Helper to create a configured [`OpdsCatalogSubscription`] with current timestamp.

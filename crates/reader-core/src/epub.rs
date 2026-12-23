@@ -456,12 +456,109 @@ pub(crate) fn count_plain_words(html: &str) -> usize {
     strip_html_tags(html).split_whitespace().count()
 }
 
-pub(crate) fn decode_xml_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+/// Decodes XML/HTML named entities as well as decimal (`&#363;`) and hexadecimal (`&#x016B;`)
+/// numeric character references (common in legacy FB2/EPUB/OPDS files for Latvian, Baltic,
+/// Cyrillic, and other non-ASCII scripts).
+pub(crate) fn decode_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let search_len = rest.len().min(16);
+        if let Some(semi) = rest.as_bytes()[..search_len]
+            .iter()
+            .position(|&b| b == b';')
+        {
+            let ent = &rest[1..semi];
+            let decoded = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some('\u{00A0}'),
+                "mdash" => Some('—'),
+                "ndash" => Some('–'),
+                "hellip" => Some('…'),
+                "lsquo" => Some('‘'),
+                "rsquo" => Some('’'),
+                "ldquo" => Some('“'),
+                "rdquo" => Some('”'),
+                "bdquo" => Some('„'),
+                "sbquo" => Some('‚'),
+                "laquo" => Some('«'),
+                "raquo" => Some('»'),
+                "copy" => Some('©'),
+                "reg" => Some('®'),
+                "trade" => Some('™'),
+                "times" => Some('×'),
+                "divide" => Some('÷'),
+                "plusmn" => Some('±'),
+                "minus" => Some('−'),
+                "deg" => Some('°'),
+                "sect" => Some('§'),
+                "para" => Some('¶'),
+                "bull" => Some('•'),
+                "middot" => Some('·'),
+                "euro" => Some('€'),
+                "pound" => Some('£'),
+                "yen" => Some('¥'),
+                "frac12" => Some('½'),
+                "frac14" => Some('¼'),
+                "frac34" => Some('¾'),
+                "shy" => Some('\u{00AD}'),
+                "thinsp" => Some('\u{2009}'),
+                "ensp" => Some('\u{2002}'),
+                "emsp" => Some('\u{2003}'),
+                "aelig" => Some('æ'),
+                "AElig" => Some('Æ'),
+                "oelig" => Some('œ'),
+                "OElig" => Some('Œ'),
+                "eacute" => Some('é'),
+                "Eacute" => Some('É'),
+                "egrave" => Some('è'),
+                "ecirc" => Some('ê'),
+                "agrave" => Some('à'),
+                "acirc" => Some('â'),
+                "ccedil" => Some('ç'),
+                "uuml" => Some('ü'),
+                "Uuml" => Some('Ü'),
+                "ouml" => Some('ö'),
+                "Ouml" => Some('Ö'),
+                "auml" => Some('ä'),
+                "Auml" => Some('Ä'),
+                "szlig" => Some('ß'),
+                "ntilde" => Some('ñ'),
+                "scaron" => Some('š'),
+                "Scaron" => Some('Š'),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .filter(|&cp| cp > 0)
+                        .and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&cp| cp > 0)
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &rest[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Builds a valid uncompressed (STORE) EPUB 3 archive in memory — useful for tests and fixtures.

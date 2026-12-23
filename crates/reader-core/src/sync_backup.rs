@@ -226,8 +226,8 @@ fn sha256_ctr_apply(enc_key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8
 
 fn compute_envelope_mac(
     mac_key: &[u8; 32],
-    salt: &[u8],
-    nonce: &[u8],
+    salt: &[u8; 16],
+    nonce: &[u8; 16],
     ciphertext: &[u8],
 ) -> [u8; 32] {
     let mut msg = Vec::with_capacity(MAC_DOMAIN_TAG.len() + salt.len() + nonce.len() + ciphertext.len());
@@ -244,9 +244,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(*x ^ *y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 pub fn encrypt_backup_envelope(
@@ -309,7 +309,7 @@ pub fn decrypt_backup_envelope(
         ));
     }
 
-    let salt = BASE64
+    let salt_vec = BASE64
         .decode(env.salt_b64.trim())
         .map_err(|e| ReaderCoreError::InvalidRequest(format!("invalid salt base64: {e}")))?;
     let nonce_vec = BASE64
@@ -322,14 +322,12 @@ pub fn decrypt_backup_envelope(
         .decode(env.mac_b64.trim())
         .map_err(|e| ReaderCoreError::InvalidRequest(format!("invalid MAC base64: {e}")))?;
 
+    let salt: [u8; 16] = salt_vec.try_into().map_err(|_| {
+        ReaderCoreError::InvalidRequest("encrypted backup salt must be 16 bytes".into())
+    })?;
     let nonce: [u8; 16] = nonce_vec.try_into().map_err(|_| {
         ReaderCoreError::InvalidRequest("encrypted backup nonce must be 16 bytes".into())
     })?;
-    if salt.len() < 8 {
-        return Err(ReaderCoreError::InvalidRequest(
-            "encrypted backup salt is too short".into(),
-        ));
-    }
 
     let derived = pbkdf2_hmac_sha256_64(passphrase.as_bytes(), &salt, env.iterations);
     let mut enc_key = [0u8; 32];
@@ -415,6 +413,17 @@ pub fn decode_nostr_sync_event(
             "unexpected Nostr sync event kind {}",
             event.kind
         )));
+    }
+    if event.first_tag_value("d") != Some(NOSTR_SYNC_D_TAG) {
+        return Err(ReaderCoreError::InvalidRequest(
+            "unexpected Nostr sync event d-tag".into(),
+        ));
+    }
+    let expected_pubkey = manifest::nostr_pubkey_hex(secret_key)?;
+    if !event.pubkey.eq_ignore_ascii_case(&expected_pubkey) {
+        return Err(ReaderCoreError::InvalidRequest(
+            "Nostr sync event author pubkey does not match local sync identity".into(),
+        ));
     }
     let env: EncryptedBackupEnvelope = serde_json::from_str(&event.content)?;
     let key_mat = derive_nostr_sync_passphrase(&hex::encode(secret_key), passphrase);
@@ -550,5 +559,29 @@ mod tests {
         assert_eq!(decoded.reading_progress.len(), 1);
         assert_eq!(decoded.annotations.len(), 1);
         assert!(decode_nostr_sync_event(&ev, &sk, Some("wrong-pin")).is_err());
+
+        // Validly signed NIP-78 event from a different author keypair must be rejected
+        // on pubkey mismatch before attempting MAC/decryption.
+        let attacker_sk = generate_nostr_secret_key().unwrap();
+        let (attacker_ev, _) = build_nostr_sync_event(
+            &attacker_sk,
+            &backup,
+            Some("pin-42"),
+            1_000,
+            1_700_999_999,
+        )
+        .unwrap();
+        let err = decode_nostr_sync_event(&attacker_ev, &sk, Some("pin-42"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("author pubkey does not match"),
+            "unexpected error: {err}"
+        );
+
+        // Non-16-byte salt must be rejected cleanly.
+        let mut short_salt_env = encrypt_backup_envelope(&backup, "pw", 1_000).unwrap();
+        short_salt_env.salt_b64 = BASE64.encode([0x11u8; 8]);
+        assert!(decrypt_backup_envelope(&short_salt_env, "pw").is_err());
     }
 }

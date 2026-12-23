@@ -864,7 +864,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 }
 
 // ============================================================================
-// International Text Decoding (UTF-8, UTF-16 LE/BE, Windows-1251 Cyrillic)
+// International Text Decoding (UTF-8, UTF-16 LE/BE, CP1251, CP1257 Baltic, CP1252)
 // ============================================================================
 
 fn decode_xml_document_bytes(bytes: &[u8]) -> String {
@@ -874,11 +874,25 @@ fn decode_xml_document_bytes(bytes: &[u8]) -> String {
     let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let head = String::from_utf8_lossy(&stripped[..stripped.len().min(256)]).to_ascii_lowercase();
     if head.contains("windows-1251") || head.contains("cp1251") {
-        return decode_cp1251(stripped);
+        return decode_single_byte_table(stripped, &CP1251_HIGH);
+    }
+    if head.contains("windows-1257")
+        || head.contains("cp1257")
+        || head.contains("iso-8859-13")
+        || head.contains("latin7")
+    {
+        return decode_single_byte_table(stripped, &CP1257_HIGH);
+    }
+    if head.contains("windows-1252")
+        || head.contains("cp1252")
+        || head.contains("iso-8859-1")
+        || head.contains("latin1")
+    {
+        return decode_single_byte_table(stripped, &CP1252_HIGH);
     }
     match std::str::from_utf8(stripped) {
         Ok(s) => s.to_owned(),
-        Err(_) => decode_cp1251(stripped),
+        Err(_) => decode_single_byte_table(stripped, &CP1251_HIGH),
     }
 }
 
@@ -889,7 +903,7 @@ fn decode_text_bytes(bytes: &[u8]) -> String {
     let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     match std::str::from_utf8(stripped) {
         Ok(s) => s.to_owned(),
-        Err(_) => decode_cp1251(stripped),
+        Err(_) => decode_single_byte_table(stripped, &CP1251_HIGH),
     }
 }
 
@@ -939,13 +953,56 @@ const CP1251_HIGH: [char; 128] = [
     '\u{0448}', '\u{0449}', '\u{044A}', '\u{044B}', '\u{044C}', '\u{044D}', '\u{044E}', '\u{044F}',
 ];
 
-fn decode_cp1251(bytes: &[u8]) -> String {
+/// Complete Windows-1257 (`CP1257`) high-byte table (`0x80..=0xFF`) for legacy Latvian,
+/// Lithuanian, and Estonian `.fb2` books.
+#[rustfmt::skip]
+const CP1257_HIGH: [char; 128] = [
+    '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{FFFD}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{FFFD}', '\u{2030}', '\u{FFFD}', '\u{2039}', '\u{FFFD}', '\u{00A8}', '\u{02C7}', '\u{00B8}',
+    '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{FFFD}', '\u{2122}', '\u{FFFD}', '\u{203A}', '\u{FFFD}', '\u{00AF}', '\u{02DB}', '\u{FFFD}',
+    '\u{00A0}', '\u{FFFD}', '\u{00A2}', '\u{00A3}', '\u{00A4}', '\u{FFFD}', '\u{00A6}', '\u{00A7}',
+    '\u{00D8}', '\u{00A9}', '\u{0156}', '\u{00AB}', '\u{00AC}', '\u{00AD}', '\u{00AE}', '\u{00C6}',
+    '\u{00B0}', '\u{00B1}', '\u{00B2}', '\u{00B3}', '\u{00B4}', '\u{00B5}', '\u{00B6}', '\u{00B7}',
+    '\u{00F8}', '\u{00B9}', '\u{0157}', '\u{00BB}', '\u{00BC}', '\u{00BD}', '\u{00BE}', '\u{00E6}',
+    '\u{0104}', '\u{012E}', '\u{0100}', '\u{0106}', '\u{00C4}', '\u{00C5}', '\u{0118}', '\u{0112}',
+    '\u{010C}', '\u{00C9}', '\u{0179}', '\u{0116}', '\u{0122}', '\u{0136}', '\u{012A}', '\u{013B}',
+    '\u{0160}', '\u{0143}', '\u{0145}', '\u{00D3}', '\u{014C}', '\u{00D5}', '\u{00D6}', '\u{00D7}',
+    '\u{0172}', '\u{0141}', '\u{015A}', '\u{016A}', '\u{00DC}', '\u{017B}', '\u{017D}', '\u{00DF}',
+    '\u{0105}', '\u{012F}', '\u{0101}', '\u{0107}', '\u{00E4}', '\u{00E5}', '\u{0119}', '\u{0113}',
+    '\u{010D}', '\u{00E9}', '\u{017A}', '\u{0117}', '\u{0123}', '\u{0137}', '\u{012B}', '\u{013C}',
+    '\u{0161}', '\u{0144}', '\u{0146}', '\u{00F3}', '\u{014D}', '\u{00F5}', '\u{00F6}', '\u{00F7}',
+    '\u{0173}', '\u{0142}', '\u{015B}', '\u{016B}', '\u{00FC}', '\u{017C}', '\u{017E}', '\u{02D9}',
+];
+
+/// Complete Windows-1252 (`CP1252`) high-byte table (`0x80..=0xFF`) for legacy Western European `.fb2` books.
+#[rustfmt::skip]
+const CP1252_HIGH: [char; 128] = [
+    '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
+    '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+    '\u{00A0}', '\u{00A1}', '\u{00A2}', '\u{00A3}', '\u{00A4}', '\u{00A5}', '\u{00A6}', '\u{00A7}',
+    '\u{00A8}', '\u{00A9}', '\u{00AA}', '\u{00AB}', '\u{00AC}', '\u{00AD}', '\u{00AE}', '\u{00AF}',
+    '\u{00B0}', '\u{00B1}', '\u{00B2}', '\u{00B3}', '\u{00B4}', '\u{00B5}', '\u{00B6}', '\u{00B7}',
+    '\u{00B8}', '\u{00B9}', '\u{00BA}', '\u{00BB}', '\u{00BC}', '\u{00BD}', '\u{00BE}', '\u{00BF}',
+    '\u{00C0}', '\u{00C1}', '\u{00C2}', '\u{00C3}', '\u{00C4}', '\u{00C5}', '\u{00C6}', '\u{00C7}',
+    '\u{00C8}', '\u{00C9}', '\u{00CA}', '\u{00CB}', '\u{00CC}', '\u{00CD}', '\u{00CE}', '\u{00CF}',
+    '\u{00D0}', '\u{00D1}', '\u{00D2}', '\u{00D3}', '\u{00D4}', '\u{00D5}', '\u{00D6}', '\u{00D7}',
+    '\u{00D8}', '\u{00D9}', '\u{00DA}', '\u{00DB}', '\u{00DC}', '\u{00DD}', '\u{00DE}', '\u{00DF}',
+    '\u{00E0}', '\u{00E1}', '\u{00E2}', '\u{00E3}', '\u{00E4}', '\u{00E5}', '\u{00E6}', '\u{00E7}',
+    '\u{00E8}', '\u{00E9}', '\u{00EA}', '\u{00EB}', '\u{00EC}', '\u{00ED}', '\u{00EE}', '\u{00EF}',
+    '\u{00F0}', '\u{00F1}', '\u{00F2}', '\u{00F3}', '\u{00F4}', '\u{00F5}', '\u{00F6}', '\u{00F7}',
+    '\u{00F8}', '\u{00F9}', '\u{00FA}', '\u{00FB}', '\u{00FC}', '\u{00FD}', '\u{00FE}', '\u{00FF}',
+];
+
+fn decode_single_byte_table(bytes: &[u8], table: &[char; 128]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         if b < 0x80 {
             out.push(b as char);
         } else {
-            out.push(CP1251_HIGH[(b - 0x80) as usize]);
+            out.push(table[(b - 0x80) as usize]);
         }
     }
     out
@@ -1063,5 +1120,51 @@ mod tests {
         assert_eq!(parsed.chapters[1].title, "Chapter 2: Noon");
         assert!(!parsed.chapters[0].body_html.contains("<script>"));
         assert!(parsed.chapters[0].body_html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn decodes_latvian_numeric_xml_entities_and_windows_1257_fb2() {
+        let fb2 = r#"<?xml version="1.0" encoding="windows-1251"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description>
+    <title-info>
+      <author>
+        <first-name>Ernests</first-name>
+        <last-name>Brasti&#326;&#353;</last-name>
+      </author>
+      <book-title>M&#363;su dievest&#299;bas t&#363;ksto&#353;gad&#299;g&#257; apkaro&#353;ana</book-title>
+      <lang>lv</lang>
+    </title-info>
+  </description>
+  <body>
+    <section>
+      <title><p>1. noda&#x013C;a &mdash; Ievads</p></title>
+      <p>Latvie&#353;u tautas gar&#299;g&#257;s v&#275;rt&#299;bas.</p>
+    </section>
+  </body>
+</FictionBook>"#;
+
+        let parsed = parse_fb2_bytes(fb2.as_bytes()).unwrap();
+        assert_eq!(parsed.title, "Mūsu dievestības tūkstošgadīgā apkarošana");
+        assert_eq!(parsed.author.as_deref(), Some("Ernests Brastiņš"));
+        assert_eq!(parsed.language.as_deref(), Some("lv"));
+        assert_eq!(parsed.chapters[0].title, "1. nodaļa — Ievads");
+
+        // Legacy Windows-1257 (Baltic) raw high bytes:
+        // "Mūsu" -> 'M', 0xFB ('ū'), 's', 'u'; "Brastiņš" -> "Brasti", 0xF2 ('ņ'), 0xF0 ('š')
+        let mut raw_1257 = b"<?xml version=\"1.0\" encoding=\"windows-1257\"?><FictionBook><description><title-info><author><first-name>Ernests</first-name><last-name>Brasti".to_vec();
+        raw_1257.extend_from_slice(&[0xF2, 0xF0]);
+        raw_1257.extend_from_slice(b"</last-name></author><book-title>M");
+        raw_1257.push(0xFB);
+        raw_1257.extend_from_slice(b"su dievest");
+        raw_1257.push(0xEE);
+        raw_1257.extend_from_slice(b"ba</book-title><lang>lv</lang></title-info></description><body><section><p>Latvie");
+        raw_1257.push(0xF0);
+        raw_1257.extend_from_slice(b"u teksts.</p></section></body></FictionBook>");
+
+        let parsed_1257 = parse_fb2_bytes(&raw_1257).unwrap();
+        assert_eq!(parsed_1257.title, "Mūsu dievestība");
+        assert_eq!(parsed_1257.author.as_deref(), Some("Ernests Brastiņš"));
+        assert!(parsed_1257.chapters[0].body_html.contains("Latviešu teksts."));
     }
 }

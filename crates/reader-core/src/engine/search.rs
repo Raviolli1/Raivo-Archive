@@ -24,7 +24,14 @@ impl ReaderEngine {
         };
 
         let subs = lock_unpoisoned(&self.subscriptions).subscriptions.clone();
-        let mut fed = FederatedCatalogSearcher::new();
+        struct PreparedCurator {
+            alias: String,
+            curator_id: Option<String>,
+            trust_priority: u32,
+            is_remote: bool,
+            searcher: Arc<MultiShardSearcher>,
+        }
+        let mut prepared_curators: Vec<PreparedCurator> = Vec::new();
 
         for sub in &subs {
             if !sub.enabled {
@@ -40,7 +47,13 @@ impl ReaderEngine {
                 if shard_dir.join("index_manifest.json").is_file() {
                     match self.open_cached_local_searcher(sub, shard_dir) {
                         Ok(searcher) => {
-                            fed.add_shared_curator(&sub.alias, sub.trust_priority, searcher);
+                            prepared_curators.push(PreparedCurator {
+                                alias: sub.alias.clone(),
+                                curator_id: sub.curator_id().ok(),
+                                trust_priority: sub.trust_priority,
+                                is_remote: false,
+                                searcher,
+                            });
                             continue;
                         }
                         Err(err) => {
@@ -56,7 +69,13 @@ impl ReaderEngine {
             {
                 match self.open_or_sync_remote_searcher(sub) {
                     Ok(searcher) => {
-                        fed.add_shared_curator(&sub.alias, sub.trust_priority, searcher);
+                        prepared_curators.push(PreparedCurator {
+                            alias: sub.alias.clone(),
+                            curator_id: sub.curator_id().ok(),
+                            trust_priority: sub.trust_priority,
+                            is_remote: true,
+                            searcher,
+                        });
                     }
                     Err(err) => {
                         warn!(
@@ -109,30 +128,103 @@ impl ReaderEngine {
         let mut telemetry = TelemetrySnapshot::default();
         let mut combined_lang_facets: HashMap<String, u64> = HashMap::new();
         let mut combined_fmt_facets: HashMap<String, u64> = HashMap::new();
+        let mut last_curator_error: Option<ReaderCoreError> = None;
 
-        if fed.curator_count() > 0 {
+        if !prepared_curators.is_empty() {
             let mut curator_query = query.clone();
             curator_query.offset = 0;
             curator_query.limit = (query.limit + query.offset + 1).saturating_mul(2).min(500);
-            let resp = fed.search(&curator_query)?;
-            sources_queried += resp.curators_queried;
-            total_candidates += resp.total_candidates_matched;
-            curator_has_more = resp.has_more;
-            telemetry = resp.telemetry;
-            for bucket in resp.language_facets {
-                *combined_lang_facets.entry(bucket.value).or_insert(0) += bucket.count;
+
+            for curator in &prepared_curators {
+                let mut single_res = run_single_curator_search(
+                    &curator.alias,
+                    curator.trust_priority,
+                    Arc::clone(&curator.searcher),
+                    &curator_query,
+                );
+
+                // If a remote curator rotated its static shard (e.g. weekly GitHub Pages rebuild),
+                // cached index_manifest.json may point to deleted chunks (HTTP 404 / NotFound).
+                // Automatically re-sync the signed root_manifest.json + index_manifest.json and retry once.
+                if let Err(ref err) = single_res {
+                    if curator.is_remote && is_retryable_chunk_fetch_error(err) {
+                        warn!(
+                            curator = %curator.alias,
+                            %err,
+                            "remote curator search hit missing/stale index chunk; refreshing manifest and retrying once"
+                        );
+                        if let Some(ref cid) = curator.curator_id {
+                            lock_unpoisoned(&self.shard_cache).remove(cid);
+                        }
+                        match self.sync_curator(&curator.alias) {
+                            Ok(_) => {
+                                let refreshed = lock_unpoisoned(&self.subscriptions)
+                                    .find(&curator.alias)
+                                    .cloned();
+                                if let Some(refreshed_sub) = refreshed {
+                                    match self.open_or_sync_remote_searcher(&refreshed_sub) {
+                                        Ok(fresh_searcher) => {
+                                            single_res = run_single_curator_search(
+                                                &curator.alias,
+                                                curator.trust_priority,
+                                                fresh_searcher,
+                                                &curator_query,
+                                            );
+                                        }
+                                        Err(reopen_err) => {
+                                            warn!(
+                                                curator = %curator.alias,
+                                                %reopen_err,
+                                                "failed re-opening refreshed remote curator shard"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(sync_err) => {
+                                warn!(
+                                    curator = %curator.alias,
+                                    %sync_err,
+                                    "auto-sync retry failed for stale remote curator"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                match single_res {
+                    Ok(resp) => {
+                        sources_queried += resp.curators_queried;
+                        total_candidates += resp.total_candidates_matched;
+                        if resp.has_more {
+                            curator_has_more = true;
+                        }
+                        accumulate_telemetry(&mut telemetry, &resp.telemetry);
+                        for bucket in resp.language_facets {
+                            *combined_lang_facets.entry(bucket.value).or_insert(0) += bucket.count;
+                        }
+                        for bucket in resp.format_facets {
+                            *combined_fmt_facets.entry(bucket.value).or_insert(0) += bucket.count;
+                        }
+                        combined_hits.extend(resp.hits);
+                    }
+                    Err(err) => {
+                        warn!(
+                            curator = %curator.alias,
+                            %err,
+                            "curator search failed; continuing with remaining sources"
+                        );
+                        last_curator_error = Some(err);
+                    }
+                }
             }
-            for bucket in resp.format_facets {
-                *combined_fmt_facets.entry(bucket.value).or_insert(0) += bucket.count;
-            }
-            combined_hits.extend(resp.hits);
         }
 
         // Query external OPDS catalogs AND Nostr NIP-35 relays in parallel
         // (honoring SOCKS5h; skipped fail-closed under I2P SAM)
         let should_query_remote =
             (!enabled_opds.is_empty() || !enabled_nostr.is_empty())
-                && (has_active_query || fed.curator_count() == 0);
+                && (has_active_query || prepared_curators.is_empty());
         if should_query_remote {
             if let Ok(socks5_proxy) = self.resolve_http_proxy_policy() {
                 type RemoteSourceHits =
@@ -341,6 +433,10 @@ impl ReaderEngine {
             }
         }
 
+        if let Some(err) = last_curator_error {
+            return Err(err);
+        }
+
         Ok(FederatedSearchResponse {
             hits: Vec::new(),
             curators_queried: 0,
@@ -396,8 +492,10 @@ impl ReaderEngine {
         let manifest_path = cache_dir.join("index_manifest.json");
 
         // Auto-sync on first query if we have no verified root manifest or index_manifest yet
+        let mut synced_this_call = false;
         let effective_sub = if sub.latest_manifest.is_none() || !manifest_path.is_file() {
             self.sync_curator(&sub.alias)?;
+            synced_this_call = true;
             lock_unpoisoned(&self.subscriptions)
                 .find(&sub.alias)
                 .cloned()
@@ -411,6 +509,38 @@ impl ReaderEngine {
             sub.clone()
         };
 
+        match self.open_verified_remote_searcher_inner(&effective_sub, &curator_id, &cache_dir) {
+            Ok(searcher) => Ok(searcher),
+            Err(err) if !synced_this_call && is_retryable_chunk_fetch_error(&err) => {
+                warn!(
+                    curator = %effective_sub.alias,
+                    %err,
+                    "stale remote curator manifest/chunks detected during open; syncing and retrying once"
+                );
+                lock_unpoisoned(&self.shard_cache).remove(&curator_id);
+                self.sync_curator(&effective_sub.alias)?;
+                let refreshed = lock_unpoisoned(&self.subscriptions)
+                    .find(&effective_sub.alias)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ReaderCoreError::InvalidRequest(format!(
+                            "curator '{}' disappeared during sync",
+                            effective_sub.alias
+                        ))
+                    })?;
+                self.open_verified_remote_searcher_inner(&refreshed, &curator_id, &cache_dir)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_verified_remote_searcher_inner(
+        &self,
+        effective_sub: &CuratorSubscription,
+        curator_id: &str,
+        cache_dir: &Path,
+    ) -> Result<Arc<MultiShardSearcher>, ReaderCoreError> {
+        let manifest_path = cache_dir.join("index_manifest.json");
         let Some(ref signed) = effective_sub.latest_manifest else {
             return Err(ReaderCoreError::InvalidRequest(format!(
                 "curator '{}' has no verified root manifest yet",
@@ -430,7 +560,7 @@ impl ReaderEngine {
             signed.payload.base_manifest_sha256
         );
 
-        if let Some(hit) = lock_unpoisoned(&self.shard_cache).get(&curator_id) {
+        if let Some(hit) = lock_unpoisoned(&self.shard_cache).get(curator_id) {
             if hit.cache_key == cache_key {
                 return Ok(Arc::clone(&hit.searcher));
             }
@@ -480,7 +610,7 @@ impl ReaderEngine {
             .map_err(|e| ReaderCoreError::InvalidRequest(e.to_string()))?,
         );
         let base_vfs =
-            ChunkedVfsDirectory::new(base_manifest, base_fetcher, 256, Some(cache_dir.clone()));
+            ChunkedVfsDirectory::new(base_manifest, base_fetcher, 256, Some(cache_dir.to_path_buf()));
 
         let mut delta_dirs = Vec::new();
         for delta in &signed.payload.delta_segments {
@@ -510,7 +640,7 @@ impl ReaderEngine {
 
         let searcher = Arc::new(MultiShardSearcher::open(base_vfs, delta_dirs)?);
         lock_unpoisoned(&self.shard_cache).insert(
-            curator_id,
+            curator_id.to_owned(),
             CachedCuratorSearcher {
                 cache_key,
                 searcher: Arc::clone(&searcher),
@@ -518,5 +648,34 @@ impl ReaderEngine {
         );
         Ok(searcher)
     }
+}
 
+fn run_single_curator_search(
+    alias: &str,
+    trust_priority: u32,
+    searcher: Arc<MultiShardSearcher>,
+    query: &SearchQuery,
+) -> Result<FederatedSearchResponse, ReaderCoreError> {
+    let mut single = FederatedCatalogSearcher::new();
+    single.add_shared_curator(alias, trust_priority, searcher);
+    Ok(single.search(query)?)
+}
+
+fn is_retryable_chunk_fetch_error(err: &ReaderCoreError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("not found in backing store")
+        || msg.contains("failed fetching index chunk")
+        || msg.contains("http status 404")
+        || msg.contains("sha-256 mismatch")
+}
+
+fn accumulate_telemetry(dst: &mut TelemetrySnapshot, src: &TelemetrySnapshot) {
+    dst.chunks_requested = dst.chunks_requested.saturating_add(src.chunks_requested);
+    dst.mem_cache_hits = dst.mem_cache_hits.saturating_add(src.mem_cache_hits);
+    dst.disk_cache_hits = dst.disk_cache_hits.saturating_add(src.disk_cache_hits);
+    dst.remote_fetches = dst.remote_fetches.saturating_add(src.remote_fetches);
+    dst.remote_bytes_fetched = dst
+        .remote_bytes_fetched
+        .saturating_add(src.remote_bytes_fetched);
+    dst.total_index_bytes = dst.total_index_bytes.saturating_add(src.total_index_bytes);
 }

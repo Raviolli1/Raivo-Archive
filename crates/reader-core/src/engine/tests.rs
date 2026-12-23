@@ -1533,3 +1533,528 @@
         assert!(imported_on_dst.tags.contains(&"compilers".to_owned()));
         assert!(lock_unpoisoned(&dst.opds_catalogs).catalogs[0].password.is_none());
     }
+
+    #[test]
+    fn stale_remote_curator_auto_syncs_on_deleted_chunk_404_and_isolates_dead_curators() {
+        let dir = tempdir().unwrap();
+        let mirror_root = dir.path().join("mirror");
+        let catalog_dir = mirror_root.join("catalog");
+        let dead_catalog_dir = mirror_root.join("dead-catalog");
+        let app_dir = dir.path().join("app");
+        fs::create_dir_all(&catalog_dir).unwrap();
+        fs::create_dir_all(&dead_catalog_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        // Build sequence #1 for the rotating curator and sequence #1 for a second curator that will go dark.
+        let kp = CuratorKeypair::generate().unwrap();
+        let dead_kp = CuratorKeypair::generate().unwrap();
+
+        let make_doc = |id: &str, title: &str, author: &str| CatalogDocument {
+            work_cluster_id: id.into(),
+            title: title.into(),
+            author: Some(author.into()),
+            isbn13: None,
+            doi: None,
+            language: Some("en".into()),
+            format: "epub".into(),
+            year: Some(1900),
+            is_stem: false,
+            filesize: 4096,
+            demand_score: 80.0,
+            file_sha256: Some(hex::encode(Sha256::digest(title.as_bytes()))),
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: None,
+            v2_infohash: None,
+            collection_name: Some("starter".into()),
+            oa_pdf_url: None,
+            retrieval_json: None,
+        };
+
+        let _seq1_compile = compile_tantivy_shard(
+            &[make_doc("w-plato", "Plato Republic", "Plato")],
+            &catalog_dir,
+            &ShardCompileOptions {
+                shard_id: "starter-seq1".into(),
+                build_torrent: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seq1_idx_sha = hex::encode(Sha256::digest(
+            fs::read(catalog_dir.join("index_manifest.json")).unwrap(),
+        ));
+        let seq1_manifest = SignedRootManifest::sign_new(
+            RootManifestPayload {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                curator_pubkey: kp.pkarr_uri(),
+                curator_name: "Rotating Starter".into(),
+                sequence: 1,
+                timestamp: 1_772_000_000,
+                base_index_bt2: format!("btmh:1220{}", "1".repeat(64)),
+                base_manifest_sha256: seq1_idx_sha,
+                delta_segments: vec![],
+                offline_sqlite_bt2: None,
+                bootstrap_relays: vec![format!("http://{addr}/catalog")],
+                key_rotation: None,
+                recommended_curators: vec![],
+                codec_artifacts: vec![],
+            },
+            &kp,
+        )
+        .unwrap();
+        seq1_manifest
+            .save_json(&catalog_dir.join("root_manifest.json"))
+            .unwrap();
+
+        let _dead_compile = compile_tantivy_shard(
+            &[make_doc("w-dead", "Dead Mirror Tome", "Ghost")],
+            &dead_catalog_dir,
+            &ShardCompileOptions {
+                shard_id: "dead-seq1".into(),
+                build_torrent: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dead_idx_sha = hex::encode(Sha256::digest(
+            fs::read(dead_catalog_dir.join("index_manifest.json")).unwrap(),
+        ));
+        let dead_manifest = SignedRootManifest::sign_new(
+            RootManifestPayload {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                curator_pubkey: dead_kp.pkarr_uri(),
+                curator_name: "Dead Mirror".into(),
+                sequence: 1,
+                timestamp: 1_772_000_000,
+                base_index_bt2: format!("btmh:1220{}", "2".repeat(64)),
+                base_manifest_sha256: dead_idx_sha,
+                delta_segments: vec![],
+                offline_sqlite_bt2: None,
+                bootstrap_relays: vec![format!("http://{addr}/dead-catalog")],
+                key_rotation: None,
+                recommended_curators: vec![],
+                codec_artifacts: vec![],
+            },
+            &dead_kp,
+        )
+        .unwrap();
+        dead_manifest
+            .save_json(&dead_catalog_dir.join("root_manifest.json"))
+            .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let root_clone = mirror_root.clone();
+        let server = thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/")
+                                .trim_start_matches('/');
+                            let target = root_clone.join(path);
+                            if target.is_file() {
+                                let body = fs::read(&target).unwrap_or_default();
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(&body);
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let engine = ReaderEngine::open(&app_dir, true).unwrap();
+        engine
+            .upsert_curator(
+                "Rotating Starter".into(),
+                GovernancePolicy::single_key(&kp.public_key_bytes()),
+                75,
+                None,
+                vec![],
+                vec![format!("http://{addr}/catalog")],
+                None,
+            )
+            .unwrap();
+        engine
+            .upsert_curator(
+                "Dead Mirror".into(),
+                GovernancePolicy::single_key(&dead_kp.public_key_bytes()),
+                70,
+                None,
+                vec![],
+                vec![format!("http://{addr}/dead-catalog")],
+                None,
+            )
+            .unwrap();
+
+        // Sync both curators at seq #1 (caching index_manifest.json locally without fetching all chunks).
+        let sync_res = engine.sync_curators();
+        assert_eq!(sync_res.synced_count, 2);
+
+        // Now rotate Rotating Starter to seq #2 (deleting seq #1's chunks, just like gh-pages force-push),
+        // AND delete Dead Mirror's chunks permanently without publishing a new manifest.
+        fs::remove_dir_all(&catalog_dir).unwrap();
+        fs::create_dir_all(&catalog_dir).unwrap();
+        let _seq2_compile = compile_tantivy_shard(
+            &[make_doc("w-aristotle", "Aristotle Organon", "Aristotle")],
+            &catalog_dir,
+            &ShardCompileOptions {
+                shard_id: "starter-seq2".into(),
+                build_torrent: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seq2_idx_sha = hex::encode(Sha256::digest(
+            fs::read(catalog_dir.join("index_manifest.json")).unwrap(),
+        ));
+        let seq2_manifest = SignedRootManifest::sign_new(
+            RootManifestPayload {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                curator_pubkey: kp.pkarr_uri(),
+                curator_name: "Rotating Starter".into(),
+                sequence: 2,
+                timestamp: 1_772_100_000,
+                base_index_bt2: format!("btmh:1220{}", "3".repeat(64)),
+                base_manifest_sha256: seq2_idx_sha,
+                delta_segments: vec![],
+                offline_sqlite_bt2: None,
+                bootstrap_relays: vec![format!("http://{addr}/catalog")],
+                key_rotation: None,
+                recommended_curators: vec![],
+                codec_artifacts: vec![],
+            },
+            &kp,
+        )
+        .unwrap();
+        seq2_manifest
+            .save_json(&catalog_dir.join("root_manifest.json"))
+            .unwrap();
+
+        let dead_chunks_dir = dead_catalog_dir.join("chunks");
+        if dead_chunks_dir.exists() {
+            fs::remove_dir_all(&dead_chunks_dir).unwrap();
+        }
+
+        // Searching "aristotle" hits missing seq #1 chunks on BOTH mirrors:
+        // - Rotating Starter auto-syncs seq #2, retries once, and returns "Aristotle Organon".
+        // - Dead Mirror fails cleanly without crashing the whole search!
+        let resp = engine
+            .search(ReaderSearchRequest {
+                text: "aristotle".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(resp.hits[0].doc.title, "Aristotle Organon");
+        assert_eq!(resp.curators_queried, 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn library_cache_auto_heals_legacy_numeric_xml_entities_on_open() {
+        let tmp = tempdir().unwrap();
+        let app_dir = tmp.path().join("app");
+        let fb2_path = tmp.path().join("latvian.fb2");
+        let fb2 = r#"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description>
+    <title-info>
+      <author>
+        <first-name>Ernests</first-name>
+        <last-name>Brasti&#326;&#353;</last-name>
+      </author>
+      <book-title>M&#363;su dievest&#299;bas t&#363;ksto&#353;gad&#299;g&#257; apkaro&#353;ana</book-title>
+      <lang>lv</lang>
+    </title-info>
+  </description>
+  <body><section><p>Teksts.</p></section></body>
+</FictionBook>"#;
+        fs::write(&fb2_path, fb2.as_bytes()).unwrap();
+
+        // 1. Fresh import decodes entities cleanly immediately.
+        let engine = ReaderEngine::open(&app_dir, true).unwrap();
+        let entry = engine
+            .import_local_book(&fb2_path, None, None, None, None)
+            .unwrap();
+        assert_eq!(entry.title, "Mūsu dievestības tūkstošgadīgā apkarošana");
+        assert_eq!(entry.author.as_deref(), Some("Ernests Brastiņš"));
+        drop(engine);
+
+        // 2. Simulate an older library_cache.json containing literal `&#...;` entities and reopen.
+        let index_path = app_dir.join("library_cache.json");
+        let raw_json = fs::read_to_string(&index_path).unwrap();
+        let legacy_json = raw_json
+            .replace(
+                "Mūsu dievestības tūkstošgadīgā apkarošana",
+                "M&#363;su dievest&#299;bas t&#363;ksto&#353;gad&#299;g&#257; apkaro&#353;ana",
+            )
+            .replace("Ernests Brastiņš", "Ernests Brasti&#326;&#353;");
+        fs::write(&index_path, legacy_json).unwrap();
+
+        let reopened = ReaderEngine::open(&app_dir, true).unwrap();
+        let books = reopened.list_local_library();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].title, "Mūsu dievestības tūkstošgadīgā apkarošana");
+        assert_eq!(books[0].author.as_deref(), Some("Ernests Brastiņš"));
+    }
+
+    #[test]
+    fn rogue_nostr_relay_cannot_dos_reading_state_pull() {
+        use std::io::{BufRead, BufReader};
+        use manifest::{generate_nostr_secret_key, NostrEvent};
+        use sha1::{Digest as _, Sha1};
+
+        fn ws_accept(key: &str) -> String {
+            let mut s = Sha1::new();
+            s.update(key.as_bytes());
+            s.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            base64::engine::general_purpose::STANDARD.encode(s.finalize())
+        }
+
+        fn send_ws_text(stream: &mut TcpStream, txt: &str) {
+            let payload = txt.as_bytes();
+            let mut frame = vec![0x81];
+            if payload.len() < 126 {
+                frame.push(payload.len() as u8);
+            } else if payload.len() <= u16::MAX as usize {
+                frame.push(126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            } else {
+                frame.push(127);
+                frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            }
+            frame.extend_from_slice(payload);
+            let _ = stream.write_all(&frame);
+            let _ = stream.flush();
+        }
+
+        fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> Option<(u8, Vec<u8>)> {
+            let mut h2 = [0u8; 2];
+            reader.read_exact(&mut h2).ok()?;
+            let op = h2[0] & 0x0f;
+            let masked = (h2[1] & 0x80) != 0;
+            let lc = h2[1] & 0x7f;
+            let len = match lc {
+                0..=125 => usize::from(lc),
+                126 => {
+                    let mut b = [0u8; 2];
+                    reader.read_exact(&mut b).ok()?;
+                    usize::from(u16::from_be_bytes(b))
+                }
+                127 => {
+                    let mut b = [0u8; 8];
+                    reader.read_exact(&mut b).ok()?;
+                    u64::from_be_bytes(b) as usize
+                }
+                _ => return None,
+            };
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                reader.read_exact(&mut m).ok()?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; len];
+            reader.read_exact(&mut payload).ok()?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+            Some((op, payload))
+        }
+
+        fn spawn_relay(initial_events: Vec<NostrEvent>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let store = Arc::new(Mutex::new(initial_events));
+            thread::spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    let st = Arc::clone(&store);
+                    thread::spawn(move || {
+                        let mut reader = BufReader::new(conn);
+                        let mut first = String::new();
+                        if reader.read_line(&mut first).is_err() {
+                            return;
+                        }
+                        let mut key = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0
+                                || line == "\r\n"
+                                || line == "\n"
+                            {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                                    key = Some(v.trim().to_owned());
+                                }
+                            }
+                        }
+                        let Some(ws_key) = key else {
+                            let body = r#"{"name":"Test Sync Relay","supported_nips":[1,11,78]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = reader.get_mut().write_all(resp.as_bytes());
+                            return;
+                        };
+                        let accept = ws_accept(&ws_key);
+                        let resp = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        if reader.get_mut().write_all(resp.as_bytes()).is_err() {
+                            return;
+                        }
+                        while let Some((op, pl)) = read_ws_frame(&mut reader) {
+                            if op == 0x8 {
+                                break;
+                            }
+                            if op != 0x1 {
+                                continue;
+                            }
+                            let Ok(txt) = String::from_utf8(pl) else { continue };
+                            let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else { continue };
+                            match arr.first().and_then(|v| v.as_str()) {
+                                Some("EVENT") => {
+                                    if let Some(ev) = arr
+                                        .get(1)
+                                        .and_then(|v| serde_json::from_value::<NostrEvent>(v.clone()).ok())
+                                    {
+                                        let id = ev.id.clone();
+                                        st.lock().unwrap().push(ev);
+                                        send_ws_text(
+                                            reader.get_mut(),
+                                            &serde_json::json!(["OK", id, true, ""]).to_string(),
+                                        );
+                                    }
+                                }
+                                Some("REQ") => {
+                                    let sub = arr.get(1).and_then(|v| v.as_str()).unwrap_or("s");
+                                    let snap = st.lock().unwrap().clone();
+                                    // Intentionally ignores `authors` filter to simulate a rogue relay.
+                                    for ev in snap {
+                                        send_ws_text(
+                                            reader.get_mut(),
+                                            &serde_json::json!(["EVENT", sub, ev]).to_string(),
+                                        );
+                                    }
+                                    send_ws_text(
+                                        reader.get_mut(),
+                                        &serde_json::json!(["EOSE", sub]).to_string(),
+                                    );
+                                }
+                                Some("CLOSE") => break,
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            });
+            format!("ws://127.0.0.1:{port}/")
+        }
+
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        let src = ReaderEngine::open(&src_dir, true).unwrap();
+        let dst = ReaderEngine::open(&dst_dir, true).unwrap();
+
+        // Share the same sync identity between src and dst.
+        let secret = src.export_nostr_sync_secret().unwrap();
+        dst.import_nostr_sync_secret(&secret.secret_key_hex).unwrap();
+
+        // Build a validly signed rogue event from a DIFFERENT author with a far-future created_at.
+        let attacker_sk = generate_nostr_secret_key().unwrap();
+        let attacker_backup = src.build_reading_state_backup(Some("Attacker".into()));
+        let (rogue_ev, _) = build_nostr_sync_event(
+            &attacker_sk,
+            &attacker_backup,
+            Some("attacker-pw"),
+            1_000,
+            now_unix_secs() + 100_000,
+        )
+        .unwrap();
+
+        let rogue_relay_url = spawn_relay(vec![rogue_ev]);
+        let honest_relay_url = spawn_relay(vec![]);
+
+        // Push user's real state (with a custom shelf) to the honest relay.
+        src.create_shelf("Baltic Classics").unwrap();
+        src.add_nostr_relay(
+            Some("honest".into()),
+            Some("Honest Relay".into()),
+            honest_relay_url.clone(),
+            true,
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+        let push = src
+            .push_reading_state_to_nostr(Some("sync-pass"), Some("Desktop".into()))
+            .unwrap();
+        assert_eq!(push.accepted_relays.len(), 1);
+
+        // Configure dst with the ROGUE relay first and the HONEST relay second.
+        dst.add_nostr_relay(
+            Some("rogue".into()),
+            Some("Rogue Relay".into()),
+            rogue_relay_url,
+            true,
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+        dst.add_nostr_relay(
+            Some("honest".into()),
+            Some("Honest Relay".into()),
+            honest_relay_url,
+            true,
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+
+        // Pull must ignore the attacker's newer event and cleanly decrypt/merge the user's real state!
+        let pull = dst
+            .pull_reading_state_from_nostr(Some("sync-pass"))
+            .unwrap();
+        assert_eq!(pull.event_id.as_deref(), Some(push.event_id.as_str()));
+        assert!(pull.import_report.is_some());
+        assert!(dst.list_shelves().contains(&"Baltic Classics".to_owned()));
+    }

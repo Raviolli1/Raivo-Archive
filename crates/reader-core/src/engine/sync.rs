@@ -318,10 +318,13 @@ impl ReaderEngine {
             } else {
                 NostrRelayClient::new(&relay.url, Duration::from_secs(12))
             };
-            match client.query_events(std::slice::from_ref(&filter), 5) {
+            match client.query_events(std::slice::from_ref(&filter), 20) {
                 Ok(events) => {
                     for ev in events {
                         if ev.kind != NOSTR_SYNC_KIND {
+                            continue;
+                        }
+                        if !ev.pubkey.eq_ignore_ascii_case(&id_store.pubkey_hex) {
                             continue;
                         }
                         if ev.first_tag_value("d") != Some(NOSTR_SYNC_D_TAG) {
@@ -330,9 +333,10 @@ impl ReaderEngine {
                         if manifest::verify_nostr_event(&ev).is_err() {
                             continue;
                         }
-                        let replace = newest
-                            .as_ref()
-                            .is_none_or(|cur| ev.created_at > cur.created_at);
+                        let replace = newest.as_ref().is_none_or(|cur| {
+                            ev.created_at > cur.created_at
+                                || (ev.created_at == cur.created_at && ev.id < cur.id)
+                        });
                         if replace {
                             newest = Some(ev);
                         }

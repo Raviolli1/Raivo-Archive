@@ -31,6 +31,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.15.1" date="2026-12-23">
+      <description>
+        <p>Auto-sync stale remote curator manifests on missing/rotated chunk 404s and isolate failing curators so healthy sources keep returning search results; decode decimal/hex numeric XML character references (fixing Latvian/Baltic diacritics in FB2/EPUB/OPDS), add Windows-1257/ISO-8859-13 and Windows-1252 FB2 decoding, and auto-heal previously imported titles/authors on launch; harden Nostr NIP-78 reading-state pulls against rogue-relay author spoofing/DoS and enforce fixed 16-byte salt with constant-time MAC verification.</p>
+      </description>
+    </release>
     <release version="0.15.0" date="2026-12-22">
       <description>
         <p>Personal library shelves, tags, reading statuses, metadata editing &amp; Calibre bulk import; PDF TextLayer full-text search &amp; page-anchored highlights; live Download Queue &amp; swarm telemetry with pause/resume/cancel; plain/encrypted JSON &amp; Nostr NIP-78 reading-state backup/sync; reader typography, two-page spread, keyboard shortcuts &amp; offline speech-synthesis TTS across all 9 locales; plus modular Rust/Tauri/Svelte codebase refactor and Vite chunk splitting (-70.5% initial JS bundle).</p>

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to create or update (e.g. v0.15.0)"
+        description: "Release tag to create or update (e.g. v0.15.1)"
         required: true
-        default: "v0.15.0"
+        default: "v0.15.1"
         type: string
       publish_release:
         description: "Publish all platform installers and unified SHA256SUMS.txt to GitHub Releases"
@@ -548,6 +548,10 @@ jobs:
             \`\`\`
 
           ### Highlights
+          - **Self-Healing Search, Latvian/Baltic Entity & Encoding Fixes & Nostr Sync DoS Hardening (\`v0.15.1\`)**:
+            - **Auto-Healing Stale Remote Curator Shards**: Automatically detects missing/rotated remote index chunks (HTTP \`404\` / \`not found in backing store\` / SHA-256 mismatch) during shard open and search, re-syncs the signed \`root_manifest.json\` + \`index_manifest.json\`, and retries once transparently—while isolating any permanently failing curator so all other healthy curators, OPDS catalogs, and Nostr relays still return results.
+            - **Full XML Numeric Entity & Baltic Encoding Support**: Decodes decimal (\`&#363;\`, \`&#299;\`, \`&#353;\`) and hex (\`&#x016B;\`) XML character references plus common HTML named entities across FB2, EPUB, OPDS, and Publisher Studio; adds legacy \`Windows-1257\`/\`ISO-8859-13\` (Latvian/Lithuanian/Estonian) and \`Windows-1252\`/\`ISO-8859-1\` FB2 decoding; and automatically heals previously imported \`library_cache.json\` titles/authors containing literal \`&#...;\` references on launch.
+            - **Nostr \`NIP-78\` Rogue-Relay DoS & MAC Hardening**: Strictly verifies \`ev.pubkey\` matches the local sync identity in both \`pull_reading_state_from_nostr\` and \`decode_nostr_sync_event\` (preventing hostile relays from DoS-ing pulls with newer third-party \`kind: 30078\` events), enforces exact 16-byte salts in \`decrypt_backup_envelope\`, and hardens constant-time MAC equality with \`black_box\`.
           - **Personal Library & Calibre Import, PDF Highlights, Live Download Queue, Nostr Sync, TTS/Typography & Modular Codebase Refactor (\`v0.15.0\`)**:
             - **Personal Library, Shelves, Metadata & Calibre Bulk Import**: Custom shelves, tags, reading statuses (\`unread\` / \`reading\` / \`finished\` / \`want_to_read\`), book metadata editor, batch shelf assignment, and Calibre (\`metadata.db\` + folder) bulk import.
             - **PDF TextLayer Search & Page-Anchored Highlights**: Selectable PDF text overlay, cross-page full-text search, and persistent page-anchored highlights & notes.

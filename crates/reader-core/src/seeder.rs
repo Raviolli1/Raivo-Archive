@@ -219,6 +219,7 @@ impl RollingCacheManager {
         let mut books = HashMap::new();
         let mut custom_shelves = Vec::new();
         let mut pending_metadata = HashMap::new();
+        let mut healed_entities = false;
         if index_path.exists() {
             let parsed: CacheIndexFile = serde_json::from_slice(&fs::read(&index_path)?)?;
             for mut b in parsed.books {
@@ -226,6 +227,31 @@ impl RollingCacheManager {
                     b.seeding_active = false;
                     b.shelves = normalize_label_list(b.shelves);
                     b.tags = normalize_label_list(b.tags);
+                    if b.title.contains("&#") {
+                        let decoded = crate::epub::decode_xml_entities(&b.title);
+                        if decoded != b.title {
+                            b.title = decoded;
+                            healed_entities = true;
+                        }
+                    }
+                    if let Some(ref auth) = b.author {
+                        if auth.contains("&#") {
+                            let decoded = crate::epub::decode_xml_entities(auth);
+                            if decoded != *auth {
+                                b.author = Some(decoded);
+                                healed_entities = true;
+                            }
+                        }
+                    }
+                    if let Some(ref series) = b.series_name {
+                        if series.contains("&#") {
+                            let decoded = crate::epub::decode_xml_entities(series);
+                            if decoded != *series {
+                                b.series_name = Some(decoded);
+                                healed_entities = true;
+                            }
+                        }
+                    }
                     books.insert(b.file_sha256.to_ascii_lowercase(), b);
                 }
             }
@@ -245,7 +271,7 @@ impl RollingCacheManager {
             HashMap::new()
         };
 
-        Ok(Self {
+        let mgr = Self {
             cache_dir,
             torrents_dir,
             index_path,
@@ -257,7 +283,11 @@ impl RollingCacheManager {
             seed_handles: HashMap::new(),
             budget_bytes,
             seeding_enabled,
-        })
+        };
+        if healed_entities {
+            let _ = mgr.save_index();
+        }
+        Ok(mgr)
     }
 
     pub fn books_dir(&self) -> &Path {
