@@ -119,21 +119,23 @@ CATALOG_ARROW_SCHEMA = pa.schema(
         ("oa_pdf_url", pa.string()),
         ("has_container_offset", pa.bool_()),
         ("torrent_name", pa.string()),
+        ("torrent_file_index", pa.uint32()),
         ("torrent_file_path", pa.string()),
         ("inner_path", pa.string()),
-        ("container_type", pa.uint64()),
-        ("piece_length", pa.uint64()),
+        ("container_type", pa.uint8()),
+        ("piece_length", pa.uint32()),
         ("torrent_total_length", pa.uint64()),
-        ("start_piece", pa.uint64()),
-        ("end_piece", pa.uint64()),
+        ("start_piece", pa.uint32()),
+        ("end_piece", pa.uint32()),
         ("piece_sha1_blob", pa.binary()),
         ("global_byte_offset", pa.uint64()),
-        ("intra_piece_offset", pa.uint64()),
+        ("intra_piece_offset", pa.uint32()),
+        ("container_byte_offset", pa.uint64()),
         ("byte_length", pa.uint64()),
         ("uncompressed_length", pa.uint64()),
-        ("compression_flag", pa.uint64()),
-        ("raw_compression_method", pa.uint64()),
-        ("crc32", pa.uint64()),
+        ("compression_flag", pa.uint8()),
+        ("raw_compression_method", pa.uint16()),
+        ("crc32", pa.uint32()),
     ]
 )
 
@@ -180,6 +182,7 @@ def _blank_row(
         "oa_pdf_url": oa_pdf_url,
         "has_container_offset": False,
         "torrent_name": None,
+        "torrent_file_index": None,
         "torrent_file_path": None,
         "inner_path": None,
         "container_type": None,
@@ -190,6 +193,7 @@ def _blank_row(
         "piece_sha1_blob": None,
         "global_byte_offset": None,
         "intra_piece_offset": None,
+        "container_byte_offset": None,
         "byte_length": None,
         "uncompressed_length": None,
         "compression_flag": None,
@@ -699,6 +703,12 @@ def import_container_offsets_parquet(parquet_path: Path) -> list[dict[str, Any]]
         v1_ih = rec.get("v1_infohash")
         if isinstance(v1_ih, bytes):
             v1_ih = v1_ih.hex()
+        v2_ih = rec.get("v2_infohash")
+        if isinstance(v2_ih, bytes):
+            v2_ih = v2_ih.hex()
+        file_md5 = rec.get("file_md5")
+        if isinstance(file_md5, bytes):
+            file_md5 = file_md5.hex()
 
         row = _blank_row(
             work_cluster_id=f"cold:{file_sha[:20]}" if file_sha else f"cold:{v1_ih or idx}:{idx}",
@@ -709,14 +719,17 @@ def import_container_offsets_parquet(parquet_path: Path) -> list[dict[str, Any]]
             filesize=int(rec.get("uncompressed_length") or rec.get("byte_length") or 0),
             demand_score=65.0,
             file_sha256=file_sha,
+            file_md5=file_md5,
             bt2_merkle_root=bt2_root,
             v1_infohash=v1_ih,
+            v2_infohash=v2_ih,
             collection=str(rec.get("torrent_name") or "legacy-v1-containers"),
         )
         row.update(
             {
                 "has_container_offset": True,
                 "torrent_name": rec.get("torrent_name"),
+                "torrent_file_index": rec.get("torrent_file_index"),
                 "torrent_file_path": rec.get("torrent_file_path"),
                 "inner_path": rec.get("inner_path"),
                 "container_type": rec.get("container_type"),
@@ -727,6 +740,7 @@ def import_container_offsets_parquet(parquet_path: Path) -> list[dict[str, Any]]
                 "piece_sha1_blob": rec.get("piece_sha1_blob"),
                 "global_byte_offset": rec.get("global_byte_offset"),
                 "intra_piece_offset": rec.get("intra_piece_offset"),
+                "container_byte_offset": rec.get("container_byte_offset"),
                 "byte_length": rec.get("byte_length"),
                 "uncompressed_length": rec.get("uncompressed_length"),
                 "compression_flag": rec.get("compression_flag"),

@@ -118,6 +118,20 @@ fn command_exists(bin: &str, args: &[&str]) -> bool {
         .is_ok()
 }
 
+fn safe_cli_input_path(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    if path.is_relative() {
+        let needs_prefix = !matches!(
+            path.components().next(),
+            Some(Component::CurDir | Component::ParentDir)
+        );
+        if needs_prefix {
+            return Path::new(".").join(path);
+        }
+    }
+    path.to_path_buf()
+}
+
 fn render_with_pdftoppm(
     pdf_path: &Path,
     dpi: u32,
@@ -126,6 +140,7 @@ fn render_with_pdftoppm(
 ) -> Result<Vec<RenderedPage>> {
     let dir = tempdir().context("create temp dir for pdftoppm")?;
     let prefix = dir.path().join("page");
+    let safe_pdf = safe_cli_input_path(pdf_path);
     let mut cmd = Command::new("pdftoppm");
     cmd.arg("-png").arg("-r").arg(dpi.to_string());
     if let Some(only) = only_pages {
@@ -139,7 +154,7 @@ fn render_with_pdftoppm(
     } else if let Some(cap) = max_pages {
         cmd.arg("-f").arg("1").arg("-l").arg(cap.to_string());
     }
-    cmd.arg(pdf_path).arg(&prefix);
+    cmd.arg(&safe_pdf).arg(&prefix);
 
     let out = cmd.output().context("spawn pdftoppm")?;
     if !out.status.success() {
@@ -160,13 +175,14 @@ fn render_with_mutool(
 ) -> Result<Vec<RenderedPage>> {
     let dir = tempdir().context("create temp dir for mutool")?;
     let pattern = dir.path().join("page-%05d.png");
+    let safe_pdf = safe_cli_input_path(pdf_path);
     let mut cmd = Command::new("mutool");
     cmd.arg("draw")
         .arg("-r")
         .arg(dpi.to_string())
         .arg("-o")
         .arg(&pattern)
-        .arg(pdf_path);
+        .arg(&safe_pdf);
     if let Some(only) = only_pages {
         let mut sorted: Vec<u32> = only
             .iter()
@@ -205,6 +221,7 @@ fn render_with_gs(
 ) -> Result<Vec<RenderedPage>> {
     let dir = tempdir().context("create temp dir for gs")?;
     let pattern = dir.path().join("page-%05d.png");
+    let safe_pdf = safe_cli_input_path(pdf_path);
     let mut cmd = Command::new("gs");
     cmd.arg("-dNOPAUSE")
         .arg("-dBATCH")
@@ -222,7 +239,7 @@ fn render_with_gs(
     } else if let Some(cap) = max_pages {
         cmd.arg("-dFirstPage=1").arg(format!("-dLastPage={cap}"));
     }
-    cmd.arg(pdf_path);
+    cmd.arg(&safe_pdf);
 
     let out = cmd.output().context("spawn gs")?;
     if !out.status.success() {
@@ -517,15 +534,26 @@ pub fn encode_png(width: u32, height: u32, color_type: u8, raw_pixels: &[u8]) ->
         6 => 4,
         _ => 3,
     };
-    let stride = (width as usize) * channels;
-    let mut scanlines = Vec::with_capacity((height as usize) * (stride + 1));
-    for row in 0..(height as usize) {
-        scanlines.push(0u8); // PNG filter type 0 (None)
-        let start = row * stride;
-        let end = (start + stride).min(raw_pixels.len());
-        scanlines.extend_from_slice(&raw_pixels[start..end]);
-        if end - start < stride {
-            scanlines.resize(scanlines.len() + (stride - (end - start)), 0);
+    let w = width as usize;
+    let h = height as usize;
+    let stride = w.checked_mul(channels).unwrap_or(0);
+    let scanline_len = stride.saturating_add(1);
+    let total_cap = h.checked_mul(scanline_len).unwrap_or(0);
+    let mut scanlines = Vec::with_capacity(total_cap);
+    if w > 0 && h > 0 && stride > 0 {
+        for row in 0..h {
+            scanlines.push(0u8); // PNG filter type 0 (None)
+            let start = row.saturating_mul(stride);
+            if start < raw_pixels.len() {
+                let end = start.saturating_add(stride).min(raw_pixels.len());
+                scanlines.extend_from_slice(&raw_pixels[start..end]);
+                let copied = end - start;
+                if copied < stride {
+                    scanlines.resize(scanlines.len() + (stride - copied), 0);
+                }
+            } else {
+                scanlines.resize(scanlines.len() + stride, 0);
+            }
         }
     }
 
@@ -765,4 +793,31 @@ pub fn probe_image_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
         }
     }
     (None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_png, probe_image_dimensions, safe_cli_input_path};
+    use std::path::Path;
+
+    #[test]
+    fn safe_cli_input_path_prefixes_relative_paths() {
+        assert_eq!(safe_cli_input_path(Path::new("-evil.pdf")), Path::new("./-evil.pdf"));
+        assert_eq!(safe_cli_input_path(Path::new("@list.pdf")), Path::new("./@list.pdf"));
+        assert_eq!(safe_cli_input_path(Path::new("normal.pdf")), Path::new("./normal.pdf"));
+        assert_eq!(safe_cli_input_path(Path::new("./safe.pdf")), Path::new("./safe.pdf"));
+        assert_eq!(safe_cli_input_path(Path::new("/abs/-ok.pdf")), Path::new("/abs/-ok.pdf"));
+    }
+
+    #[test]
+    fn encode_png_handles_empty_and_truncated_buffers_without_panic() {
+        let empty = encode_png(4, 4, 2, &[]);
+        assert_eq!(probe_image_dimensions(&empty), (Some(4), Some(4)));
+
+        let short = encode_png(4, 4, 2, &[1, 2, 3]);
+        assert_eq!(probe_image_dimensions(&short), (Some(4), Some(4)));
+
+        let zero = encode_png(0, 0, 2, &[]);
+        assert_eq!(probe_image_dimensions(&zero), (Some(0), Some(0)));
+    }
 }

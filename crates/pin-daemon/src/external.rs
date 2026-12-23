@@ -587,6 +587,8 @@ impl QbittorrentDriver {
                 if let Some(err) = format_qbit_proxy_error(outcome) {
                     return Err(err);
                 }
+            } else {
+                self.proxy_auth.note_auth_succeeded();
             }
             let text = read_response_text_capped(resp, MAX_EXTERNAL_TEXT_BYTES).unwrap_or_default();
             if !status.is_success() {
@@ -695,6 +697,7 @@ impl QbittorrentDriver {
                     self.base_url
                 )));
             }
+            self.proxy_auth.note_auth_succeeded();
 
             if code == 403 {
                 let text = read_response_text_capped(resp, MAX_EXTERNAL_TEXT_BYTES).unwrap_or_default();
@@ -807,6 +810,9 @@ impl QbittorrentDriver {
             } else if let Some(err) = format_qbit_proxy_error(outcome) {
                 return Err(err);
             }
+        }
+        if resp.status().as_u16() != 401 {
+            self.proxy_auth.note_auth_succeeded();
         }
 
         if resp.status().as_u16() == 403 {
@@ -965,6 +971,9 @@ impl QbittorrentDriver {
                 return Err(err);
             }
         }
+        if resp.status().as_u16() != 401 {
+            self.proxy_auth.note_auth_succeeded();
+        }
 
         if resp.status().as_u16() == 403 {
             self.login()?;
@@ -999,15 +1008,41 @@ impl QbittorrentDriver {
     }
 
     /// Deletes a managed torrent from qBittorrent during surplus eviction.
+    ///
+    /// Refuses invalid/multi-hash inputs (e.g. `"all"` or `"a|b"`) and refuses to delete any
+    /// torrent that does not currently carry our configured management tag.
     pub fn delete_torrent(&mut self, infohash: &str) -> Result<(), PinDaemonError> {
         let lower = infohash.trim().to_ascii_lowercase();
-        // Resolve the primary qBittorrent `hash` (v1 or truncated v2) if cached.
-        let target_hash = self
+        if lower.is_empty() || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PinDaemonError::ExternalBackend(format!(
+                "refusing to delete invalid qBittorrent infohash '{infohash}'"
+            )));
+        }
+
+        // Refresh live torrent list before authorizing deletion so we never delete an untagged
+        // user torrent (or a torrent whose tag was removed externally).
+        self.list_torrents(true)?;
+        let target_hash = match self
             .cached_torrents
             .iter()
-            .find(|t| t.tagged_managed && t.matches_infohash(&lower))
-            .map(|t| t.hash.clone())
-            .unwrap_or(lower);
+            .find(|t| t.matches_infohash(&lower))
+        {
+            Some(t) if t.tagged_managed => t.hash.clone(),
+            Some(t) => {
+                return Err(PinDaemonError::ExternalBackend(format!(
+                    "refusing to delete untagged qBittorrent torrent '{}' (missing tag '{}')",
+                    t.hash,
+                    self.cfg.effective_tag()
+                )));
+            }
+            None => {
+                tracing::warn!(
+                    infohash = %lower,
+                    "skipping qBittorrent delete; torrent is no longer present"
+                );
+                return Ok(());
+            }
+        };
 
         let del_url = format!("{}/api/v2/torrents/delete", self.base_url);
         let body = format!(
@@ -1051,6 +1086,9 @@ impl QbittorrentDriver {
             } else if let Some(err) = format_qbit_proxy_error(outcome) {
                 return Err(err);
             }
+        }
+        if resp.status().as_u16() != 401 {
+            self.proxy_auth.note_auth_succeeded();
         }
 
         if resp.status().as_u16() == 403 {
@@ -1470,6 +1508,94 @@ mod tests {
         let resp = client.get(format!("http://{addr}/big")).send().unwrap();
         let err = read_response_bytes_capped(resp, 512).unwrap_err();
         assert!(err.to_string().contains("safety cap"), "unexpected err: {err}");
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn qbittorrent_delete_torrent_refuses_invalid_and_untagged_torrents() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let tagged_ih = "1111111111111111111111111111111111111111";
+        let untagged_ih = "2222222222222222222222222222222222222222";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_srv = Arc::clone(&delete_hits);
+        let list_json = serde_json::json!([
+            {
+                "hash": tagged_ih,
+                "name": "managed-shard",
+                "tags": "raivo-archive",
+                "state": "uploading",
+                "progress": 1.0,
+                "size": 100
+            },
+            {
+                "hash": untagged_ih,
+                "name": "personal-torrent",
+                "tags": "linux-isos",
+                "state": "uploading",
+                "progress": 1.0,
+                "size": 200
+            }
+        ])
+        .to_string();
+
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (code, body, ctype) = if first_line.contains("/api/v2/app/version") {
+                    ("200 OK", "v4.6.5", "text/plain")
+                } else if first_line.contains("/api/v2/torrents/info") {
+                    ("200 OK", list_json.as_str(), "application/json")
+                } else if first_line.contains("/api/v2/torrents/delete") {
+                    delete_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    ("200 OK", "", "text/plain")
+                } else {
+                    ("404 Not Found", "", "text/plain")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let cfg = QbittorrentBackendConfig {
+            url: format!("http://{addr}"),
+            username: None,
+            password: None,
+            tag: "raivo-archive".into(),
+            category: None,
+            save_path: None,
+            paused: false,
+            delete_files_on_evict: false,
+            http_proxy: None,
+            timeout: Duration::from_secs(5),
+        };
+        let mut drv = QbittorrentDriver::connect(cfg).unwrap();
+
+        // Invalid / wildcard / multi-hash strings rejected before touching HTTP.
+        assert!(drv.delete_torrent("all").is_err());
+        assert!(drv.delete_torrent(&format!("{tagged_ih}|{untagged_ih}")).is_err());
+        assert!(drv.delete_torrent("").is_err());
+
+        // Untagged torrent must return Err and never hit /api/v2/torrents/delete.
+        assert!(drv.delete_torrent(untagged_ih).is_err());
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 0);
+
+        // Tagged torrent succeeds and calls /api/v2/torrents/delete exactly once.
+        drv.delete_torrent(tagged_ih).unwrap();
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 1);
+
         let _ = srv.join();
     }
 }

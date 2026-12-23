@@ -54,6 +54,32 @@ export function extractPdfPagePlainText(
     .trim();
 }
 
+interface PreparedPdfPageSearch {
+  text: string;
+  plain: string;
+  normalized: string;
+  normToOrig: number[];
+}
+
+const pdfPageSearchCache = new WeakMap<PdfPageText, PreparedPdfPageSearch>();
+
+function getPreparedPdfPageSearch(page: PdfPageText): PreparedPdfPageSearch {
+  const cached = pdfPageSearchCache.get(page);
+  if (cached && cached.text === page.text) return cached;
+  const plain = page.text.replace(/\s+/g, ' ').trim();
+  const { normalized, normToOrig } = plain
+    ? normalizeForSearchWithMap(plain)
+    : { normalized: '', normToOrig: [] };
+  const prepared: PreparedPdfPageSearch = {
+    text: page.text,
+    plain,
+    normalized,
+    normToOrig,
+  };
+  pdfPageSearchCache.set(page, prepared);
+  return prepared;
+}
+
 /**
  * Searches across indexed PDF pages using case- and diacritic-insensitive matching.
  */
@@ -79,9 +105,8 @@ export function searchPdfPages(
   let truncated = false;
 
   for (const page of pages) {
-    const plain = page.text.replace(/\s+/g, ' ').trim();
+    const { plain, normalized, normToOrig } = getPreparedPdfPageSearch(page);
     if (!plain) continue;
-    const { normalized, normToOrig } = normalizeForSearchWithMap(plain);
     let pos = 0;
     let occ = 0;
     while (pos <= normalized.length - needle.length) {

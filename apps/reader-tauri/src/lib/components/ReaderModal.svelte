@@ -23,7 +23,7 @@
     saveBookAnnotation,
     saveReadingProgress,
   } from '../backend';
-  import { formatBytes } from '../format';
+  import { formatBytes, triggerBlobDownload } from '../format';
   import { createTranslator, type UiLocaleCode } from '../i18n';
   import { renderMathInChapterHtml } from '../math';
   import {
@@ -72,10 +72,15 @@
 
   async function getPdfJs(): Promise<PdfJsModule> {
     if (!pdfjsModulePromise) {
-      pdfjsModulePromise = import('pdfjs-dist').then((mod) => {
-        mod.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
-        return mod;
-      });
+      pdfjsModulePromise = import('pdfjs-dist')
+        .then((mod) => {
+          mod.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+          return mod;
+        })
+        .catch((err) => {
+          pdfjsModulePromise = null;
+          throw err;
+        });
     }
     return pdfjsModulePromise;
   }
@@ -152,12 +157,36 @@
 
   // In-book full-text search state (reflowable & PDF)
   let inBookSearchQuery = $state<string>('');
+  let debouncedInBookQuery = $state<string>('');
+  let inBookSearchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let activeSearchHitIndex = $state<number>(0);
   let pendingScrollToSearch = $state<boolean>(false);
 
+  $effect(() => {
+    const q = inBookSearchQuery;
+    if (inBookSearchDebounceTimer) {
+      clearTimeout(inBookSearchDebounceTimer);
+      inBookSearchDebounceTimer = null;
+    }
+    if (!q.trim()) {
+      debouncedInBookQuery = q;
+      return;
+    }
+    inBookSearchDebounceTimer = setTimeout(() => {
+      inBookSearchDebounceTimer = null;
+      debouncedInBookQuery = q;
+    }, 160);
+    return () => {
+      if (inBookSearchDebounceTimer) {
+        clearTimeout(inBookSearchDebounceTimer);
+        inBookSearchDebounceTimer = null;
+      }
+    };
+  });
+
   const inBookSearchResult = $derived(
-    mode === 'reflowable' && epub ? searchBookChapters(epub.chapters, inBookSearchQuery) : null
+    mode === 'reflowable' && epub ? searchBookChapters(epub.chapters, debouncedInBookQuery) : null
   );
 
   // PDF text indexing & search
@@ -168,8 +197,8 @@
   let pdfIndexStarted = false;
 
   const pdfSearchResult = $derived(
-    mode === 'pdf' && inBookSearchQuery.trim().length > 0
-      ? searchPdfPages(pdfIndexedPages, inBookSearchQuery)
+    mode === 'pdf' && debouncedInBookQuery.trim().length > 0
+      ? searchPdfPages(pdfIndexedPages, debouncedInBookQuery)
       : null
   );
 
@@ -244,7 +273,7 @@
     const _html = renderedChapterHtml;
     const curAnns = chapterAnnotations;
     const activeAnn = activeAnnotationId;
-    const query = inBookSearchQuery;
+    const query = debouncedInBookQuery;
     const activeOcc = activeSearchOccurrenceInChapter;
     const wantScrollSearch = pendingScrollToSearch;
     const wantScrollAnn = pendingScrollToAnnotation;
@@ -317,6 +346,7 @@
       return;
     }
     const text = await extractCurrentReadableTextForTts();
+    if (!mounted || !ttsController) return;
     const sentences = splitTextIntoSentences(text);
     if (sentences.length === 0) {
       mediaNotice = t('modal.reader.tts_empty');
@@ -333,11 +363,17 @@
   let facsimileError = $state<string | null>(null);
   let facsimileData = $state<FetchedFacsimilePage | null>(null);
   let facsimileZoom = $state<number>(100);
+  let facsimileLoadingTask: { destroy?: () => Promise<void> | void } | null = null;
+  let facsimileRenderTask: { cancel?: () => void; promise?: Promise<unknown> } | null = null;
   let facsimilePdfDoc: PDFDocumentProxy | null = null;
   let facsimilePdfCanvas = $state<HTMLCanvasElement | null>(null);
+  let facsimileReqSeq = 0;
+  let facsimileRenderGen = 0;
 
   // PDF state (supports single and 2-page spread with pdfjs-dist v4 TextLayer)
+  let pdfLoadingTask: { destroy?: () => Promise<void> | void } | null = null;
   let pdfDoc: PDFDocumentProxy | null = null;
+  let pdfRenderGen = 0;
   let pdfPage = $state<number>(1);
   let pdfTotalPages = $state<number>(0);
   let pdfScale = $state<number>(1.25);
@@ -347,7 +383,7 @@
   let pdfTextLayer2 = $state<HTMLDivElement | null>(null);
   let pdfStack1 = $state<HTMLDivElement | null>(null);
   let pdfStack2 = $state<HTMLDivElement | null>(null);
-  let pdfRenderTasks: Array<{ cancel?: () => void } | null> = [null, null];
+  let pdfRenderTasks: Array<{ cancel?: () => void; promise?: Promise<unknown> } | null> = [null, null];
   let pdfTextLayerInstances: Array<{ cancel?: () => void } | null> = [null, null];
 
   // CBZ comic/manga archive state (single and 2-page spread)
@@ -357,6 +393,7 @@
   let cbzDataUrl2 = $state<string | null>(null);
   let cbzZoom = $state<number>(100);
   let cbzPageLoading = $state<boolean>(false);
+  let cbzRenderSeq = 0;
   const cbzPageCache = new Map<number, string>();
 
   function computeCurrentProgressPercent(curScroll: number): number | null {
@@ -382,6 +419,7 @@
   async function persistProgress(explicitScroll?: number, targetShaOverride?: string) {
     const targetSha = targetShaOverride ?? loadedBookSha;
     if (!targetSha || loading || error) return;
+    if (!mounted && targetShaOverride === undefined) return;
     try {
       const curScroll = explicitScroll !== undefined ? explicitScroll : scrollRatio;
       const totalChapters = mode === 'reflowable' && epub ? epub.chapters.length : null;
@@ -747,14 +785,7 @@
         const mime =
           fmt === 'json' ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8';
         const blob = new Blob([res.content], { type: mime });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${safeStem}_notes.${fmt}`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+        triggerBlobDownload(blob, `${safeStem}_notes.${fmt}`);
       }
       exportFeedback = t('modal.reader.notes_exported', {
         count: res.annotation_count,
@@ -769,16 +800,19 @@
   }
 
   async function indexAllPdfPages() {
-    if (!pdfDoc || pdfIndexStarted) return;
+    const doc = pdfDoc;
+    if (!doc || pdfIndexStarted) return;
     pdfIndexStarted = true;
     pdfIndexing = true;
-    const total = pdfDoc.numPages;
+    const total = doc.numPages;
     const acc: PdfPageText[] = [];
     for (let p = 1; p <= total; p++) {
-      if (pdfIndexCancelled || !pdfDoc) break;
+      if (pdfIndexCancelled || !mounted || pdfDoc !== doc) break;
+      let page: { getTextContent: () => Promise<{ items: unknown[] }>; cleanup?: () => void } | null = null;
       try {
-        const page = await pdfDoc.getPage(p);
+        page = await doc.getPage(p);
         const content = await page.getTextContent();
+        if (pdfIndexCancelled || !mounted || pdfDoc !== doc) break;
         const text = extractPdfPagePlainText(
           content.items as ReadonlyArray<{ str?: string; hasEOL?: boolean }>
         );
@@ -790,9 +824,45 @@
         }
       } catch {
         // Skip unreadable page stream
+      } finally {
+        try {
+          page?.cleanup?.();
+        } catch {
+          // ignore
+        }
       }
     }
-    pdfIndexing = false;
+    if (mounted) {
+      pdfIndexing = false;
+    }
+  }
+
+  async function cancelAndAwaitRenderTask(slotIndex: 0 | 1) {
+    const prev = pdfRenderTasks[slotIndex];
+    pdfRenderTasks[slotIndex] = null;
+    if (prev) {
+      try {
+        prev.cancel?.();
+      } catch {
+        // ignore
+      }
+      if (prev.promise) {
+        try {
+          await prev.promise;
+        } catch {
+          // Swallow RenderingCancelledException / teardown rejection before reusing canvas
+        }
+      }
+    }
+    const prevTl = pdfTextLayerInstances[slotIndex];
+    pdfTextLayerInstances[slotIndex] = null;
+    if (prevTl) {
+      try {
+        prevTl.cancel?.();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   async function renderPdfSlot(
@@ -800,24 +870,14 @@
     canvas: HTMLCanvasElement | null,
     textLayerEl: HTMLDivElement | null,
     stackEl: HTMLDivElement | null,
-    slotIndex: 0 | 1
+    slotIndex: 0 | 1,
+    gen: number
   ) {
-    // Cancel any previous render or text layer for this slot.
-    try {
-      pdfRenderTasks[slotIndex]?.cancel?.();
-    } catch {
-      // ignore
-    }
-    pdfRenderTasks[slotIndex] = null;
-    try {
-      pdfTextLayerInstances[slotIndex]?.cancel?.();
-    } catch {
-      // ignore
-    }
-    pdfTextLayerInstances[slotIndex] = null;
-
-    if (!pdfDoc || !canvas) return;
-    const page = await pdfDoc.getPage(pageNum);
+    await cancelAndAwaitRenderTask(slotIndex);
+    if (!mounted || gen !== pdfRenderGen || !pdfDoc || !canvas) return;
+    const doc = pdfDoc;
+    const page = await doc.getPage(pageNum);
+    if (!mounted || gen !== pdfRenderGen || pdfDoc !== doc) return;
     const viewport = page.getViewport({ scale: pdfScale });
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -836,12 +896,19 @@
       await renderTask.promise;
     } catch (err) {
       const name = err instanceof Error ? err.name : '';
-      if (name === 'RenderingCancelledException') return;
+      if (name === 'RenderingCancelledException' || !mounted || gen !== pdfRenderGen) return;
       throw err;
+    } finally {
+      if (pdfRenderTasks[slotIndex] === renderTask) {
+        pdfRenderTasks[slotIndex] = null;
+      }
     }
+
+    if (!mounted || gen !== pdfRenderGen || pdfDoc !== doc) return;
 
     if (textLayerEl) {
       const pdfjsLib = await getPdfJs();
+      if (!mounted || gen !== pdfRenderGen || pdfDoc !== doc) return;
       textLayerEl.innerHTML = '';
       pdfjsLib.setLayerDimensions(textLayerEl, viewport);
       const textLayer = new pdfjsLib.TextLayer({
@@ -857,25 +924,32 @@
         if (!msg.toLowerCase().includes('cancel')) {
           // Non-fatal text layer warning; canvas remains readable
         }
+      } finally {
+        if (pdfTextLayerInstances[slotIndex] === textLayer) {
+          pdfTextLayerInstances[slotIndex] = null;
+        }
       }
     }
   }
 
   async function renderPdfPage(pageNum: number) {
     if (!pdfDoc) return;
+    const gen = ++pdfRenderGen;
     ttsController?.stop();
     selectionPopover = null;
     const clamped = Math.max(1, Math.min(pageNum, pdfTotalPages));
     pdfPage = clamped;
     // Wait one tick so conditional 2nd spread canvas binds cleanly when spreadMode toggles.
     await new Promise((r) => setTimeout(r, 0));
-    await renderPdfSlot(clamped, pdfCanvas1, pdfTextLayer1, pdfStack1, 0);
+    if (!mounted || gen !== pdfRenderGen || !pdfDoc) return;
+    await renderPdfSlot(clamped, pdfCanvas1, pdfTextLayer1, pdfStack1, 0, gen);
+    if (!mounted || gen !== pdfRenderGen || !pdfDoc) return;
     if (spreadMode && clamped + 1 <= pdfTotalPages) {
-      await renderPdfSlot(clamped + 1, pdfCanvas2, pdfTextLayer2, pdfStack2, 1);
-    } else if (pdfTextLayerInstances[1]) {
-      pdfTextLayerInstances[1]?.cancel?.();
-      pdfTextLayerInstances[1] = null;
+      await renderPdfSlot(clamped + 1, pdfCanvas2, pdfTextLayer2, pdfStack2, 1, gen);
+    } else {
+      await cancelAndAwaitRenderTask(1);
     }
+    if (!mounted || gen !== pdfRenderGen) return;
     await persistProgress();
   }
 
@@ -884,6 +958,7 @@
     if (cached) return cached;
     const payload = await readCbzPageBase64(book.file_sha256, zeroIdx);
     const url = `data:${payload.mime_type};base64,${payload.data_base64}`;
+    if (!mounted) return url;
     if (cbzPageCache.size >= 14) {
       const oldestKey = cbzPageCache.keys().next().value;
       if (oldestKey !== undefined) cbzPageCache.delete(oldestKey);
@@ -894,26 +969,35 @@
 
   async function renderCbzPage(pageNum: number) {
     if (!cbz || cbz.page_count === 0) return;
+    const seq = ++cbzRenderSeq;
     const clamped = Math.max(1, Math.min(pageNum, cbz.page_count));
     cbzPage = clamped;
     const zeroIdx = clamped - 1;
     cbzPageLoading = !cbzPageCache.has(zeroIdx);
     try {
-      cbzDataUrl = await loadCbzPageUrl(zeroIdx);
+      const url1 = await loadCbzPageUrl(zeroIdx);
+      if (!mounted || seq !== cbzRenderSeq) return;
+      cbzDataUrl = url1;
       if (spreadMode && clamped + 1 <= cbz.page_count) {
-        cbzDataUrl2 = await loadCbzPageUrl(clamped);
+        const url2 = await loadCbzPageUrl(clamped);
+        if (!mounted || seq !== cbzRenderSeq) return;
+        cbzDataUrl2 = spreadMode ? url2 : null;
       } else {
         cbzDataUrl2 = null;
       }
       await persistProgress();
+      if (!mounted || seq !== cbzRenderSeq) return;
       const prefetchIdx = spreadMode ? zeroIdx + 2 : zeroIdx + 1;
       if (prefetchIdx < cbz.page_count && !cbzPageCache.has(prefetchIdx)) {
         void loadCbzPageUrl(prefetchIdx).catch(() => {});
       }
     } catch (err) {
+      if (!mounted || seq !== cbzRenderSeq) return;
       error = err instanceof Error ? err.message : String(err);
     } finally {
-      cbzPageLoading = false;
+      if (mounted && seq === cbzRenderSeq) {
+        cbzPageLoading = false;
+      }
     }
   }
 
@@ -1007,6 +1091,7 @@
         rpkSource?.rpkPath ?? null,
         rpkSource?.editionId ?? null
       );
+      if (!mounted) return;
       if (epub) {
         epub = {
           ...epub,
@@ -1026,6 +1111,7 @@
         source: res.source_tier,
       });
     } catch (err) {
+      if (!mounted) return;
       if (placeholder) {
         const orig = placeholder.getAttribute('data-orig-label');
         if (orig !== null) placeholder.textContent = orig;
@@ -1038,34 +1124,92 @@
     }
   }
 
+  function destroyFacsimilePdf() {
+    facsimileRenderGen++;
+    if (facsimileRenderTask) {
+      try {
+        facsimileRenderTask.cancel?.();
+      } catch {
+        // ignore
+      }
+      facsimileRenderTask = null;
+    }
+    if (facsimilePdfDoc) {
+      const oldDoc = facsimilePdfDoc;
+      facsimilePdfDoc = null;
+      void oldDoc.destroy().catch(() => {});
+    }
+    if (facsimileLoadingTask) {
+      const oldTask = facsimileLoadingTask;
+      facsimileLoadingTask = null;
+      try {
+        const maybe = oldTask.destroy?.();
+        if (maybe && typeof (maybe as Promise<void>).catch === 'function') {
+          void (maybe as Promise<void>).catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   function closeFacsimileOverlay() {
+    facsimileReqSeq++;
     facsimileOpen = false;
     facsimileLoading = false;
     facsimileError = null;
     facsimileData = null;
-    if (facsimilePdfDoc) {
-      void facsimilePdfDoc.destroy();
-      facsimilePdfDoc = null;
-    }
+    destroyFacsimilePdf();
   }
 
   async function renderFacsimilePdfPage(pageNum: number) {
-    if (!facsimilePdfDoc || !facsimilePdfCanvas) return;
-    const clamped = Math.max(1, Math.min(pageNum, facsimilePdfDoc.numPages));
-    const page = await facsimilePdfDoc.getPage(clamped);
+    const doc = facsimilePdfDoc;
+    const canvas = facsimilePdfCanvas;
+    if (!doc || !canvas) return;
+    const gen = ++facsimileRenderGen;
+    const prevTask = facsimileRenderTask;
+    facsimileRenderTask = null;
+    if (prevTask) {
+      try {
+        prevTask.cancel?.();
+      } catch {
+        // ignore
+      }
+      if (prevTask.promise) {
+        try {
+          await prevTask.promise;
+        } catch {
+          // Swallow cancelled render rejection before reusing canvas
+        }
+      }
+    }
+    if (!mounted || gen !== facsimileRenderGen || !facsimileOpen || facsimilePdfDoc !== doc) return;
+    const clamped = Math.max(1, Math.min(pageNum, doc.numPages));
+    const page = await doc.getPage(clamped);
+    if (!mounted || gen !== facsimileRenderGen || !facsimileOpen || facsimilePdfDoc !== doc) return;
     const viewport = page.getViewport({ scale: (facsimileZoom / 100) * 1.35 });
-    const ctx = facsimilePdfCanvas.getContext('2d');
+    const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    facsimilePdfCanvas.width = viewport.width;
-    facsimilePdfCanvas.height = viewport.height;
-    await page.render({ canvasContext: ctx, viewport }).promise;
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+    const task = page.render({ canvasContext: ctx, viewport });
+    facsimileRenderTask = task;
+    try {
+      await task.promise;
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'RenderingCancelledException' || !mounted || gen !== facsimileRenderGen) return;
+      throw err;
+    } finally {
+      if (facsimileRenderTask === task) {
+        facsimileRenderTask = null;
+      }
+    }
   }
 
   async function openTier3Facsimile(pageNum: number) {
-    if (facsimilePdfDoc) {
-      void facsimilePdfDoc.destroy();
-      facsimilePdfDoc = null;
-    }
+    const seq = ++facsimileReqSeq;
+    destroyFacsimilePdf();
     facsimileOpen = true;
     facsimilePageNum = Math.max(1, pageNum);
     facsimileLoading = true;
@@ -1080,6 +1224,7 @@
         rpkSource?.editionId ?? null,
         facsimilePageNum
       );
+      if (!mounted || seq !== facsimileReqSeq || !facsimileOpen) return;
       if (res.kind === 'pdf') {
         const binary = atob(res.data_base64);
         const bytes = new Uint8Array(binary.length);
@@ -1087,16 +1232,35 @@
           bytes[i] = binary.charCodeAt(i);
         }
         const pdfjsLib = await getPdfJs();
-        facsimilePdfDoc = await pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise;
+        if (!mounted || seq !== facsimileReqSeq || !facsimileOpen) return;
+        const task = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
+        facsimileLoadingTask = task;
+        const loaded = await task.promise;
+        if (!mounted || seq !== facsimileReqSeq || !facsimileOpen) {
+          void loaded.destroy().catch(() => {});
+          try {
+            const maybe = task.destroy?.();
+            if (maybe && typeof (maybe as Promise<void>).catch === 'function') {
+              void (maybe as Promise<void>).catch(() => {});
+            }
+          } catch {
+            // ignore
+          }
+          if (facsimileLoadingTask === task) facsimileLoadingTask = null;
+          return;
+        }
+        facsimilePdfDoc = loaded;
         facsimileData = res;
         facsimileLoading = false;
         await new Promise((r) => setTimeout(r, 0));
+        if (!mounted || seq !== facsimileReqSeq || !facsimileOpen) return;
         await renderFacsimilePdfPage(res.page_number);
       } else {
         facsimileData = res;
         facsimileLoading = false;
       }
     } catch (err) {
+      if (!mounted || seq !== facsimileReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       facsimileError = t('modal.reader.facsimile_error', { error: msg });
       facsimileLoading = false;
@@ -1427,9 +1591,20 @@
         }
         const pdfjsLib = await getPdfJs();
         if (!mounted) return;
-        const loadedDoc = await pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise;
+        const task = pdfjsLib.getDocument({ data: bytes, isEvalSupported: false });
+        pdfLoadingTask = task;
+        const loadedDoc = await task.promise;
         if (!mounted) {
-          void loadedDoc.destroy();
+          void loadedDoc.destroy().catch(() => {});
+          try {
+            const maybe = task.destroy?.();
+            if (maybe && typeof (maybe as Promise<void>).catch === 'function') {
+              void (maybe as Promise<void>).catch(() => {});
+            }
+          } catch {
+            // ignore
+          }
+          if (pdfLoadingTask === task) pdfLoadingTask = null;
           return;
         }
         pdfDoc = loadedDoc;
@@ -1490,8 +1665,15 @@
 
   onDestroy(() => {
     mounted = false;
+    pdfRenderGen++;
+    cbzRenderSeq++;
+    facsimileReqSeq++;
     window.removeEventListener('keydown', handleKeydown);
     pdfIndexCancelled = true;
+    if (inBookSearchDebounceTimer) {
+      clearTimeout(inBookSearchDebounceTimer);
+      inBookSearchDebounceTimer = null;
+    }
     ttsController?.stop();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.onvoiceschanged = null;
@@ -1503,6 +1685,7 @@
         // ignore
       }
     }
+    pdfRenderTasks = [null, null];
     for (const tl of pdfTextLayerInstances) {
       try {
         tl?.cancel?.();
@@ -1510,6 +1693,7 @@
         // ignore
       }
     }
+    pdfTextLayerInstances = [null, null];
     if (scrollSaveTimer) {
       clearTimeout(scrollSaveTimer);
       scrollSaveTimer = null;
@@ -1519,13 +1703,23 @@
     }
     cbzPageCache.clear();
     if (pdfDoc) {
-      void pdfDoc.destroy();
+      const oldDoc = pdfDoc;
       pdfDoc = null;
+      void oldDoc.destroy().catch(() => {});
     }
-    if (facsimilePdfDoc) {
-      void facsimilePdfDoc.destroy();
-      facsimilePdfDoc = null;
+    if (pdfLoadingTask) {
+      const oldTask = pdfLoadingTask;
+      pdfLoadingTask = null;
+      try {
+        const maybe = oldTask.destroy?.();
+        if (maybe && typeof (maybe as Promise<void>).catch === 'function') {
+          void (maybe as Promise<void>).catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
     }
+    destroyFacsimilePdf();
   });
 
   const activeSearchTotal = $derived(
@@ -1534,6 +1728,31 @@
   const activeSearchHitsLen = $derived(
     mode === 'pdf' ? (pdfSearchResult?.hits.length ?? 0) : (inBookSearchResult?.hits.length ?? 0)
   );
+
+  const PDF_SIDEBAR_WINDOW = 200;
+  let pdfSidebarPageOffset = $state<number>(0);
+
+  $effect(() => {
+    if (pdfTotalPages <= PDF_SIDEBAR_WINDOW) {
+      pdfSidebarPageOffset = 0;
+      return;
+    }
+    const curStart = pdfSidebarPageOffset;
+    const curEnd = curStart + PDF_SIDEBAR_WINDOW;
+    if (pdfPage - 1 < curStart || pdfPage > curEnd) {
+      pdfSidebarPageOffset = Math.max(
+        0,
+        Math.min(pdfTotalPages - PDF_SIDEBAR_WINDOW, Math.floor((pdfPage - 1) / PDF_SIDEBAR_WINDOW) * PDF_SIDEBAR_WINDOW)
+      );
+    }
+  });
+
+  const pdfSidebarPages = $derived.by(() => {
+    if (pdfTotalPages <= 0) return [];
+    const start = Math.max(0, Math.min(pdfSidebarPageOffset, Math.max(0, pdfTotalPages - PDF_SIDEBAR_WINDOW)));
+    const len = Math.min(PDF_SIDEBAR_WINDOW, pdfTotalPages - start);
+    return Array.from({ length: len }, (_, i) => start + i + 1);
+  });
 </script>
 
 <div class={`reader-overlay theme-${theme}`} role="dialog" aria-label={book.title}>
@@ -1816,7 +2035,7 @@
               ttsController?.setVoice((e.currentTarget as HTMLSelectElement).value || null)}
           >
             <option value="">{t('modal.reader.tts_voice_auto')}</option>
-            {#each ttsVoices as v (v.voiceURI)}
+            {#each ttsVoices as v, idx (`${v.voiceURI}:${idx}`)}
               <option value={v.voiceURI}>{v.name} ({v.lang})</option>
             {/each}
           </select>
@@ -1900,7 +2119,34 @@
             <p class="reader-sidebar-caption">
               {t('modal.reader.pages_list', { count: pdfTotalPages })}
             </p>
-            {#each Array.from({ length: pdfTotalPages }, (_, i) => i + 1) as pNum (pNum)}
+            {#if pdfTotalPages > PDF_SIDEBAR_WINDOW && pdfSidebarPages.length > 0}
+              <div class="action-row" style="justify-content: space-between; padding: 0 8px 6px; gap: 4px;">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  disabled={pdfSidebarPages[0] <= 1}
+                  onclick={() => (pdfSidebarPageOffset = Math.max(0, pdfSidebarPageOffset - PDF_SIDEBAR_WINDOW))}
+                >
+                  ‹
+                </button>
+                <span class="mono" style="font-size: 0.74rem; opacity: 0.75;">
+                  {pdfSidebarPages[0]}–{pdfSidebarPages[pdfSidebarPages.length - 1]} / {pdfTotalPages}
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  disabled={pdfSidebarPages[pdfSidebarPages.length - 1] >= pdfTotalPages}
+                  onclick={() =>
+                    (pdfSidebarPageOffset = Math.min(
+                      Math.max(0, pdfTotalPages - PDF_SIDEBAR_WINDOW),
+                      pdfSidebarPageOffset + PDF_SIDEBAR_WINDOW
+                    ))}
+                >
+                  ›
+                </button>
+              </div>
+            {/if}
+            {#each pdfSidebarPages as pNum (pNum)}
               <button
                 class={`reader-toc-item ${pNum === pdfPage || (spreadMode && pNum === pdfPage + 1) ? 'active' : ''}`}
                 onclick={() => void renderPdfPage(pNum)}
@@ -1920,7 +2166,7 @@
             <p class="reader-sidebar-caption">
               {t('modal.reader.chapters', { count: epub.chapters.length })}
             </p>
-            {#each epub.chapters as ch (ch.id)}
+            {#each epub.chapters as ch (`${ch.index}:${ch.id}`)}
               <button
                 class={`reader-toc-item ${ch.index === chapterIndex ? 'active' : ''}`}
                 onclick={() => void selectChapter(ch.index)}
@@ -1948,11 +2194,22 @@
               bind:value={inBookSearchQuery}
               oninput={handleSearchInputChange}
               onkeydown={(e) => {
-                if (e.key === 'Enter' && activeSearchHitsLen > 0) {
-                  e.preventDefault();
-                  void jumpToSearchHit(
-                    e.shiftKey ? activeSearchHitIndex - 1 : activeSearchHitIndex + 1
-                  );
+                if (e.key === 'Enter') {
+                  if (inBookSearchDebounceTimer) {
+                    clearTimeout(inBookSearchDebounceTimer);
+                    inBookSearchDebounceTimer = null;
+                  }
+                  if (debouncedInBookQuery !== inBookSearchQuery) {
+                    debouncedInBookQuery = inBookSearchQuery;
+                    handleSearchInputChange();
+                    return;
+                  }
+                  if (activeSearchHitsLen > 0) {
+                    e.preventDefault();
+                    void jumpToSearchHit(
+                      e.shiftKey ? activeSearchHitIndex - 1 : activeSearchHitIndex + 1
+                    );
+                  }
                 }
               }}
             />

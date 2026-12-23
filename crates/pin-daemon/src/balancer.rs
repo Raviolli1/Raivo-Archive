@@ -234,13 +234,17 @@ impl WeightedRarityBalancer {
         seed: u64,
     ) -> RebalancePlan {
         let mut rng = SplitMix64::new(seed);
-        let used_before: u64 = currently_pinned.iter().map(|p| p.size_bytes).sum();
+        let used_before: u64 = currently_pinned
+            .iter()
+            .fold(0u64, |acc, p| acc.saturating_add(p.size_bytes));
         let mut used_bytes = used_before;
 
         let mut pinned_hashes: HashSet<String> = currently_pinned
             .iter()
-            .map(|p| p.infohash.to_ascii_lowercase())
+            .map(|p| p.infohash.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
             .collect();
+        let mut seen_hashes = pinned_hashes.clone();
 
         let target = f64::from(self.cfg.target_redundancy);
         let endangered_floor = f64::from(self.cfg.endangered_seed_threshold);
@@ -249,15 +253,20 @@ impl WeightedRarityBalancer {
         let mut evict = Vec::new();
         let mut pin = Vec::new();
 
-        // Build mutable pool of unpinned under-replicated candidates
+        // Build mutable deduplicated pool of unpinned under-replicated candidates
         let mut pool: Vec<(&SwarmCandidate, f64, f64)> = candidates
             .iter()
-            .filter(|c| !pinned_hashes.contains(&c.infohash.to_ascii_lowercase()))
-            .filter(|c| c.size_bytes <= self.cfg.disk_budget_bytes)
             .filter_map(|c| {
+                let norm = c.infohash.trim().to_ascii_lowercase();
+                if norm.is_empty() || !seen_hashes.insert(norm.clone()) {
+                    return None;
+                }
+                if c.size_bytes > self.cfg.disk_budget_bytes {
+                    return None;
+                }
                 let est = estimates
                     .get(&c.infohash)
-                    .or_else(|| estimates.get(&c.infohash.to_ascii_lowercase()))
+                    .or_else(|| estimates.get(&norm))
                     .map(|e| e.estimated_seeds)
                     .unwrap_or(0.0);
                 if est >= target {
@@ -269,7 +278,8 @@ impl WeightedRarityBalancer {
             .collect();
 
         // Phase A: Weighted random selection WITHOUT replacement within existing disk headroom
-        while pin.len() < self.cfg.max_new_pins_per_cycle {
+        while pin.len() < self.cfg.max_new_pins_per_cycle && used_bytes <= self.cfg.disk_budget_bytes
+        {
             let remaining = self.cfg.disk_budget_bytes.saturating_sub(used_bytes);
             let eligible_indices: Vec<usize> = pool
                 .iter()
@@ -282,8 +292,9 @@ impl WeightedRarityBalancer {
             }
             let picked_pool_idx = weighted_pick_index(&eligible_indices, &pool, &mut rng);
             let (cand, est, weight) = pool.swap_remove(picked_pool_idx);
-            used_bytes += cand.size_bytes;
-            pinned_hashes.insert(cand.infohash.to_ascii_lowercase());
+            let norm = cand.infohash.trim().to_ascii_lowercase();
+            used_bytes = used_bytes.saturating_add(cand.size_bytes);
+            pinned_hashes.insert(norm);
             pin.push(PinDecision {
                 shard_id: cand.shard_id.clone(),
                 infohash: cand.infohash.clone(),
@@ -301,9 +312,10 @@ impl WeightedRarityBalancer {
             let mut evictable: Vec<(&PinnedShardSnapshot, f64)> = currently_pinned
                 .iter()
                 .filter_map(|p| {
+                    let norm = p.infohash.trim().to_ascii_lowercase();
                     let est = estimates
                         .get(&p.infohash)
-                        .or_else(|| estimates.get(&p.infohash.to_ascii_lowercase()))
+                        .or_else(|| estimates.get(&norm))
                         .map(|e| e.estimated_seeds)
                         .unwrap_or(0.0);
                     if est >= surplus_floor {
@@ -332,10 +344,13 @@ impl WeightedRarityBalancer {
                 let max_freeable: u64 = evictable
                     .iter()
                     .take(self.cfg.max_evictions_per_cycle - evict.len())
-                    .map(|(p, _)| p.size_bytes)
-                    .sum();
+                    .fold(0u64, |acc, (p, _)| acc.saturating_add(p.size_bytes));
                 let current_headroom = self.cfg.disk_budget_bytes.saturating_sub(used_bytes);
-                let potential_headroom = current_headroom.saturating_add(max_freeable);
+                let projected_used = used_bytes.saturating_sub(max_freeable);
+                if projected_used > self.cfg.disk_budget_bytes {
+                    break;
+                }
+                let potential_headroom = self.cfg.disk_budget_bytes.saturating_sub(projected_used);
 
                 let endangered_indices: Vec<usize> = pool
                     .iter()
@@ -353,9 +368,13 @@ impl WeightedRarityBalancer {
 
                 let picked_pool_idx = weighted_pick_index(&endangered_indices, &pool, &mut rng);
                 let (cand, est, weight) = pool.swap_remove(picked_pool_idx);
+                let norm = cand.infohash.trim().to_ascii_lowercase();
+                if pinned_hashes.contains(&norm) {
+                    continue;
+                }
 
                 // Evict just enough highest-surplus shards to fit `cand`
-                while self.cfg.disk_budget_bytes.saturating_sub(used_bytes) < cand.size_bytes
+                while used_bytes.saturating_add(cand.size_bytes) > self.cfg.disk_budget_bytes
                     && !evictable.is_empty()
                     && evict.len() < self.cfg.max_evictions_per_cycle
                 {
@@ -373,8 +392,9 @@ impl WeightedRarityBalancer {
                     });
                 }
 
-                if self.cfg.disk_budget_bytes.saturating_sub(used_bytes) >= cand.size_bytes {
-                    used_bytes += cand.size_bytes;
+                if used_bytes.saturating_add(cand.size_bytes) <= self.cfg.disk_budget_bytes {
+                    used_bytes = used_bytes.saturating_add(cand.size_bytes);
+                    pinned_hashes.insert(norm);
                     pin.push(PinDecision {
                         shard_id: cand.shard_id.clone(),
                         infohash: cand.infohash.clone(),
@@ -388,7 +408,8 @@ impl WeightedRarityBalancer {
             }
         }
 
-        debug_assert!(used_bytes <= self.cfg.disk_budget_bytes);
+        debug_assert!(used_bytes <= self.cfg.disk_budget_bytes.max(used_before));
+        debug_assert!(pin.is_empty() || used_bytes <= self.cfg.disk_budget_bytes);
 
         RebalancePlan {
             evict,
@@ -603,5 +624,74 @@ mod tests {
         assert_eq!(plan.pin[0].shard_id, "endangered-math");
         assert!(plan.pin[0].rescued_via_eviction);
         assert_eq!(plan.used_bytes_after, budget);
+    }
+
+    #[test]
+    fn over_budget_pinned_never_panics_pins_zero_byte_or_evicts_needlessly() {
+        let budget = 100_000u64;
+        let pinned = vec![
+            PinnedShardSnapshot {
+                shard_id: "existing-large".into(),
+                infohash: "aaaa".into(),
+                size_bytes: 150_000,
+                tier: ShardTier::CoreLibrary,
+            },
+            PinnedShardSnapshot {
+                shard_id: "surplus-small".into(),
+                infohash: "bbbb".into(),
+                size_bytes: 10_000,
+                tier: ShardTier::CommunityShard,
+            },
+        ];
+        let candidates = vec![
+            mk_cand("zero-byte", 0, ShardTier::CoreLibrary),
+            mk_cand("big-rare", 20_000, ShardTier::CoreLibrary),
+        ];
+        let mut estimates = HashMap::new();
+        estimates.insert("aaaa".into(), mk_est("aaaa", 1.0).1);
+        estimates.insert("bbbb".into(), mk_est("bbbb", 50.0).1);
+        estimates.insert("ih-zero-byte".into(), mk_est("ih-zero-byte", 0.0).1);
+        estimates.insert("ih-big-rare".into(), mk_est("ih-big-rare", 0.0).1);
+
+        let balancer = WeightedRarityBalancer::new(BalancerConfig::with_budget(budget)).unwrap();
+        let plan = balancer.plan_with_seed(&candidates, &pinned, &estimates, 7);
+        assert!(plan.pin.is_empty(), "must not pin while over budget");
+        assert!(
+            plan.evict.is_empty(),
+            "must not evict surplus shard when even after eviction budget is still exceeded"
+        );
+        assert_eq!(plan.used_bytes_after, 160_000);
+    }
+
+    #[test]
+    fn duplicate_candidate_infohashes_are_picked_at_most_once() {
+        let budget = 500_000u64;
+        let dup_a = SwarmCandidate {
+            shard_id: "dup-lower".into(),
+            infohash: "deadbeef".into(),
+            size_bytes: 10_000,
+            tier: ShardTier::CoreLibrary,
+            torrent_path: None,
+            magnet_uri: None,
+            web_seeds: vec![],
+            direct_peers: vec![],
+            tracker_seeders: None,
+        };
+        let dup_b = SwarmCandidate {
+            shard_id: "dup-upper".into(),
+            infohash: "DEADBEEF".into(),
+            size_bytes: 10_000,
+            tier: ShardTier::CoreLibrary,
+            torrent_path: None,
+            magnet_uri: None,
+            web_seeds: vec![],
+            direct_peers: vec![],
+            tracker_seeders: None,
+        };
+        let mut cfg = BalancerConfig::with_budget(budget);
+        cfg.max_new_pins_per_cycle = 5;
+        let balancer = WeightedRarityBalancer::new(cfg).unwrap();
+        let plan = balancer.plan_with_seed(&[dup_a, dup_b], &[], &HashMap::new(), 123);
+        assert_eq!(plan.pin.len(), 1);
     }
 }

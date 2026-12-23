@@ -159,8 +159,8 @@
 
   const enrichedHits = $derived(
     (searchResult?.hits ?? []).map((hit) => {
-      const sha = hit.doc.file_sha256?.toLowerCase() ?? '';
-      const wid = hit.doc.work_cluster_id.toLowerCase();
+      const sha = hit.doc.file_sha256?.trim().toLowerCase() ?? '';
+      const wid = hit.doc.work_cluster_id.trim().toLowerCase();
       return {
         hit,
         cached: (sha ? localBySha.get(sha) : undefined) ?? localByWorkId.get(wid),
@@ -331,12 +331,24 @@
   }
 
 
+  let searchSeq = 0;
+  let mounted = true;
+
+  function clearSearchDebounce() {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+  }
+
   function resetPageAndSearch() {
+    clearSearchDebounce();
     currentPage = 1;
     void runSearch();
   }
 
   function clearAllFilters() {
+    clearSearchDebounce();
     queryText = '';
     filterFormat = '';
     filterLanguage = '';
@@ -355,6 +367,7 @@
   }
 
   function goToPage(nextPage: number) {
+    clearSearchDebounce();
     currentPage = Math.max(1, nextPage);
     void runSearch();
     if (typeof window !== 'undefined') {
@@ -363,21 +376,23 @@
   }
 
   function scheduleSearch() {
-    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    clearSearchDebounce();
     searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
       currentPage = 1;
       void runSearch();
     }, 180);
   }
 
   async function runSearch() {
+    const seq = ++searchSeq;
     searching = true;
     try {
       const parsedMin = parseOptionalInt(filterYearMin);
       const parsedMax = parseOptionalInt(filterYearMax);
       const parsedMinMb = parseOptionalFloat(filterMinSizeMb, { min: 0 });
       const parsedMaxMb = parseOptionalFloat(filterMaxSizeMb, { min: 0 });
-      searchResult = await searchCatalog({
+      const res = await searchCatalog({
         text: queryText,
         format: filterFormat || null,
         language: filterLanguage || null,
@@ -394,10 +409,15 @@
         limit: pageSize,
         offset: (currentPage - 1) * pageSize,
       });
+      if (!mounted || seq !== searchSeq) return;
+      searchResult = res;
     } catch (err) {
+      if (!mounted || seq !== searchSeq) return;
       onnotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
-      searching = false;
+      if (mounted && seq === searchSeq) {
+        searching = false;
+      }
     }
   }
 
@@ -431,7 +451,8 @@
   });
 
   onDestroy(() => {
-    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    mounted = false;
+    clearSearchDebounce();
   });
 </script>
 
@@ -506,7 +527,7 @@
             <label for="facet-curator">{t('discover.source')}</label>
             <select id="facet-curator" bind:value={filterCurator} onchange={resetPageAndSearch}>
               <option value="">{t('discover.source_all', { count: totalSourceCount })}</option>
-              {#each curators as c (c.alias)}
+              {#each curators as c, idx (`${idx}:${c.alias}`)}
                 <option value={c.alias}>✓ {c.alias}</option>
               {/each}
               {#each opdsCatalogs.filter((c) => c.enabled) as cat (cat.id)}
@@ -690,7 +711,7 @@
         </div>
       {:else if searchResult}
         <div class="book-list">
-          {#each enrichedHits as { hit, cached, busy } (hit.doc.file_sha256 ?? hit.doc.work_cluster_id)}
+          {#each enrichedHits as { hit, cached, busy }, idx (`${hit.doc.file_sha256 || hit.doc.work_cluster_id || ''}:${hit.primary_shard_id}:${idx}`)}
             <article class="book-row">
               <div class="book-info">
                 <h2 class="book-title">

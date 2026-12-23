@@ -90,6 +90,32 @@ export function extractPlainTextFromChapterHtml(html: string): string {
   return decodeHtmlEntities(stripped).replace(/\s+/g, ' ').trim();
 }
 
+interface PreparedChapterSearch {
+  bodyHtml: string;
+  plain: string;
+  normalized: string;
+  normToOrig: number[];
+}
+
+const chapterSearchCache = new WeakMap<EpubChapter, PreparedChapterSearch>();
+
+function getPreparedChapterSearch(ch: EpubChapter): PreparedChapterSearch {
+  const cached = chapterSearchCache.get(ch);
+  if (cached && cached.bodyHtml === ch.body_html) return cached;
+  const plain = extractPlainTextFromChapterHtml(ch.body_html);
+  const { normalized, normToOrig } = plain
+    ? normalizeForSearchWithMap(plain)
+    : { normalized: '', normToOrig: [] };
+  const prepared: PreparedChapterSearch = {
+    bodyHtml: ch.body_html,
+    plain,
+    normalized,
+    normToOrig,
+  };
+  chapterSearchCache.set(ch, prepared);
+  return prepared;
+}
+
 /**
  * Searches across every chapter of an open reflowable book (`.rbk`, `.epub`, `.fb2`, `.txt`),
  * returning chapter-ordered context snippets and per-chapter match counts.
@@ -131,10 +157,8 @@ export function searchBookChapters(
 
   for (let chIdx = 0; chIdx < chapters.length; chIdx++) {
     const ch = chapters[chIdx];
-    const plain = extractPlainTextFromChapterHtml(ch.body_html);
+    const { plain, normalized, normToOrig } = getPreparedChapterSearch(ch);
     if (!plain) continue;
-
-    const { normalized, normToOrig } = normalizeForSearchWithMap(plain);
     let pos = 0;
     let occInChapter = 0;
 

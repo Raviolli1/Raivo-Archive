@@ -1683,15 +1683,32 @@ fn parse_toml_string(raw: &str) -> Option<String> {
     }
     if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
         let inner = &s[1..s.len() - 1];
-        let unescaped = inner
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-            .replace("\\n", "\n")
-            .replace("\\t", "\t");
-        if unescaped.trim().is_empty() {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'u' => out.push(parse_toml_unicode_escape(&mut chars, 4)?),
+                    'U' => out.push(parse_toml_unicode_escape(&mut chars, 8)?),
+                    _ => return None,
+                }
+            } else if ch.is_control() && ch != '\t' {
+                return None;
+            } else {
+                out.push(ch);
+            }
+        }
+        if out.trim().is_empty() {
             None
         } else {
-            Some(unescaped)
+            Some(out)
         }
     } else if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
         let inner = &s[1..s.len() - 1];
@@ -1703,6 +1720,15 @@ fn parse_toml_string(raw: &str) -> Option<String> {
     } else {
         Some(s.to_owned())
     }
+}
+
+fn parse_toml_unicode_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let mut val = 0u32;
+    for _ in 0..digits {
+        let d = chars.next()?.to_digit(16)?;
+        val = (val << 4) | d;
+    }
+    char::from_u32(val)
 }
 
 fn parse_toml_string_list(raw: &str) -> Vec<String> {
@@ -1748,5 +1774,36 @@ fn parse_toml_string_list(raw: &str) -> Vec<String> {
         out.push(parsed);
     }
     out
+}
+
+#[cfg(test)]
+mod toml_escape_tests {
+    use super::parse_toml_string;
+
+    #[test]
+    fn parse_toml_string_handles_windows_paths_and_escapes_in_single_pass() {
+        assert_eq!(
+            parse_toml_string(r#""C:\\new_books\\temp\\notes.csv""#).as_deref(),
+            Some(r"C:\new_books\temp\notes.csv")
+        );
+        assert_eq!(
+            parse_toml_string(r#""C:\\Users\\test\\\"quoted\"\\file.txt""#).as_deref(),
+            Some(r#"C:\Users\test\"quoted"\file.txt"#)
+        );
+        assert_eq!(
+            parse_toml_string(r"'C:\new\temp'").as_deref(),
+            Some(r"C:\new\temp")
+        );
+        assert_eq!(
+            parse_toml_string(r#""\u0041\nB\tC""#).as_deref(),
+            Some("A\nB\tC")
+        );
+        assert_eq!(
+            parse_toml_string(r#""dangling\\""#),
+            Some(r"dangling\".to_owned())
+        );
+        assert_eq!(parse_toml_string(r#""bad\""#), None);
+        assert_eq!(parse_toml_string(r#""bad\x""#), None);
+    }
 }
 

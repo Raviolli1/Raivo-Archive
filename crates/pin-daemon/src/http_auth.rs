@@ -317,6 +317,8 @@ enum ActiveProxyAuth {
     },
 }
 
+const MAX_STALE_DIGEST_RETRIES: u8 = 2;
+
 /// Stateful HTTP reverse-proxy authentication manager supporting Basic and Digest Auth.
 #[derive(Debug, Clone)]
 pub struct HttpProxyAuthSession {
@@ -324,7 +326,8 @@ pub struct HttpProxyAuthSession {
     password: String,
     active: ActiveProxyAuth,
     tried_basic: bool,
-    last_digest_nonce: Option<String>,
+    tried_digest: bool,
+    consecutive_stale_retries: u8,
 }
 
 impl HttpProxyAuthSession {
@@ -347,8 +350,15 @@ impl HttpProxyAuthSession {
             password: password.to_owned(),
             active,
             tried_basic,
-            last_digest_nonce: None,
+            tried_digest: false,
+            consecutive_stale_retries: 0,
         }
+    }
+
+    /// Resets the consecutive stale-nonce retry budget after any non-401 response so long-lived
+    /// sessions survive periodic server nonce expirations.
+    pub fn note_auth_succeeded(&mut self) {
+        self.consecutive_stale_retries = 0;
     }
 
     pub fn has_credentials(&self) -> bool {
@@ -380,7 +390,8 @@ impl HttpProxyAuthSession {
             return ProxyChallengeOutcome::NoProxyChallenge;
         }
 
-        // Prefer Digest over Basic when both are offered, unless Digest already failed on this nonce.
+        // Prefer Digest over Basic when both are offered, unless Digest already failed or hit the
+        // stale-nonce retry cap.
         let mut digest_opt: Option<DigestChallenge> = None;
         let mut has_basic = false;
         let mut first_unsupported: Option<String> = None;
@@ -400,9 +411,17 @@ impl HttpProxyAuthSession {
             if !self.has_credentials() {
                 return ProxyChallengeOutcome::MissingCredentials("Digest");
             }
-            let same_nonce = self.last_digest_nonce.as_deref() == Some(digest.nonce.as_str());
-            if !same_nonce || digest.stale {
-                self.last_digest_nonce = Some(digest.nonce.clone());
+            if !self.tried_digest {
+                self.tried_digest = true;
+                self.consecutive_stale_retries = 0;
+                self.active = ActiveProxyAuth::Digest {
+                    challenge: digest,
+                    nc: 0,
+                };
+                return ProxyChallengeOutcome::RetryWithAuth("Digest");
+            }
+            if digest.stale && self.consecutive_stale_retries < MAX_STALE_DIGEST_RETRIES {
+                self.consecutive_stale_retries = self.consecutive_stale_retries.saturating_add(1);
                 self.active = ActiveProxyAuth::Digest {
                     challenge: digest,
                     nc: 0,
@@ -830,6 +849,79 @@ mod tests {
         );
         assert_eq!(
             sess.handle_401(&stale_headers),
+            ProxyChallengeOutcome::RetryWithAuth("Digest")
+        );
+    }
+
+    #[test]
+    fn digest_rotating_nonces_do_not_spin_and_stale_retries_are_capped() {
+        let make_hdr = |val: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(WWW_AUTHENTICATE, HeaderValue::from_static(val));
+            h
+        };
+
+        // 1. Non-stale rotating nonces must stop after the first Digest attempt.
+        let mut sess = HttpProxyAuthSession::new("user", "wrong", false);
+        assert_eq!(
+            sess.handle_401(&make_hdr(
+                "Digest realm=\"Box\", nonce=\"n1\", qop=\"auth\""
+            )),
+            ProxyChallengeOutcome::RetryWithAuth("Digest")
+        );
+        assert_eq!(
+            sess.handle_401(&make_hdr(
+                "Digest realm=\"Box\", nonce=\"n2\", qop=\"auth\""
+            )),
+            ProxyChallengeOutcome::CredentialsRejected("Digest")
+        );
+
+        // 2. Falls back to Basic when Digest fails and Basic is also offered.
+        let mut sess_fb = HttpProxyAuthSession::new("user", "pass", false);
+        assert_eq!(
+            sess_fb.handle_401(&make_hdr(
+                "Basic realm=\"Box\", Digest realm=\"Box\", nonce=\"n1\", qop=\"auth\""
+            )),
+            ProxyChallengeOutcome::RetryWithAuth("Digest")
+        );
+        assert_eq!(
+            sess_fb.handle_401(&make_hdr(
+                "Basic realm=\"Box\", Digest realm=\"Box\", nonce=\"n2\", qop=\"auth\""
+            )),
+            ProxyChallengeOutcome::RetryWithAuth("Basic")
+        );
+        assert_eq!(
+            sess_fb.handle_401(&make_hdr(
+                "Basic realm=\"Box\", Digest realm=\"Box\", nonce=\"n3\", qop=\"auth\""
+            )),
+            ProxyChallengeOutcome::CredentialsRejected("Basic")
+        );
+
+        // 3. Stale=true retries are capped at MAX_STALE_DIGEST_RETRIES and reset on success.
+        let mut sess_stale = HttpProxyAuthSession::new("user", "pass", false);
+        assert_eq!(
+            sess_stale.handle_401(&make_hdr("Digest realm=\"Box\", nonce=\"s0\", qop=\"auth\"")),
+            ProxyChallengeOutcome::RetryWithAuth("Digest")
+        );
+        for _ in 0..MAX_STALE_DIGEST_RETRIES {
+            assert_eq!(
+                sess_stale.handle_401(&make_hdr(
+                    "Digest realm=\"Box\", nonce=\"s1\", qop=\"auth\", stale=true"
+                )),
+                ProxyChallengeOutcome::RetryWithAuth("Digest")
+            );
+        }
+        assert_eq!(
+            sess_stale.handle_401(&make_hdr(
+                "Digest realm=\"Box\", nonce=\"s2\", qop=\"auth\", stale=true"
+            )),
+            ProxyChallengeOutcome::CredentialsRejected("Digest")
+        );
+        sess_stale.note_auth_succeeded();
+        assert_eq!(
+            sess_stale.handle_401(&make_hdr(
+                "Digest realm=\"Box\", nonce=\"s3\", qop=\"auth\", stale=true"
+            )),
             ProxyChallengeOutcome::RetryWithAuth("Digest")
         );
     }

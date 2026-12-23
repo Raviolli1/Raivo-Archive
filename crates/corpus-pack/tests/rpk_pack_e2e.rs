@@ -869,3 +869,51 @@ fn rpk_reader_rejects_forged_wire_len_without_allocating() {
         "unexpected error: {err2}"
     );
 }
+
+#[test]
+fn rpk_reader_rejects_tampered_rbk_sha256_even_with_valid_crc32() {
+    use container_index::rpk::{RpkTrailer, RPK_TRAILER_LEN};
+
+    let dir = tempdir().unwrap();
+    let rpk_path = dir.path().join("sha_tamper.rpk");
+    let book = synthetic_book("w:sha", "Integrity Test", "Tester", "en", "cs", "1e", 2, 4, None);
+    let opts = RpkBuildOptions {
+        shard_name: "sha-tamper".into(),
+        piece_length: 16_384,
+        target_frame_pieces: 1,
+        max_books_per_frame: 4,
+        zstd_level: 3,
+        use_zstd_dict: false,
+        max_dict_bytes: 0,
+        external_dict: None,
+        external_neural: None,
+        enable_edition_deltas: false,
+    };
+    let report = build_rpk_file(&rpk_path, vec![book], &opts).unwrap();
+    let mut bytes = fs::read(&rpk_path).unwrap();
+    let orig_trailer = RpkTrailer::decode(&bytes[bytes.len() - RPK_TRAILER_LEN..]).unwrap();
+
+    // Tamper only `rbk_sha256` in the footer index while keeping `rbk_crc32` intact.
+    let mut footer = report.index;
+    footer.books[0].rbk_sha256 = "0".repeat(64);
+    let footer_json = serde_json::to_vec(&footer).unwrap();
+    let footer_crc = crc32fast::hash(&footer_json);
+    let footer_comp = zstd::bulk::compress(&footer_json, 3).unwrap();
+
+    bytes.truncate(orig_trailer.footer_offset as usize);
+    bytes.extend_from_slice(&footer_comp);
+    let new_trailer = RpkTrailer {
+        footer_len: footer_comp.len() as u64,
+        footer_uncompressed_len: footer_json.len() as u32,
+        footer_crc32: footer_crc,
+        ..orig_trailer
+    };
+    bytes.extend_from_slice(&new_trailer.encode());
+
+    let mut reader = RpkReader::from_bytes(bytes).unwrap();
+    let err = reader.read_rbk_bytes_by_index(0).unwrap_err();
+    assert!(
+        matches!(err, corpus_pack::CorpusPackError::IntegrityMismatch { .. }),
+        "expected IntegrityMismatch, got {err:?}"
+    );
+}

@@ -21,7 +21,7 @@
     toggleOpdsCatalog,
     updateNostrRelay,
   } from '../backend';
-  import { formatBytes, governanceLabel, shortHash } from '../format';
+  import { formatBytes, governanceLabel, shortHash, triggerBlobDownload } from '../format';
   import { createTranslator, type UiLocaleCode } from '../i18n';
   import { parseOptionalInt } from '../numericInput';
   import type {
@@ -411,12 +411,7 @@
       const pack = await exportCuratorPack('My Raivo Archive Pack', 'Exported curator subscriptions');
       const json = JSON.stringify(pack, null, 2);
       const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'raivo-curator-pack.json';
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, 'raivo-curator-pack.json');
       onnotice({
         kind: 'info',
         text: `Exported ${pack.curators.length} curator${pack.curators.length === 1 ? '' : 's'} to raivo-curator-pack.json.`,
@@ -513,19 +508,12 @@
     onnotice(null);
     try {
       const catalog = await exportSwarmTrackerPinCatalog(buildSwarmTrackerReq());
-      const blob = new Blob([JSON.stringify(catalog, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
       const slug = (swarmAlias.trim() || 'swarm-tracker')
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '');
-      a.href = url;
-      a.download = `${slug || 'swarm-tracker'}-library-pin-catalog.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      const blob = new Blob([JSON.stringify(catalog, null, 2)], { type: 'application/json' });
+      triggerBlobDownload(blob, `${slug || 'swarm-tracker'}-library-pin-catalog.json`);
       onnotice({
         kind: 'info',
         text: `Exported ${catalog.candidates.length} candidate${catalog.candidates.length === 1 ? '' : 's'} for library-pin --catalog.`,
@@ -714,7 +702,7 @@
           <h2>{t('sources.recommended_title')}</h2>
           <p class="panel-sub">{t('sources.recommended_sub')}</p>
           <div class="book-list">
-            {#each recommendedCurators as rec (rec.canonical_id)}
+            {#each recommendedCurators as rec, idx (`${idx}:${rec.canonical_id}`)}
               <article class="book-row">
                 <div class="book-info">
                   <h3 class="book-title" style="font-size: 1rem;">{rec.alias}</h3>
@@ -746,7 +734,7 @@
       {/if}
 
       <div class="book-list">
-        {#each curators as cur (cur.alias)}
+        {#each curators as cur, idx (`${idx}:${cur.alias}`)}
           <article class="book-row">
             <div class="book-info">
               <h2 class="book-title">{cur.alias}</h2>
@@ -1052,7 +1040,7 @@
             </div>
             {#if nostrDirectory.curators.length > 0}
               <div class="book-list">
-                {#each nostrDirectory.curators as entry (entry.canonical_id)}
+                {#each nostrDirectory.curators as entry, idx (`${idx}:${entry.canonical_id}`)}
                   <article class="book-row">
                     <div class="book-info">
                       <h3 class="book-title" style="font-size: 1rem;">{entry.invite.alias}</h3>
@@ -1240,7 +1228,7 @@
             </div>
             {#if swarmPreview.sample_entries.length > 0}
               <div style="max-height: 240px; overflow-y: auto; border: 1px solid var(--border-hairline); border-radius: var(--radius-sm);">
-                {#each swarmPreview.sample_entries.slice(0, 15) as entry, idx (`${entry.infohash_v2 ?? entry.infohash_v1 ?? idx}`)}
+                {#each swarmPreview.sample_entries.slice(0, 15) as entry, idx (`${idx}:${entry.infohash_v2 || entry.infohash_v1 || ''}`)}
                   <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border-hairline); font-size: 0.84rem;">
                     <div style="min-width: 0;">
                       <div style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">

@@ -60,18 +60,31 @@ impl ReaderEngine {
         let (resolved_title, resolved_author, resolved_lang, resolved_year, work_cluster_id) =
             resolve_local_book_metadata(&bytes, &ext, source_path, title, author, language, year);
 
-        let session = Arc::clone(&lock_unpoisoned(&self.session));
-        let (entry, _) = lock_unpoisoned(&self.cache).store_and_promote(
+        let (cache_dir, torrents_dir) = lock_unpoisoned(&self.cache).storage_dirs();
+        let prepared = crate::seeder::prepare_book_storage(
+            &cache_dir,
+            &torrents_dir,
             &bytes,
+            &ext,
+            &resolved_title,
+            vec![],
+            None,
+        )?;
+        let session = Arc::clone(&lock_unpoisoned(&self.session));
+        let (entry, _) = lock_unpoisoned(&self.cache).commit_prepared_book(
+            prepared,
             work_cluster_id,
             resolved_title,
             resolved_author,
-            ext,
             resolved_lang,
             resolved_year,
             "local-import".to_owned(),
-            vec![],
             &session,
+            crate::seeder::StorePromoteOptions {
+                precomputed_sha256: None,
+                pin_by_default: true,
+                defer_persist: false,
+            },
         )?;
         self.refresh_wifi_sync_catalog();
         Ok(entry)
@@ -278,18 +291,31 @@ impl ReaderEngine {
             Some(book.work_cluster_id)
         };
 
-        let session = Arc::clone(&lock_unpoisoned(&self.session));
-        let (entry, _) = lock_unpoisoned(&self.cache).store_and_promote(
+        let (cache_dir, torrents_dir) = lock_unpoisoned(&self.cache).storage_dirs();
+        let prepared = crate::seeder::prepare_book_storage(
+            &cache_dir,
+            &torrents_dir,
             &rbk_bytes,
+            "rbk",
+            &book.metadata.title,
+            vec![],
+            None,
+        )?;
+        let session = Arc::clone(&lock_unpoisoned(&self.session));
+        let (entry, _) = lock_unpoisoned(&self.cache).commit_prepared_book(
+            prepared,
             wcid,
             book.metadata.title,
             author,
-            "rbk".to_owned(),
             book.metadata.language,
             book.metadata.year,
             "rpk-extracted".to_owned(),
-            vec![],
             &session,
+            crate::seeder::StorePromoteOptions {
+                precomputed_sha256: None,
+                pin_by_default: true,
+                defer_persist: false,
+            },
         )?;
         self.refresh_wifi_sync_catalog();
         Ok(entry)
@@ -1718,17 +1744,36 @@ impl ReaderEngine {
                     candidate.year,
                 );
 
-            let mut cache = lock_unpoisoned(&self.cache);
-            let entry = match cache.store_and_promote_with_options(
+            let (cache_dir, torrents_dir) = lock_unpoisoned(&self.cache).storage_dirs();
+            let prepared = match crate::seeder::prepare_book_storage(
+                &cache_dir,
+                &torrents_dir,
                 &bytes,
+                &ext,
+                &resolved_title,
+                vec![],
+                Some(&sha_hex),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    failed += 1;
+                    warnings.push(format!(
+                        "Failed to import '{}': {err}",
+                        candidate.file_path.display()
+                    ));
+                    continue;
+                }
+            };
+
+            let mut cache = lock_unpoisoned(&self.cache);
+            let entry = match cache.commit_prepared_book(
+                prepared,
                 work_cluster_id,
                 resolved_title,
                 resolved_author,
-                ext,
                 resolved_lang,
                 resolved_year,
                 "local-import".to_owned(),
-                vec![],
                 &session,
                 crate::seeder::StorePromoteOptions {
                     precomputed_sha256: Some(sha_hex),

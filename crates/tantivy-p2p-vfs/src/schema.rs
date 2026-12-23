@@ -70,6 +70,22 @@ pub enum SearchSort {
     DemandDesc,
 }
 
+/// Total-order descending comparator for `f64` scores/demand metrics that satisfies strict weak
+/// ordering for every `f64` value (finite values sorted descending with `-0.0 == 0.0`, non-finite
+/// and `NaN` values placed last and treated as equal) so Rust 1.81+ driftsort never panics.
+pub fn cmp_f64_desc(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => {
+            let na = if a == 0.0 { 0.0 } else { a };
+            let nb = if b == 0.0 { 0.0 } else { b };
+            nb.total_cmp(&na)
+        }
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => std::cmp::Ordering::Equal,
+    }
+}
+
 /// Compares two candidate catalog works according to `sort_by`, using `score` as primary
 /// key for [`SearchSort::Relevance`] and secondary tie-breaker for all other sort modes.
 pub fn compare_catalog_docs(
@@ -79,11 +95,7 @@ pub fn compare_catalog_docs(
     b_score: f64,
     sort_by: SearchSort,
 ) -> std::cmp::Ordering {
-    let score_desc = || {
-        b_score
-            .partial_cmp(&a_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    };
+    let score_desc = || cmp_f64_desc(a_score, b_score);
 
     let primary = match sort_by {
         SearchSort::Relevance => score_desc(),
@@ -106,10 +118,7 @@ pub fn compare_catalog_docs(
             (false, false) => std::cmp::Ordering::Equal,
         },
         SearchSort::SizeDesc => b.filesize.cmp(&a.filesize),
-        SearchSort::DemandDesc => b
-            .demand_score
-            .partial_cmp(&a.demand_score)
-            .unwrap_or(std::cmp::Ordering::Equal),
+        SearchSort::DemandDesc => cmp_f64_desc(a.demand_score, b.demand_score),
     };
 
     primary

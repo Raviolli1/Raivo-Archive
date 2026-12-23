@@ -294,18 +294,31 @@ impl ReaderEngine {
                 }
 
                 let final_bytes = promote_bytes.as_deref().unwrap_or(&bytes);
-                let session = Arc::clone(&lock_unpoisoned(&self.session));
-                let (entry, _) = lock_unpoisoned(&self.cache).store_and_promote(
+                let (cache_dir, torrents_dir) = lock_unpoisoned(&self.cache).storage_dirs();
+                let prepared = crate::seeder::prepare_book_storage(
+                    &cache_dir,
+                    &torrents_dir,
                     final_bytes,
+                    &promote_format,
+                    &req.doc.title,
+                    web_seeds,
+                    None,
+                )?;
+                let session = Arc::clone(&lock_unpoisoned(&self.session));
+                let (entry, _) = lock_unpoisoned(&self.cache).commit_prepared_book(
+                    prepared,
                     Some(req.doc.work_cluster_id.clone()),
                     req.doc.title.clone(),
                     req.doc.author.clone(),
-                    promote_format,
                     req.doc.language.clone(),
                     req.doc.year,
                     promote_tier.clone(),
-                    web_seeds,
                     &session,
+                    crate::seeder::StorePromoteOptions {
+                        precomputed_sha256: None,
+                        pin_by_default: crate::seeder::is_personal_import_tier(&promote_tier),
+                        defer_persist: false,
+                    },
                 )?;
                 self.refresh_wifi_sync_catalog();
 

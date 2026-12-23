@@ -221,7 +221,6 @@ pub fn sort_facet_buckets(counts: HashMap<String, u64>, max_buckets: usize) -> V
 pub struct MultiShardSearcher {
     fields: CatalogSchema,
     shards: Vec<OpenedShard>,
-    tombstones: HashSet<String>,
 }
 
 impl MultiShardSearcher {
@@ -232,14 +231,10 @@ impl MultiShardSearcher {
     ) -> Result<Self, SearchError> {
         let fields = CatalogSchema::build();
         let mut shards = Vec::with_capacity(1 + deltas.len());
-        let mut tombstones = HashSet::new();
 
         for (order, dir) in std::iter::once(base).chain(deltas).enumerate() {
             let shard_id = dir.manifest().shard_id.clone();
             let shard_tombstones = dir.manifest().tombstones.clone();
-            for t in &shard_tombstones {
-                tombstones.insert(t.clone());
-            }
             let telemetry = dir.telemetry();
             let index = Index::open(dir)?;
             register_multilingual_tokenizer(&index);
@@ -260,11 +255,7 @@ impl MultiShardSearcher {
             return Err(SearchError::NoShards);
         }
 
-        Ok(Self {
-            fields,
-            shards,
-            tombstones,
-        })
+        Ok(Self { fields, shards })
     }
 
     /// Executes a structured + multilingual full-text search across all shards, fetching
@@ -391,18 +382,25 @@ impl MultiShardSearcher {
                     continue;
                 }
                 // Also honor self-shard tombstones for non-replacement deletions.
-                if shard.priority_order == 0
-                    && self.tombstones.contains(&doc.work_cluster_id)
-                    && !self
-                        .shards
-                        .iter()
-                        .any(|later| later.priority_order > 0 && !later.tombstones.is_empty())
-                {
+                let is_self_tombstoned = shard.priority_order == 0
+                    && (shard.tombstones.iter().any(|t| t == &doc.work_cluster_id)
+                        || doc
+                            .file_sha256
+                            .as_deref()
+                            .map(|s| shard.tombstones.iter().any(|t| t == s))
+                            .unwrap_or(false));
+                if is_self_tombstoned {
                     continue;
                 }
 
-                let demand_boost = 1.0 + 0.08 * (1.0 + doc.demand_score.max(0.0)).ln();
-                let final_score = (bm25_score as f64) * demand_boost;
+                let safe_demand = if doc.demand_score.is_finite() {
+                    doc.demand_score.max(0.0)
+                } else {
+                    0.0
+                };
+                let demand_boost = 1.0 + 0.08 * (1.0 + safe_demand).ln();
+                let raw_final = (bm25_score as f64) * demand_boost;
+                let final_score = if raw_final.is_finite() { raw_final } else { 0.0 };
 
                 let hit = SearchHit {
                     score: final_score,
@@ -801,6 +799,211 @@ fn collect_shard_top_docs_and_facets(
                 .collect();
             Ok((top_docs, facets))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::ChunkedFileEntry;
+    use crate::schema::{compare_catalog_docs, CatalogDocument, SearchQuery, SearchSort};
+    use crate::LocalChunkFetcher;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use tantivy::doc;
+    use tempfile::tempdir;
+
+    fn mk_doc(id: &str, title: &str, sha: &str, demand: f64) -> CatalogDocument {
+        CatalogDocument {
+            work_cluster_id: id.into(),
+            title: title.into(),
+            author: Some("Author".into()),
+            isbn13: None,
+            doi: None,
+            language: Some("en".into()),
+            format: "epub".into(),
+            year: Some(2020),
+            is_stem: false,
+            filesize: 1000,
+            demand_score: demand,
+            file_sha256: Some(sha.to_owned()),
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: None,
+            v2_infohash: None,
+            collection_name: None,
+            oa_pdf_url: None,
+            retrieval_json: None,
+        }
+    }
+
+    fn build_local_vfs(
+        root: &std::path::Path,
+        shard_id: &str,
+        is_delta: bool,
+        docs: &[CatalogDocument],
+        tombstones: Vec<String>,
+    ) -> ChunkedVfsDirectory {
+        let raw_dir = root.join(format!("{shard_id}_raw"));
+        let out_dir = root.join(shard_id);
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        std::fs::create_dir_all(out_dir.join("chunks")).unwrap();
+
+        let fields = CatalogSchema::build();
+        let index = Index::create_in_dir(&raw_dir, fields.schema.clone()).unwrap();
+        register_multilingual_tokenizer(&index);
+        let mut writer = index.writer(15_000_000).unwrap();
+        for d in docs {
+            let mut tdoc = doc!(
+                fields.work_cluster_id => d.work_cluster_id.as_str(),
+                fields.title => d.title.as_str(),
+                fields.format => d.format.as_str(),
+                fields.is_stem => d.is_stem,
+                fields.filesize => d.filesize,
+                fields.demand_score => d.demand_score,
+            );
+            if let Some(ref a) = d.author {
+                tdoc.add_text(fields.author, a);
+            }
+            if let Some(ref l) = d.language {
+                tdoc.add_text(fields.language, l);
+            }
+            if let Some(y) = d.year {
+                tdoc.add_i64(fields.year, y);
+            }
+            if let Some(ref sha) = d.file_sha256 {
+                tdoc.add_text(fields.file_sha256, sha);
+            }
+            writer.add_document(tdoc).unwrap();
+        }
+        writer.commit().unwrap();
+        drop(writer);
+        drop(index);
+
+        let chunk_size = 128 * 1024usize;
+        let mut files = BTreeMap::new();
+        let mut total_index_bytes = 0u64;
+        for entry in std::fs::read_dir(&raw_dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let file_sha256 = hex::encode(Sha256::digest(&bytes));
+            let mut chunks = Vec::new();
+            for slice in bytes.chunks(chunk_size) {
+                let csha = hex::encode(Sha256::digest(slice));
+                let dest = out_dir
+                    .join("chunks")
+                    .join(&csha[..2])
+                    .join(&csha[2..4])
+                    .join(&csha);
+                std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                std::fs::write(dest, slice).unwrap();
+                chunks.push(csha);
+            }
+            total_index_bytes += bytes.len() as u64;
+            files.insert(
+                name,
+                ChunkedFileEntry {
+                    size: bytes.len() as u64,
+                    file_sha256,
+                    chunks,
+                },
+            );
+        }
+
+        let manifest = crate::manifest::ShardIndexManifest {
+            schema_version: 1,
+            shard_id: shard_id.into(),
+            is_delta,
+            base_shard_id: None,
+            chunk_size: chunk_size as u32,
+            document_count: docs.len() as u64,
+            total_index_bytes,
+            unique_chunks: files.values().map(|f| f.chunks.len() as u64).sum(),
+            files,
+            tombstones,
+            chunks_v2_infohash: None,
+            chunks_v1_infohash: None,
+        };
+        ChunkedVfsDirectory::new(manifest, Arc::new(LocalChunkFetcher::new(&out_dir)), 64, None)
+    }
+
+    #[test]
+    fn base_shard_self_tombstones_stay_active_with_delta_tombstones() {
+        let tmp = tempdir().unwrap();
+        let sha_del_by_id = "11".repeat(32);
+        let sha_del_by_sha = "22".repeat(32);
+        let sha_keep = "33".repeat(32);
+
+        let base_vfs = build_local_vfs(
+            tmp.path(),
+            "base",
+            false,
+            &[
+                mk_doc("wc-del-id", "Quantum Guide", &sha_del_by_id, 1.0),
+                mk_doc("wc-del-sha", "Quantum Notes", &sha_del_by_sha, 1.0),
+                mk_doc("wc-keep", "Quantum Keep", &sha_keep, 1.0),
+            ],
+            vec!["wc-del-id".into(), sha_del_by_sha],
+        );
+        let delta_vfs = build_local_vfs(
+            tmp.path(),
+            "delta",
+            true,
+            &[mk_doc("wc-delta", "Quantum Delta", &"44".repeat(32), 2.0)],
+            vec!["unrelated-tombstone".into()],
+        );
+
+        let searcher = MultiShardSearcher::open(base_vfs, vec![delta_vfs]).unwrap();
+        let resp = searcher
+            .search(&SearchQuery {
+                text: "Quantum".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        let ids: Vec<&str> = resp
+            .hits
+            .iter()
+            .map(|h| h.doc.work_cluster_id.as_str())
+            .collect();
+        assert!(!ids.contains(&"wc-del-id"), "expected wc-del-id hidden: {ids:?}");
+        assert!(!ids.contains(&"wc-del-sha"), "expected wc-del-sha hidden: {ids:?}");
+        assert!(ids.contains(&"wc-keep"));
+        assert!(ids.contains(&"wc-delta"));
+    }
+
+    #[test]
+    fn compare_catalog_docs_handles_nan_inf_and_negative_zero_without_panic() {
+        let vals = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+            0.0,
+            1.5,
+            10.0,
+            -3.0,
+        ];
+        let mut items: Vec<(CatalogDocument, f64)> = (0..40)
+            .map(|i| {
+                let v = vals[i % vals.len()];
+                (mk_doc(&format!("wc-{i:02}"), "Title", &"aa".repeat(32), v), v)
+            })
+            .collect();
+        items.sort_by(|a, b| compare_catalog_docs(&a.0, a.1, &b.0, b.1, SearchSort::Relevance));
+        assert!(items.first().unwrap().1.is_finite());
+        assert!(!items.last().unwrap().1.is_finite());
+        items.sort_by(|a, b| compare_catalog_docs(&a.0, a.1, &b.0, b.1, SearchSort::DemandDesc));
+        assert!(items.first().unwrap().0.demand_score.is_finite());
+        assert!(!items.last().unwrap().0.demand_score.is_finite());
     }
 }
 

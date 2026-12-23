@@ -842,7 +842,7 @@
             </div>
             {#if preview.samples.length > 0}
               <div class="publish-sample-list">
-                {#each preview.samples.slice(0, 6) as sample, idx (sample.title + idx)}
+                {#each preview.samples.slice(0, 6) as sample, idx (`${idx}:${sample.title}`)}
                   <div class="publish-sample-row">
                     <span class="publish-sample-title">{sample.title}</span>
                     <span class="meta-line">

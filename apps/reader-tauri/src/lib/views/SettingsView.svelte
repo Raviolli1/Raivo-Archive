@@ -15,7 +15,7 @@
     setBooksStorageDir,
     updateSettings,
   } from '../backend';
-  import { formatBytes } from '../format';
+  import { formatBytes, triggerBlobDownload } from '../format';
   import SeedboxPanel from '../components/SeedboxPanel.svelte';
   import {
     SUPPORTED_UI_LOCALES,
@@ -159,14 +159,7 @@
       );
       if (!isTauriRuntime() && typeof document !== 'undefined') {
         const blob = new Blob([res.content], { type: 'application/json;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'raivo-reading-state-backup.json';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+        triggerBlobDownload(blob, 'raivo-reading-state-backup.json');
       }
       onnotice({
         kind: 'info',

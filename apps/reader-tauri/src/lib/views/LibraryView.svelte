@@ -101,6 +101,10 @@
   );
 
   let libSearch = $state<string>('');
+  let debouncedLibSearch = $state<string>('');
+  let libSearchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  const LIBRARY_PAGE_SIZE = 120;
+  let visibleLibraryCount = $state<number>(LIBRARY_PAGE_SIZE);
   let libStatusFilter = $state<'all' | ReadingStatus>('all');
   let libShelfFilter = $state<string | null>(null);
   let libTagFilter = $state<string | null>(null);
@@ -116,10 +120,36 @@
   let bulkImportStatus = $state<'' | ReadingStatus>('');
   let bulkImporting = $state<boolean>(false);
 
+  $effect(() => {
+    const q = libSearch;
+    if (libSearchDebounceTimer) clearTimeout(libSearchDebounceTimer);
+    if (!q.trim()) {
+      debouncedLibSearch = q;
+      return;
+    }
+    libSearchDebounceTimer = setTimeout(() => {
+      debouncedLibSearch = q;
+    }, 120);
+    return () => {
+      if (libSearchDebounceTimer) clearTimeout(libSearchDebounceTimer);
+    };
+  });
+
+  $effect(() => {
+    void debouncedLibSearch;
+    void libStatusFilter;
+    void libShelfFilter;
+    void libTagFilter;
+    void libFormatFilter;
+    void libSort;
+    void libGroupBySeries;
+    visibleLibraryCount = LIBRARY_PAGE_SIZE;
+  });
+
   const libTaxonomies = $derived(extractLibraryTaxonomies(localBooks, libraryShelves));
   const filteredLibraryBooks = $derived(
     filterAndSortLibraryBooks(localBooks, readingProgressMap, {
-      search: libSearch,
+      search: debouncedLibSearch,
       status: libStatusFilter,
       shelf: libShelfFilter,
       tag: libTagFilter,
@@ -128,7 +158,8 @@
       groupBySeries: libGroupBySeries,
     })
   );
-  const groupedLibraryBooks = $derived(groupLibraryBooksBySeries(filteredLibraryBooks));
+  const visibleLibraryBooks = $derived(filteredLibraryBooks.slice(0, visibleLibraryCount));
+  const groupedLibraryBooks = $derived(groupLibraryBooksBySeries(visibleLibraryBooks));
   const metaBySha = $derived(
     new Map(localBooksWithMeta.map((item) => [item.book.file_sha256.toLowerCase(), item]))
   );
@@ -621,10 +652,10 @@
                     {t('library.notes_count', { count: bookNoteCount(book) })}
                   </span>
                 {/if}
-                {#each book.shelves ?? [] as sh (sh)}
+                {#each book.shelves ?? [] as sh, idx (`${idx}:${sh}`)}
                   <span class="tag tag-shelf">{sh}</span>
                 {/each}
-                {#each book.tags ?? [] as tg (tg)}
+                {#each book.tags ?? [] as tg, idx (`${idx}:${tg}`)}
                   <span class="tag">#{tg}</span>
                 {/each}
               </div>
@@ -787,9 +818,23 @@
           {/if}
         {:else}
           <div class="book-list">
-            {#each filteredLibraryBooks as book (book.file_sha256)}
+            {#each visibleLibraryBooks as book (book.file_sha256)}
               {@render libraryBookCard(book)}
             {/each}
+          </div>
+        {/if}
+        {#if filteredLibraryBooks.length > visibleLibraryBooks.length}
+          <div class="action-row" style="justify-content: center; padding: 14px 0;">
+            <span class="mono" style="font-size: 0.82rem; opacity: 0.75;">
+              {visibleLibraryBooks.length} / {filteredLibraryBooks.length}
+            </span>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              onclick={() => (visibleLibraryCount += LIBRARY_PAGE_SIZE)}
+            >
+              +{Math.min(LIBRARY_PAGE_SIZE, filteredLibraryBooks.length - visibleLibraryBooks.length)}
+            </button>
           </div>
         {/if}
       {/if}

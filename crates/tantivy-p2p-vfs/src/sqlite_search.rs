@@ -75,12 +75,14 @@ impl OfflineSqliteSearcher {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
             let raw_score: f64 = row.get(0)?;
-            let demand_score: f64 = row.get(11)?;
-            let final_score = if use_fts {
+            let raw_demand: f64 = row.get(11)?;
+            let demand_score = if raw_demand.is_finite() { raw_demand } else { 0.0 };
+            let raw_final = if use_fts {
                 raw_score * (1.0 + 0.08 * (1.0 + demand_score.max(0.0)).ln())
             } else {
                 demand_score
             };
+            let final_score = if raw_final.is_finite() { raw_final } else { 0.0 };
             Ok(SearchHit {
                 score: final_score,
                 shard_id: "offline-sqlite-fts5".to_string(),

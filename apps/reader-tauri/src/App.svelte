@@ -132,6 +132,11 @@
   });
   let showDownloadQueue = $state<boolean>(false);
   let queuePollTimer: ReturnType<typeof setInterval> | null = null;
+  let queuePollInFlight = false;
+  let queuePollDirty = false;
+  let queuePollSeq = 0;
+  let appDestroyed = false;
+  const pendingDownloadJobs = new Map<string, string | null>();
   const seenCompletedJobs = new Set<string>();
 
   let curators = $state<CuratorSubscription[]>([]);
@@ -208,22 +213,22 @@
     new Map(
       localBooks
         .filter((b) => b.work_cluster_id)
-        .map((b) => [b.work_cluster_id as string, b])
+        .map((b) => [(b.work_cluster_id as string).trim().toLowerCase(), b])
     )
   );
   const selectedDetailCached = $derived.by<CachedBookEntry | null>(() => {
     if (!selectedDetailHit) return null;
     const d = selectedDetailHit.doc;
     return (
-      (d.file_sha256 ? localBySha.get(d.file_sha256.toLowerCase()) : undefined) ??
-      localByWorkId.get(d.work_cluster_id) ??
+      (d.file_sha256 ? localBySha.get(d.file_sha256.trim().toLowerCase()) : undefined) ??
+      localByWorkId.get(d.work_cluster_id.trim().toLowerCase()) ??
       null
     );
   });
   const selectedDetailBusy = $derived.by<boolean>(() => {
     if (!selectedDetailHit) return false;
     const d = selectedDetailHit.doc;
-    const key = (d.file_sha256 ?? d.work_cluster_id).toLowerCase();
+    const key = (d.file_sha256?.trim() || d.work_cluster_id.trim()).toLowerCase();
     return Boolean(downloadingSha[key]);
   });
 
@@ -377,13 +382,22 @@
   }
 
   async function refreshDownloadQueue() {
+    if (appDestroyed) return;
+    if (queuePollInFlight) {
+      queuePollDirty = true;
+      return;
+    }
+    queuePollInFlight = true;
+    const seq = ++queuePollSeq;
     try {
       const [jobs, tel] = await Promise.all([listQueuedDownloads(), getSwarmTelemetry()]);
+      if (appDestroyed || seq !== queuePollSeq) return;
       downloadJobs = jobs;
       swarmTelemetry = tel;
 
       let newlyCompleted: DownloadJob | null = null;
       const activeKeys = new Set<string>();
+      const activeJobIds = new Set<string>();
       for (const j of jobs) {
         const isActive =
           j.state === 'queued' ||
@@ -392,8 +406,11 @@
           j.state === 'slicing_cold' ||
           j.state === 'fetching_open_access' ||
           j.state === 'verifying';
-        if (isActive && j.target_sha256) {
-          activeKeys.add(j.target_sha256.toLowerCase());
+        if (isActive) {
+          activeJobIds.add(j.job_id);
+          if (j.target_sha256) {
+            activeKeys.add(j.target_sha256.trim().toLowerCase());
+          }
         }
         if (j.state === 'completed' && !seenCompletedJobs.has(j.job_id)) {
           seenCompletedJobs.add(j.job_id);
@@ -401,10 +418,24 @@
         }
       }
 
+      for (const [k, jid] of pendingDownloadJobs.entries()) {
+        if (jid !== null && !activeJobIds.has(jid)) {
+          pendingDownloadJobs.delete(k);
+        }
+      }
+
       if (Object.values(downloadingSha).some(Boolean)) {
         const nextBusy: Record<string, boolean> = {};
         for (const [k, v] of Object.entries(downloadingSha)) {
-          if (v && activeKeys.has(k)) nextBusy[k] = true;
+          if (!v) continue;
+          const pendingJobId = pendingDownloadJobs.get(k);
+          if (
+            activeKeys.has(k) ||
+            pendingJobId === null ||
+            (pendingJobId !== undefined && activeJobIds.has(pendingJobId))
+          ) {
+            nextBusy[k] = true;
+          }
         }
         downloadingSha = nextBusy;
       }
@@ -416,6 +447,7 @@
           listReadingProgress(),
           listAnnotationCounts(),
         ]);
+        if (appDestroyed || seq !== queuePollSeq) return;
         status = st;
         localBooks = books;
         readingProgressMap = progressMap;
@@ -446,6 +478,12 @@
       }
     } catch {
       // Non-fatal telemetry polling error
+    } finally {
+      queuePollInFlight = false;
+      if (queuePollDirty && !appDestroyed) {
+        queuePollDirty = false;
+        void refreshDownloadQueue();
+      }
     }
   }
 
@@ -518,24 +556,45 @@
 
 
   async function handleDownload(doc: CatalogDocument, fallbackSources: WorkMirrorSource[] = []) {
-    const key = (doc.file_sha256 ?? doc.work_cluster_id).toLowerCase();
+    const key = (doc.file_sha256?.trim() || doc.work_cluster_id.trim()).toLowerCase();
+    pendingDownloadJobs.set(key, null);
     downloadingSha = { ...downloadingSha, [key]: true };
     notice = null;
     try {
       const job = await enqueueDownload(doc, fallbackSources);
+      const isActive =
+        job.state === 'queued' ||
+        job.state === 'fetching_hot' ||
+        job.state === 'fetching_magnet' ||
+        job.state === 'slicing_cold' ||
+        job.state === 'fetching_open_access' ||
+        job.state === 'verifying';
+      if (isActive) {
+        pendingDownloadJobs.set(key, job.job_id);
+      } else {
+        pendingDownloadJobs.delete(key);
+      }
+      if (appDestroyed) return;
       downloadJobs = [job, ...downloadJobs.filter((j) => j.job_id !== job.job_id)];
       ensureQueuePolling();
       await refreshDownloadQueue();
       if (job.state === 'completed' && job.completed_book) {
-        downloadingSha = { ...downloadingSha, [key]: false };
-      } else {
+        pendingDownloadJobs.delete(key);
+        const nextBusy = { ...downloadingSha };
+        delete nextBusy[key];
+        downloadingSha = nextBusy;
+      } else if (isActive) {
         notice = {
           kind: 'info',
           text: t('queue.notice_queued', { title: job.title }),
         };
       }
     } catch (err) {
-      downloadingSha = { ...downloadingSha, [key]: false };
+      pendingDownloadJobs.delete(key);
+      if (appDestroyed) return;
+      const nextBusy = { ...downloadingSha };
+      delete nextBusy[key];
+      downloadingSha = nextBusy;
       notice = { kind: 'error', text: err instanceof Error ? err.message : String(err) };
     }
   }
@@ -1001,25 +1060,40 @@
     window.addEventListener('drop', handleWindowDropPreventNav);
     window.addEventListener('blur', handleWindowBlur);
     await refreshAll();
+    if (appDestroyed) return;
     searchRefreshNonce += 1;
 
-    unlistenDeepLinks = await listenDeepLinks((uri) => {
+    const dlUnlisten = await listenDeepLinks((uri) => {
       void openInvitePreview(uri);
     });
+    if (appDestroyed) {
+      dlUnlisten?.();
+      return;
+    }
+    unlistenDeepLinks = dlUnlisten;
     const pending = await takePendingDeepLinks();
+    if (appDestroyed) return;
     if (pending.length > 0) {
       await openInvitePreview(pending[0]);
+      if (appDestroyed) return;
     }
 
-    unlistenOpenFiles = await listenOpenFiles((paths) => {
+    const ofUnlisten = await listenOpenFiles((paths) => {
       void handleIncomingFilePaths(paths);
     });
+    if (appDestroyed) {
+      ofUnlisten?.();
+      return;
+    }
+    unlistenOpenFiles = ofUnlisten;
     const pendingFiles = await takePendingOpenFiles();
+    if (appDestroyed) return;
     if (pendingFiles.length > 0) {
       await handleIncomingFilePaths(pendingFiles);
+      if (appDestroyed) return;
     }
 
-    unlistenFileDrop = await listenWindowFileDrop((ev) => {
+    const fdUnlisten = await listenWindowFileDrop((ev) => {
       if (ev.type === 'enter') {
         dragDropActive = true;
         dragPreviewFiles = partitionDroppedPaths(ev.paths).all;
@@ -1036,6 +1110,11 @@
         dragPreviewFiles = [];
       }
     });
+    if (appDestroyed) {
+      fdUnlisten?.();
+      return;
+    }
+    unlistenFileDrop = fdUnlisten;
 
     if (isTauriRuntime() && status?.settings.privacy_transport.mode !== 'i2p_sam') {
       autoUpdateTimer = setTimeout(() => {
@@ -1045,14 +1124,18 @@
   });
 
   onDestroy(() => {
+    appDestroyed = true;
     window.removeEventListener('keydown', handleGlobalKey);
     window.removeEventListener('click', handleWindowClick);
     window.removeEventListener('dragover', handleWindowDragOver);
     window.removeEventListener('drop', handleWindowDropPreventNav);
     window.removeEventListener('blur', handleWindowBlur);
     unlistenDeepLinks?.();
+    unlistenDeepLinks = null;
     unlistenOpenFiles?.();
+    unlistenOpenFiles = null;
     unlistenFileDrop?.();
+    unlistenFileDrop = null;
     if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
     stopQueuePolling();
   });

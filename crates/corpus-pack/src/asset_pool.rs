@@ -12,14 +12,18 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use canonical_ir::{AssetBlob, AssetKind, AssetRef, ExtractedAsset};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::CorpusPackError;
+
+static ASSET_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// SQLite index filename stored at the root of a [`GlobalAssetPool`].
 pub const ASSET_INDEX_SQLITE_FILE: &str = "asset_index.sqlite";
@@ -55,6 +59,91 @@ pub struct GlobalAssetPool {
     root: PathBuf,
     conn: Connection,
     stats: AssetPoolStats,
+}
+
+fn write_asset_file_atomic(abs_path: &Path, ext: &str, bytes: &[u8]) -> Result<(), CorpusPackError> {
+    if let Some(parent) = abs_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if abs_path.is_file() {
+        return Ok(());
+    }
+    let seq = ASSET_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.{}.{}.{ext}.tmp",
+        abs_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = abs_path.with_file_name(tmp_name);
+    let write_res = (|| -> Result<(), CorpusPackError> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, abs_path) {
+        let _ = fs::remove_file(&tmp_path);
+        if abs_path.is_file() {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn put_asset_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    asset: &ExtractedAsset,
+    actual_sha: &str,
+    rel_path: &str,
+) -> Result<bool, CorpusPackError> {
+    let byte_len = asset.bytes.len() as u64;
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO assets
+         (sha256, kind, mime_type, byte_len, width, height, original_name, font_family_token, rel_path, ref_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
+        params![
+            actual_sha,
+            asset_kind_to_str(asset.meta.kind),
+            asset.meta.mime_type,
+            byte_len as i64,
+            asset.meta.width.map(i64::from),
+            asset.meta.height.map(i64::from),
+            asset.meta.original_name,
+            asset.meta.font_family_token,
+            rel_path,
+        ],
+    )?;
+
+    if inserted == 0 {
+        tx.execute(
+            "UPDATE assets SET ref_count = ref_count + 1 WHERE sha256 = ?1",
+            params![actual_sha],
+        )?;
+        tx.execute(
+            "UPDATE pool_stats
+             SET duplicate_hits = duplicate_hits + 1, dedup_bytes_saved = dedup_bytes_saved + ?1
+             WHERE id = 1",
+            params![byte_len as i64],
+        )?;
+        Ok(false)
+    } else {
+        tx.execute(
+            "UPDATE pool_stats
+             SET unique_assets = unique_assets + 1, unique_bytes = unique_bytes + ?1
+             WHERE id = 1",
+            params![byte_len as i64],
+        )?;
+        Ok(true)
+    }
 }
 
 impl GlobalAssetPool {
@@ -143,11 +232,12 @@ impl GlobalAssetPool {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join("assets"))?;
         let db_path = root.join(ASSET_INDEX_SQLITE_FILE);
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
+        // Set busy_timeout FIRST so concurrent openers wait instead of failing WAL/DDL setup.
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS assets (
                  sha256 TEXT PRIMARY KEY,
                  kind TEXT NOT NULL,
@@ -171,50 +261,53 @@ impl GlobalAssetPool {
              VALUES (1, 0, 0, 0, 0);",
         )?;
 
-        let asset_count: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))?;
         let legacy_path = root.join(LEGACY_ASSET_INDEX_JSON_FILE);
-        if asset_count == 0 && legacy_path.is_file() {
-            let raw = fs::read(&legacy_path)?;
-            if let Ok(legacy) = serde_json::from_slice::<LegacyAssetIndexManifest>(&raw) {
-                let tx = conn.unchecked_transaction()?;
-                for (sha, entry) in &legacy.entries {
-                    let key = sha.trim().to_ascii_lowercase();
-                    if !is_valid_sha256_hex(&key)
-                        || validate_safe_asset_rel_path(&entry.rel_path).is_err()
-                    {
-                        continue;
+        if legacy_path.is_file() {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let asset_count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))?;
+            if asset_count == 0 {
+                let raw = fs::read(&legacy_path)?;
+                if let Ok(legacy) = serde_json::from_slice::<LegacyAssetIndexManifest>(&raw) {
+                    for (sha, entry) in &legacy.entries {
+                        let key = sha.trim().to_ascii_lowercase();
+                        if !is_valid_sha256_hex(&key)
+                            || validate_safe_asset_rel_path(&entry.rel_path).is_err()
+                        {
+                            continue;
+                        }
+                        tx.execute(
+                            "INSERT OR IGNORE INTO assets
+                             (sha256, kind, mime_type, byte_len, width, height, original_name, font_family_token, rel_path, ref_count)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                            params![
+                                key,
+                                asset_kind_to_str(entry.meta.kind),
+                                entry.meta.mime_type,
+                                entry.meta.byte_len as i64,
+                                entry.meta.width.map(i64::from),
+                                entry.meta.height.map(i64::from),
+                                entry.meta.original_name,
+                                entry.meta.font_family_token,
+                                entry.rel_path,
+                                entry.ref_count as i64,
+                            ],
+                        )?;
                     }
                     tx.execute(
-                        "INSERT OR IGNORE INTO assets
-                         (sha256, kind, mime_type, byte_len, width, height, original_name, font_family_token, rel_path, ref_count)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        "UPDATE pool_stats
+                         SET unique_assets = ?1, duplicate_hits = ?2, unique_bytes = ?3, dedup_bytes_saved = ?4
+                         WHERE id = 1",
                         params![
-                            key,
-                            asset_kind_to_str(entry.meta.kind),
-                            entry.meta.mime_type,
-                            entry.meta.byte_len as i64,
-                            entry.meta.width.map(i64::from),
-                            entry.meta.height.map(i64::from),
-                            entry.meta.original_name,
-                            entry.meta.font_family_token,
-                            entry.rel_path,
-                            entry.ref_count as i64,
+                            legacy.stats.unique_assets as i64,
+                            legacy.stats.duplicate_hits as i64,
+                            legacy.stats.unique_bytes as i64,
+                            legacy.stats.dedup_bytes_saved as i64,
                         ],
                     )?;
                 }
-                tx.execute(
-                    "UPDATE pool_stats
-                     SET unique_assets = ?1, duplicate_hits = ?2, unique_bytes = ?3, dedup_bytes_saved = ?4
-                     WHERE id = 1",
-                    params![
-                        legacy.stats.unique_assets as i64,
-                        legacy.stats.duplicate_hits as i64,
-                        legacy.stats.unique_bytes as i64,
-                        legacy.stats.dedup_bytes_saved as i64,
-                    ],
-                )?;
-                tx.commit()?;
             }
+            tx.commit()?;
         }
 
         let stats = load_stats(&conn)?;
@@ -229,41 +322,12 @@ impl GlobalAssetPool {
         &self.stats
     }
 
-    /// Inserts a batch of [`ExtractedAsset`]s inside a single SQLite transaction.
-    pub fn put_all(&mut self, assets: &[ExtractedAsset]) -> Result<usize, CorpusPackError> {
-        if assets.is_empty() {
-            return Ok(0);
-        }
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let mut stored = 0usize;
-        let res = (|| -> Result<(), CorpusPackError> {
-            for asset in assets {
-                if self.put_asset(asset)? {
-                    stored += 1;
-                }
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(stored)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                if let Ok(reloaded) = load_stats(&self.conn) {
-                    self.stats = reloaded;
-                }
-                Err(err)
-            }
-        }
-    }
-
-    /// Inserts an [`ExtractedAsset`] into the 2-level sharded pool, deduplicating by SHA-256.
-    /// Returns `Ok(true)` if newly stored, or `Ok(false)` if already present (dedup hit).
-    pub fn put_asset(&mut self, asset: &ExtractedAsset) -> Result<bool, CorpusPackError> {
+    fn prepare_asset(
+        &self,
+        asset: &ExtractedAsset,
+    ) -> Result<Option<(String, String)>, CorpusPackError> {
         if asset.bytes.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let actual_sha = hex::encode(Sha256::digest(&asset.bytes));
         if !asset.meta.sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&asset.meta.sha256) {
@@ -272,73 +336,58 @@ impl GlobalAssetPool {
                 actual: actual_sha,
             });
         }
-
-        let existing: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT ref_count FROM assets WHERE sha256 = ?1",
-                params![actual_sha],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        if existing.is_some() {
-            let saved = asset.bytes.len() as u64;
-            self.conn.execute(
-                "UPDATE assets SET ref_count = ref_count + 1 WHERE sha256 = ?1",
-                params![actual_sha],
-            )?;
-            self.conn.execute(
-                "UPDATE pool_stats
-                 SET duplicate_hits = duplicate_hits + 1, dedup_bytes_saved = dedup_bytes_saved + ?1
-                 WHERE id = 1",
-                params![saved as i64],
-            )?;
-            self.stats.duplicate_hits += 1;
-            self.stats.dedup_bytes_saved += saved;
-            return Ok(false);
-        }
-
         let ext = ext_for_mime(&asset.meta.mime_type, asset.meta.kind);
         let ab = &actual_sha[0..2];
         let cd = &actual_sha[2..4];
         let rel_path = format!("assets/{ab}/{cd}/{actual_sha}.{ext}");
         let abs_path = self.root.join(&rel_path);
-        if let Some(parent) = abs_path.parent() {
-            fs::create_dir_all(parent)?;
+        write_asset_file_atomic(&abs_path, ext, &asset.bytes)?;
+        Ok(Some((actual_sha, rel_path)))
+    }
+
+    /// Inserts a batch of [`ExtractedAsset`]s inside a single SQLite transaction.
+    /// Disk writes happen atomically before acquiring the SQLite write lock.
+    pub fn put_all(&mut self, assets: &[ExtractedAsset]) -> Result<usize, CorpusPackError> {
+        if assets.is_empty() {
+            return Ok(0);
         }
-        if !abs_path.is_file() {
-            let tmp_path = abs_path.with_extension(format!("{ext}.tmp"));
-            fs::write(&tmp_path, &asset.bytes)?;
-            fs::rename(&tmp_path, &abs_path)?;
+        let mut prepared = Vec::with_capacity(assets.len());
+        for asset in assets {
+            if let Some((actual_sha, rel_path)) = self.prepare_asset(asset)? {
+                prepared.push((asset, actual_sha, rel_path));
+            }
+        }
+        if prepared.is_empty() {
+            return Ok(0);
         }
 
-        let byte_len = asset.bytes.len() as u64;
-        self.conn.execute(
-            "INSERT INTO assets
-             (sha256, kind, mime_type, byte_len, width, height, original_name, font_family_token, rel_path, ref_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
-            params![
-                actual_sha,
-                asset_kind_to_str(asset.meta.kind),
-                asset.meta.mime_type,
-                byte_len as i64,
-                asset.meta.width.map(i64::from),
-                asset.meta.height.map(i64::from),
-                asset.meta.original_name,
-                asset.meta.font_family_token,
-                rel_path,
-            ],
-        )?;
-        self.conn.execute(
-            "UPDATE pool_stats
-             SET unique_assets = unique_assets + 1, unique_bytes = unique_bytes + ?1
-             WHERE id = 1",
-            params![byte_len as i64],
-        )?;
-        self.stats.unique_assets += 1;
-        self.stats.unique_bytes += byte_len;
-        Ok(true)
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut stored = 0usize;
+        for (asset, actual_sha, rel_path) in &prepared {
+            if put_asset_in_tx(&tx, asset, actual_sha, rel_path)? {
+                stored += 1;
+            }
+        }
+        tx.commit()?;
+        self.stats = load_stats(&self.conn)?;
+        Ok(stored)
+    }
+
+    /// Inserts an [`ExtractedAsset`] into the 2-level sharded pool, deduplicating by SHA-256.
+    /// Returns `Ok(true)` if newly stored, or `Ok(false)` if already present (dedup hit).
+    pub fn put_asset(&mut self, asset: &ExtractedAsset) -> Result<bool, CorpusPackError> {
+        let Some((actual_sha, rel_path)) = self.prepare_asset(asset)? else {
+            return Ok(false);
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = put_asset_in_tx(&tx, asset, &actual_sha, &rel_path)?;
+        tx.commit()?;
+        self.stats = load_stats(&self.conn)?;
+        Ok(inserted)
     }
 
     /// Reads and SHA-256-verifies a single Tier 2 asset blob by digest using an `O(1)` SQLite
@@ -667,5 +716,73 @@ mod tests {
             .unwrap();
             assert!(GlobalAssetPool::read_asset_direct(&pool_dir, &secret_sha, None).is_err());
         }
+    }
+
+    #[test]
+    fn concurrent_open_put_asset_and_put_all_deduplicates_safely() {
+        let tmp = tempdir().unwrap();
+        let pool_dir = tmp.path().join("concurrent_tier2");
+        let shared_bytes = b"\x89PNG\r\n\x1a\nSHARED_CONCURRENT_ASSET_PAYLOAD".to_vec();
+        let shared_sha = hex::encode(Sha256::digest(&shared_bytes));
+        let shared_asset = ExtractedAsset {
+            meta: AssetRef {
+                sha256: shared_sha.clone(),
+                kind: AssetKind::FigureImage,
+                mime_type: "image/png".into(),
+                byte_len: shared_bytes.len() as u64,
+                width: Some(1),
+                height: Some(1),
+                original_name: Some("shared.png".into()),
+                font_family_token: None,
+            },
+            bytes: shared_bytes.clone(),
+        };
+
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let dir = pool_dir.clone();
+            let shared = shared_asset.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut pool = GlobalAssetPool::open(&dir).unwrap();
+                let mut uniq_bytes = b"\x89PNG\r\n\x1a\nUNIQUE_THREAD_".to_vec();
+                uniq_bytes.extend_from_slice(tid.to_string().as_bytes());
+                let uniq_sha = hex::encode(Sha256::digest(&uniq_bytes));
+                let uniq = ExtractedAsset {
+                    meta: AssetRef {
+                        sha256: uniq_sha,
+                        kind: AssetKind::FigureImage,
+                        mime_type: "image/png".into(),
+                        byte_len: uniq_bytes.len() as u64,
+                        width: None,
+                        height: None,
+                        original_name: None,
+                        font_family_token: None,
+                    },
+                    bytes: uniq_bytes,
+                };
+                if tid % 2 == 0 {
+                    pool.put_asset(&shared).unwrap();
+                    pool.put_asset(&uniq).unwrap();
+                } else {
+                    pool.put_all(&[shared, uniq]).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_pool = GlobalAssetPool::open(&pool_dir).unwrap();
+        assert_eq!(final_pool.stats().unique_assets, 9);
+        assert_eq!(final_pool.stats().duplicate_hits, 7);
+        let ref_count: i64 = final_pool
+            .conn
+            .query_row(
+                "SELECT ref_count FROM assets WHERE sha256 = ?1",
+                params![shared_sha],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ref_count, 8);
     }
 }

@@ -10,12 +10,18 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use archive_schema::MultiHasher;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static HOT_CATALOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn hot_catalog_mutex() -> &'static Mutex<()> {
+    HOT_CATALOG_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Error)]
 pub enum CasError {
@@ -348,19 +354,38 @@ impl CasStore {
 
     /// Appends a promoted Hot Tier entry to `hot_catalog.jsonl`.
     pub fn record_hot_entry(&self, entry: &HotSwarmEntry) -> Result<(), CasError> {
+        let _guard = hot_catalog_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.root.join("hot_catalog.lock"))?;
+        lock_file.lock()?;
+        let mut line = serde_json::to_vec(entry)?;
+        line.push(b'\n');
         let catalog_path = self.root.join("hot_catalog.jsonl");
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
             .open(catalog_path)?;
-        serde_json::to_writer(&mut f, entry)?;
-        f.write_all(b"\n")?;
-        f.flush()?;
+        f.write_all(&line)?;
+        f.sync_data()?;
         Ok(())
     }
 
     /// Reads all persisted Hot Tier entries so a restarted node can resume seeding.
+    /// Malformed/truncated lines (e.g. from an interrupted power cut) are warned and skipped.
     pub fn list_hot_entries(&self) -> Result<Vec<HotSwarmEntry>, CasError> {
+        let _guard = hot_catalog_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let lock_path = self.root.join("hot_catalog.lock");
+        let _lock_file = if lock_path.exists() {
+            let f = File::open(&lock_path)?;
+            f.lock_shared()?;
+            Some(f)
+        } else {
+            None
+        };
         let catalog_path = self.root.join("hot_catalog.jsonl");
         if !catalog_path.is_file() {
             return Ok(Vec::new());
@@ -368,12 +393,21 @@ impl CasStore {
         let file = File::open(catalog_path)?;
         let reader = BufReader::new(file);
         let mut out = Vec::new();
-        for line in reader.lines() {
+        for (line_idx, line) in reader.lines().enumerate() {
             let line = line?;
             if line.trim().is_empty() {
                 continue;
             }
-            out.push(serde_json::from_str(&line)?);
+            match serde_json::from_str::<HotSwarmEntry>(&line) {
+                Ok(entry) => out.push(entry),
+                Err(err) => {
+                    tracing::warn!(
+                        line = line_idx + 1,
+                        error = %err,
+                        "skipping malformed line in hot_catalog.jsonl"
+                    );
+                }
+            }
         }
         Ok(out)
     }
@@ -429,6 +463,64 @@ mod tests {
             payload_path: stored.path,
         };
         cas.record_hot_entry(&entry).unwrap();
+        let loaded = cas.list_hot_entries().unwrap();
+        assert_eq!(loaded, vec![entry]);
+    }
+
+    #[test]
+    fn concurrent_record_hot_entry_has_no_torn_lines() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let r = root.clone();
+            handles.push(std::thread::spawn(move || {
+                let cas = CasStore::open(&r).unwrap();
+                for seq in 0..25usize {
+                    let sha = format!("{:032x}{:032x}", tid, seq);
+                    let entry = HotSwarmEntry {
+                        file_sha256: sha.clone(),
+                        file_md5: "0".repeat(32),
+                        bt2_merkle_root: sha.clone(),
+                        v2_infohash: sha,
+                        byte_len: (tid * 100 + seq) as u64,
+                        torrent_path: r.join("torrents").join("t.torrent"),
+                        payload_path: r.join("sha256").join("p"),
+                    };
+                    cas.record_hot_entry(&entry).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let cas = CasStore::open(&root).unwrap();
+        let loaded = cas.list_hot_entries().unwrap();
+        assert_eq!(loaded.len(), 200);
+    }
+
+    #[test]
+    fn list_hot_entries_skips_corrupt_trailing_line() {
+        let dir = tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).unwrap();
+        let sha = "b".repeat(64);
+        let entry = HotSwarmEntry {
+            file_sha256: sha.clone(),
+            file_md5: "0".repeat(32),
+            bt2_merkle_root: sha.clone(),
+            v2_infohash: sha,
+            byte_len: 42,
+            torrent_path: dir.path().join("t.torrent"),
+            payload_path: dir.path().join("p"),
+        };
+        cas.record_hot_entry(&entry).unwrap();
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("hot_catalog.jsonl"))
+            .unwrap();
+        f.write_all(b"{\"file_sha256\":\"abc").unwrap();
+        f.flush().unwrap();
+
         let loaded = cas.list_hot_entries().unwrap();
         assert_eq!(loaded, vec![entry]);
     }

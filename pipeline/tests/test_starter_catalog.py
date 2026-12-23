@@ -142,23 +142,27 @@ def test_existing_torrents_dir_and_magnets_csv_and_container_offsets(tmp_path: P
     cold_table = pa.table(
         {
             "torrent_name": ["legacy_pack_001"],
+            "torrent_file_index": pa.array([0], type=pa.uint32()),
             "v1_infohash": ["c" * 40],
+            "v2_infohash": ["f" * 64],
             "torrent_file_path": ["pack.tar"],
             "inner_path": ["books/relativity.pdf"],
-            "container_type": pa.array([1], type=pa.uint64()),
-            "piece_length": pa.array([262144], type=pa.uint64()),
+            "container_type": pa.array([1], type=pa.uint8()),
+            "piece_length": pa.array([262144], type=pa.uint32()),
             "torrent_total_length": pa.array([1048576], type=pa.uint64()),
-            "start_piece": pa.array([0], type=pa.uint64()),
-            "end_piece": pa.array([1], type=pa.uint64()),
+            "start_piece": pa.array([0], type=pa.uint32()),
+            "end_piece": pa.array([1], type=pa.uint32()),
             "piece_sha1_blob": pa.array([b"\x11" * 40], type=pa.binary()),
             "global_byte_offset": pa.array([512], type=pa.uint64()),
-            "intra_piece_offset": pa.array([512], type=pa.uint64()),
+            "intra_piece_offset": pa.array([512], type=pa.uint32()),
+            "container_byte_offset": pa.array([0], type=pa.uint64()),
             "byte_length": pa.array([4096], type=pa.uint64()),
             "uncompressed_length": pa.array([4096], type=pa.uint64()),
-            "compression_flag": pa.array([0], type=pa.uint64()),
-            "raw_compression_method": pa.array([0], type=pa.uint64()),
-            "crc32": pa.array([12345], type=pa.uint64()),
+            "compression_flag": pa.array([0], type=pa.uint8()),
+            "raw_compression_method": pa.array([0], type=pa.uint16()),
+            "crc32": pa.array([12345], type=pa.uint32()),
             "file_sha256": ["d" * 64],
+            "file_md5": ["1" * 32],
             "bt2_merkle_root": ["e" * 64],
         }
     )
@@ -167,6 +171,10 @@ def test_existing_torrents_dir_and_magnets_csv_and_container_offsets(tmp_path: P
     assert len(c_rows) == 1
     assert c_rows[0]["has_container_offset"] is True
     assert c_rows[0]["v1_infohash"] == "c" * 40
+    assert c_rows[0]["v2_infohash"] == "f" * 64
+    assert c_rows[0]["file_md5"] == "1" * 32
+    assert c_rows[0]["torrent_file_index"] == 0
+    assert c_rows[0]["container_byte_offset"] == 0
     assert c_rows[0]["piece_sha1_blob"] == b"\x11" * 40
 
     # 4. Full CLI run combining all sources -> canonical Parquet matching Rust index-compiler schema
@@ -201,6 +209,14 @@ def test_existing_torrents_dir_and_magnets_csv_and_container_offsets(tmp_path: P
     assert rc == 0
     written = pq.read_table(out_parquet)
     assert written.schema.names == CATALOG_ARROW_SCHEMA.names
+    assert written.schema.types == CATALOG_ARROW_SCHEMA.types
+    assert written.schema.field("container_type").type == pa.uint8()
+    assert written.schema.field("piece_length").type == pa.uint32()
+    assert written.schema.field("torrent_file_index").type == pa.uint32()
+    assert written.schema.field("container_byte_offset").type == pa.uint64()
+    assert written.schema.field("compression_flag").type == pa.uint8()
+    assert written.schema.field("raw_compression_method").type == pa.uint16()
+    assert written.schema.field("crc32").type == pa.uint32()
     assert written.num_rows == 4
     stats = json.loads(summary_json.read_text(encoding="utf-8"))
     assert stats["total_documents"] == 4

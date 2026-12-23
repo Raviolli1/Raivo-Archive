@@ -37,16 +37,43 @@
   let rpkPath = $state<string>('');
   let overview = $state<RpkPackOverview | null>(null);
   let filterText = $state<string>('');
+  let debouncedFilterText = $state<string>('');
+  let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  const RPK_PAGE_SIZE = 100;
+  let visibleBookCount = $state<number>(RPK_PAGE_SIZE);
   let loading = $state<boolean>(false);
   let busyKey = $state<string | null>(null);
   let installingCodec = $state<boolean>(false);
   let fetchingPinnedCodec = $state<boolean>(false);
   let error = $state<string | null>(null);
   let feedback = $state<string | null>(null);
+  let inspectSeq = 0;
+  let mounted = true;
+
+  $effect(() => {
+    const q = filterText;
+    if (filterDebounceTimer) clearTimeout(filterDebounceTimer);
+    if (!q.trim()) {
+      debouncedFilterText = q;
+      return;
+    }
+    filterDebounceTimer = setTimeout(() => {
+      debouncedFilterText = q;
+    }, 120);
+    return () => {
+      if (filterDebounceTimer) clearTimeout(filterDebounceTimer);
+    };
+  });
+
+  $effect(() => {
+    void debouncedFilterText;
+    void overview;
+    visibleBookCount = RPK_PAGE_SIZE;
+  });
 
   const filteredBooks = $derived.by(() => {
     if (!overview) return [];
-    const q = filterText.trim().toLowerCase();
+    const q = debouncedFilterText.trim().toLowerCase();
     if (!q) return overview.books;
     return overview.books.filter(
       (b) =>
@@ -56,6 +83,7 @@
         b.edition_id.toLowerCase().includes(q)
     );
   });
+  const visibleBooks = $derived(filteredBooks.slice(0, visibleBookCount));
 
   function stageLabel(stage: string): string {
     switch (stage) {
@@ -75,27 +103,35 @@
   async function runInspect(pathOverride?: string) {
     const target = (pathOverride ?? rpkPath).trim();
     if (!target) return;
+    const seq = ++inspectSeq;
     rpkPath = target;
     loading = true;
     error = null;
     feedback = null;
     try {
-      overview = await inspectRpkPack(target);
+      const next = await inspectRpkPack(target);
+      if (!mounted || seq !== inspectSeq) return;
+      overview = next;
     } catch (err) {
+      if (!mounted || seq !== inspectSeq) return;
       overview = null;
       error = err instanceof Error ? err.message : String(err);
     } finally {
-      loading = false;
+      if (mounted && seq === inspectSeq) {
+        loading = false;
+      }
     }
   }
 
   async function handlePickRpk() {
     try {
       const picked = await pickRpkFile();
+      if (!mounted) return;
       if (picked) {
         await runInspect(picked);
       }
     } catch (err) {
+      if (!mounted) return;
       error = err instanceof Error ? err.message : String(err);
     }
   }
@@ -103,59 +139,79 @@
   async function handleFetchPinnedCodec() {
     const sha = overview?.dict_sha256;
     if (!sha) return;
+    const seq = ++inspectSeq;
     fetchingPinnedCodec = true;
     error = null;
     feedback = null;
     try {
       const installed = await ensurePinnedCodec(sha);
+      if (!mounted || seq !== inspectSeq) return;
       feedback = `Fetched & verified ${installed.codec_id} (${installed.codec}, ${formatBytes(installed.byte_len)}).`;
-      if (rpkPath.trim()) {
-        overview = await inspectRpkPack(rpkPath.trim());
+      const target = rpkPath.trim();
+      if (target) {
+        const next = await inspectRpkPack(target);
+        if (!mounted || seq !== inspectSeq) return;
+        overview = next;
       }
     } catch (err) {
+      if (!mounted || seq !== inspectSeq) return;
       error = err instanceof Error ? err.message : String(err);
     } finally {
-      fetchingPinnedCodec = false;
+      if (mounted) fetchingPinnedCodec = false;
     }
   }
 
   async function handleInstallCodec() {
+    const seq = ++inspectSeq;
     installingCodec = true;
     error = null;
     feedback = null;
     try {
       const picked = await pickCodecFile();
-      if (!picked) return;
+      if (!mounted || !picked || seq !== inspectSeq) return;
       const installed = await installCodecArtifact(picked, overview?.dict_sha256 ?? null);
+      if (!mounted || seq !== inspectSeq) return;
       feedback = `Installed ${installed.codec_id} (${installed.codec}, ${formatBytes(installed.byte_len)}).`;
-      if (rpkPath.trim()) {
-        overview = await inspectRpkPack(rpkPath.trim());
+      const target = rpkPath.trim();
+      if (target) {
+        const next = await inspectRpkPack(target);
+        if (!mounted || seq !== inspectSeq) return;
+        overview = next;
       }
     } catch (err) {
+      if (!mounted || seq !== inspectSeq) return;
       error = err instanceof Error ? err.message : String(err);
     } finally {
-      installingCodec = false;
+      if (mounted) installingCodec = false;
     }
   }
 
   async function handleImportToShelf(entry: RpkBookSummary) {
     if (!overview) return;
+    const packPath = overview.path;
+    const seq = inspectSeq;
     busyKey = `import:${entry.edition_id}`;
     error = null;
     feedback = null;
     try {
-      const cached = await importRpkBook(overview.path, entry.edition_id);
-      feedback = `Saved "${cached.title}" (${formatBytes(cached.size_bytes)}) to your library & Wi-Fi Sync shelf.`;
+      const cached = await importRpkBook(packPath, entry.edition_id);
+      if (!mounted) return;
+      if (seq === inspectSeq) {
+        feedback = `Saved "${cached.title}" (${formatBytes(cached.size_bytes)}) to your library & Wi-Fi Sync shelf.`;
+      }
       onimported(cached);
     } catch (err) {
+      if (!mounted || seq !== inspectSeq) return;
       error = err instanceof Error ? err.message : String(err);
     } finally {
-      busyKey = null;
+      if (mounted && seq === inspectSeq) busyKey = null;
     }
   }
 
   async function handleExportBook(entry: RpkBookSummary, format: 'epub' | 'html') {
     if (!overview) return;
+    const packPath = overview.path;
+    const seq = inspectSeq;
     busyKey = `${format}:${entry.edition_id}`;
     error = null;
     feedback = null;
@@ -168,18 +224,20 @@
       let chosenPath: string | null = null;
       if (isTauriRuntime()) {
         chosenPath = await pickExportSavePath(safeStem, format);
-        if (chosenPath === null) return;
+        if (!mounted || chosenPath === null || seq !== inspectSeq) return;
       }
-      const res = await exportRpkBook(overview.path, entry.edition_id, format, chosenPath);
+      const res = await exportRpkBook(packPath, entry.edition_id, format, chosenPath);
+      if (!mounted || seq !== inspectSeq) return;
       feedback = t('modal.reader.exported_to', {
         format: res.format.toUpperCase(),
         size: formatBytes(res.byte_len),
         path: res.output_path,
       });
     } catch (err) {
+      if (!mounted || seq !== inspectSeq) return;
       error = err instanceof Error ? err.message : String(err);
     } finally {
-      busyKey = null;
+      if (mounted && seq === inspectSeq) busyKey = null;
     }
   }
 
@@ -207,6 +265,9 @@
   });
 
   onDestroy(() => {
+    mounted = false;
+    inspectSeq++;
+    if (filterDebounceTimer) clearTimeout(filterDebounceTimer);
     window.removeEventListener('keydown', handleKeydown);
   });
 </script>
@@ -341,7 +402,7 @@
         {#if filteredBooks.length === 0}
           <p class="panel-sub" style="text-align: center; padding: 18px 0;">{t('rpk.empty_filter')}</p>
         {:else}
-          {#each filteredBooks as entry (entry.edition_id)}
+          {#each visibleBooks as entry (`${entry.index}:${entry.edition_id}`)}
             <article class="book-row">
               <div class="book-info">
                 <h3 class="book-title" style="font-size: 0.98rem;">{entry.title}</h3>
@@ -397,6 +458,20 @@
               </div>
             </article>
           {/each}
+          {#if filteredBooks.length > visibleBooks.length}
+            <div class="action-row" style="justify-content: center; padding: 12px 0;">
+              <span class="mono" style="font-size: 0.82rem; opacity: 0.75;">
+                {visibleBooks.length} / {filteredBooks.length}
+              </span>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onclick={() => (visibleBookCount += RPK_PAGE_SIZE)}
+              >
+                +{Math.min(RPK_PAGE_SIZE, filteredBooks.length - visibleBooks.length)}
+              </button>
+            </div>
+          {/if}
         {/if}
       </div>
     {/if}

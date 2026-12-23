@@ -83,28 +83,133 @@ pub fn stylesheet_for_preset(preset: StylePreset, overrides: &[StyleOverride]) -
 
     let mut css = format!("{base}\n{common}\n");
     for ov in overrides {
-        let sel_low = ov.selector.to_ascii_lowercase();
-        let prop_low = ov.property.to_ascii_lowercase();
-        let val_low = ov.value.to_ascii_lowercase();
-        let has_unsafe = |s: &str, low: &str| {
-            s.contains(['{', '}', '<', '>', ';', '\\', '"', '\''])
-                || low.contains("/*")
-                || low.contains("*/")
-                || low.contains("url(")
-                || low.contains("@import")
-                || low.contains("expression(")
-                || low.contains("javascript:")
-                || low.contains("behavior")
-                || low.contains("-moz-binding")
-        };
-        if !has_unsafe(&ov.selector, &sel_low)
-            && !has_unsafe(&ov.property, &prop_low)
-            && !has_unsafe(&ov.value, &val_low)
-        {
-            css.push_str(&format!("{}{{{}:{};}}\n", ov.selector, ov.property, ov.value));
+        let sel = ov.selector.trim();
+        let prop = ov.property.trim().to_ascii_lowercase();
+        let val = ov.value.trim();
+        if is_safe_css_selector(sel) && is_safe_css_property(&prop) && is_safe_css_value(val) {
+            css.push_str(&format!("{sel}{{{prop}:{val};}}\n"));
         }
     }
     css
+}
+
+fn is_safe_css_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "blockquote"
+            | "pre"
+            | "code"
+            | "em"
+            | "strong"
+            | "ul"
+            | "ol"
+            | "li"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tr"
+            | "th"
+            | "td"
+            | "figure"
+            | "figcaption"
+            | "hr"
+            | "sup"
+            | "sub"
+            | "small"
+            | "a"
+            | "span"
+            | "div"
+    )
+}
+
+fn is_safe_rbook_class(cls: &str) -> bool {
+    let Some(rest) = cls.strip_prefix(".rbook-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_safe_css_selector(sel: &str) -> bool {
+    if sel.is_empty() || sel.len() > 64 {
+        return false;
+    }
+    if sel.starts_with('.') {
+        return is_safe_rbook_class(sel);
+    }
+    if let Some((tag, rest)) = sel.split_once('.') {
+        let cls = format!(".{rest}");
+        return is_safe_css_tag(tag) && is_safe_rbook_class(&cls);
+    }
+    is_safe_css_tag(sel)
+}
+
+fn is_safe_css_property(prop: &str) -> bool {
+    matches!(
+        prop,
+        "font-size"
+            | "font-style"
+            | "font-weight"
+            | "font-variant"
+            | "line-height"
+            | "text-align"
+            | "text-indent"
+            | "text-decoration"
+            | "text-transform"
+            | "letter-spacing"
+            | "word-spacing"
+            | "hyphens"
+            | "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "color"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "border-width"
+            | "border-style"
+            | "white-space"
+            | "widows"
+            | "orphans"
+            | "page-break-inside"
+            | "break-inside"
+    )
+}
+
+fn is_safe_css_value(val: &str) -> bool {
+    if val.is_empty() || val.len() > 128 {
+        return false;
+    }
+    if !val.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b' ' | b'.' | b',' | b'#' | b'%' | b'+' | b'-')
+    }) {
+        return false;
+    }
+    let low = val.to_ascii_lowercase();
+    for forbidden in ["url", "http", "data", "javascript", "expression", "import", "var"] {
+        if low.contains(forbidden) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Escapes special HTML/XML characters (`&`, `<`, `>`, `"`, `'`).
@@ -219,5 +324,105 @@ pub(crate) fn extension_for_mime(mime: &str) -> &'static str {
         "font/otf" => "otf",
         "font/ttf" => "ttf",
         _ => "bin",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stylesheet_for_preset;
+    use crate::model::{StyleOverride, StylePreset};
+
+    #[test]
+    fn style_overrides_enforce_strict_selector_property_and_value_allowlists() {
+        let overrides = vec![
+            // Legitimate rules
+            StyleOverride {
+                selector: "p".into(),
+                property: "line-height".into(),
+                value: "1.5".into(),
+            },
+            StyleOverride {
+                selector: ".rbook-epigraph".into(),
+                property: "font-style".into(),
+                value: "italic".into(),
+            },
+            StyleOverride {
+                selector: "table.rbook-grid".into(),
+                property: "margin-left".into(),
+                value: "2em".into(),
+            },
+            // Blocked attacks
+            StyleOverride {
+                selector: "@font-face".into(),
+                property: "font-family".into(),
+                value: "evil".into(),
+            },
+            StyleOverride {
+                selector: "body".into(),
+                property: "color".into(),
+                value: "red".into(),
+            },
+            StyleOverride {
+                selector: "*".into(),
+                property: "color".into(),
+                value: "red".into(),
+            },
+            StyleOverride {
+                selector: "#app".into(),
+                property: "color".into(),
+                value: "red".into(),
+            },
+            StyleOverride {
+                selector: "p".into(),
+                property: "position".into(),
+                value: "fixed".into(),
+            },
+            StyleOverride {
+                selector: "p".into(),
+                property: "background-image".into(),
+                value: "image(evil.png)".into(),
+            },
+            StyleOverride {
+                selector: "p".into(),
+                property: "color".into(),
+                value: "url (https://evil.example)".into(),
+            },
+            StyleOverride {
+                selector: "p".into(),
+                property: "color".into(),
+                value: "var(--secret)".into(),
+            },
+            StyleOverride {
+                selector: "p".into(),
+                property: "color".into(),
+                value: "src(evil)".into(),
+            },
+            StyleOverride {
+                selector: "p:hover".into(),
+                property: "color".into(),
+                value: "red".into(),
+            },
+            StyleOverride {
+                selector: "p, body".into(),
+                property: "color".into(),
+                value: "red".into(),
+            },
+        ];
+
+        let css = stylesheet_for_preset(StylePreset::TradeNovel, &overrides);
+        assert!(css.contains("p{line-height:1.5;}"), "{css}");
+        assert!(css.contains(".rbook-epigraph{font-style:italic;}"), "{css}");
+        assert!(css.contains("table.rbook-grid{margin-left:2em;}"), "{css}");
+        assert!(!css.contains("@font-face"), "{css}");
+        assert!(!css.contains("body{color:red"), "{css}");
+        assert!(!css.contains("*{color:red"), "{css}");
+        assert!(!css.contains("#app"), "{css}");
+        assert!(!css.contains("position:fixed"), "{css}");
+        assert!(!css.contains("background-image"), "{css}");
+        assert!(!css.contains("url ("), "{css}");
+        assert!(!css.contains("var(--secret)"), "{css}");
+        assert!(!css.contains("src("), "{css}");
+        assert!(!css.contains("p:hover"), "{css}");
+        assert!(!css.contains("p, body"), "{css}");
     }
 }

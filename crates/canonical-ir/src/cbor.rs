@@ -2593,9 +2593,13 @@ pub fn decode_rbook(bytes: &[u8]) -> Result<CanonicalBook, CanonicalError> {
         });
     }
     let book = decode_canonical_book_cbor(payload)?;
-    if !book.edition_id.is_empty() {
-        book.verify_edition_id()?;
+    if book.schema_version != schema_ver {
+        return Err(CanonicalError::InvalidFrame(format!(
+            "inner .rbook schema_version {} does not match header version {schema_ver}",
+            book.schema_version
+        )));
     }
+    book.verify_edition_id()?;
     Ok(book)
 }
 
@@ -2993,5 +2997,39 @@ mod tests {
         write_blocks(&mut fbuf, &[], 1).unwrap();
         let mut fpos = 0;
         assert!(read_footnotes(&fbuf, &mut fpos, 0).is_err());
+    }
+
+    #[test]
+    fn decode_rbook_rejects_empty_edition_id_and_mismatched_inner_schema_version() {
+        let build_raw_frame = |book: &CanonicalBook| {
+            let mut frame = Vec::with_capacity(RBOOK_HEADER_LEN + 256);
+            frame.extend_from_slice(RBOOK_MAGIC);
+            frame.extend_from_slice(&RBOOK_SCHEMA_VERSION.to_le_bytes());
+            frame.extend_from_slice(&[0u8; 32]);
+            encode_canonical_book_cbor_into(book, true, &mut frame).unwrap();
+            let digest: [u8; 32] = Sha256::digest(&frame[RBOOK_HEADER_LEN..]).into();
+            frame[8..40].copy_from_slice(&digest);
+            frame
+        };
+
+        let mut empty_id_book = rich_sample_book();
+        empty_id_book.edition_id = String::new();
+        let empty_frame = build_raw_frame(&empty_id_book);
+        let empty_err = decode_rbook(&empty_frame).unwrap_err().to_string();
+        assert!(empty_err.contains("edition_id"), "unexpected err: {empty_err}");
+
+        let mut bad_ver_book = rich_sample_book();
+        bad_ver_book.schema_version = 99;
+        bad_ver_book.edition_id.clear();
+        let mut digest_buf = Vec::new();
+        encode_canonical_book_cbor_into(&bad_ver_book, false, &mut digest_buf).unwrap();
+        bad_ver_book.edition_id = hex::encode(Sha256::digest(&digest_buf));
+        let bad_ver_frame = build_raw_frame(&bad_ver_book);
+        let ver_err = decode_rbook(&bad_ver_frame).unwrap_err().to_string();
+        assert!(
+            ver_err.contains("schema_version"),
+            "unexpected err: {ver_err}"
+        );
+        assert!(bad_ver_book.verify_edition_id().is_err());
     }
 }

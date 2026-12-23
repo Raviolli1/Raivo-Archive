@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatBytes, governanceLabel, shortHash, sourceTierLabel } from './format';
+import { formatBytes, formatRate, governanceLabel, shortHash, sourceTierLabel } from './format';
 import {
   addNostrRelay,
   addOpdsCatalog,
@@ -50,6 +50,12 @@ import {
 describe('format utilities', () => {
   it('formats byte sizes cleanly', () => {
     expect(formatBytes(0)).toBe('0 B');
+    expect(formatBytes(0.5)).toBe('0.5 B');
+    expect(formatBytes(0.1)).toBe('0.1 B');
+    expect(formatBytes(-5)).toBe('0 B');
+    expect(formatBytes(Number.NaN)).toBe('0 B');
+    expect(formatBytes(Number.POSITIVE_INFINITY)).toBe('0 B');
+    expect(formatRate(0.5)).toBe('0.5 B/s');
     expect(formatBytes(1024)).toBe('1.0 KiB');
     expect(formatBytes(10 * 1024 * 1024 * 1024)).toBe('10 GiB');
   });

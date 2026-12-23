@@ -133,7 +133,7 @@
       {/if}
 
       <div class="book-list" style="max-height: 320px; overflow-y: auto; margin-bottom: 16px;">
-        {#each preview.pack.curators as cur, idx (cur.alias + idx)}
+        {#each preview.pack.curators as cur, idx (`${idx}:${cur.alias}`)}
           <label class="book-row" style="cursor: pointer; align-items: flex-start; gap: 12px;">
             <input
               type="checkbox"

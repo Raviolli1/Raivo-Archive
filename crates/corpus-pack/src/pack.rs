@@ -1489,6 +1489,23 @@ impl<R: Read + Seek> RpkReader<R> {
                 actual: format!("{actual_crc:#010x}"),
             });
         }
+        if rbk_bytes.len() as u64 != entry.rbk_byte_len {
+            return Err(CorpusPackError::IntegrityMismatch {
+                expected: format!("{} bytes", entry.rbk_byte_len),
+                actual: format!("{} bytes", rbk_bytes.len()),
+            });
+        }
+        let expected_sha = entry.rbk_sha256.trim().to_ascii_lowercase();
+        let actual_sha = hex::encode(Sha256::digest(&rbk_bytes));
+        if expected_sha.len() != 64
+            || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || actual_sha != expected_sha
+        {
+            return Err(CorpusPackError::IntegrityMismatch {
+                expected: expected_sha,
+                actual: actual_sha,
+            });
+        }
         Ok(rbk_bytes)
     }
 

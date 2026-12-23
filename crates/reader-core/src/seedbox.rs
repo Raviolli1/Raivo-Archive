@@ -1084,6 +1084,7 @@ fn qbittorrent_probe_version_with_session(
                 "qBittorrent WebUI returned HTTP 401 Unauthorized at /api/v2/app/version{detail}: verify credentials and WebUI URL."
             )));
         }
+        session.proxy_auth.note_auth_succeeded();
         if code == 403 {
             let body = read_response_text_capped(resp, MAX_SEEDBOX_TEXT_BYTES).unwrap_or_default();
             let detail = concise_error_snippet(&body)
@@ -1236,6 +1237,7 @@ fn qbittorrent_login(
                 "qBittorrent authentication failed (HTTP 401{detail}): check your qBittorrent WebUI username, password, and WebUI URL (some seedboxes use a subpath like /qbittorrent, or a separate password from your seedbox panel)."
             )));
         }
+        session.proxy_auth.note_auth_succeeded();
 
         if code == 403 {
             let text = read_response_text_capped(resp, MAX_SEEDBOX_TEXT_BYTES).unwrap_or_default();
@@ -1355,6 +1357,9 @@ fn qbittorrent_fetch_status_with_session(
         } else if let Some(err) = format_proxy_auth_error(outcome) {
             return Err(err);
         }
+    }
+    if list_resp.status().as_u16() != 401 {
+        session.proxy_auth.note_auth_succeeded();
     }
     if !list_resp.status().is_success() {
         return Err(ReaderCoreError::InvalidRequest(format!(
@@ -1600,6 +1605,9 @@ fn qbittorrent_add_one(
             return Err(err);
         }
     }
+    if resp.status().as_u16() != 401 {
+        session.proxy_auth.note_auth_succeeded();
+    }
     let status = resp.status();
     let text = read_response_text_capped(resp, MAX_SEEDBOX_TEXT_BYTES).unwrap_or_default();
     if !status.is_success() || text.trim().eq_ignore_ascii_case("fails.") {
@@ -1729,6 +1737,7 @@ fn transmission_rpc_call(
                     .into(),
             ));
         }
+        session.proxy_auth.note_auth_succeeded();
         if status == 403 {
             return Err(ReaderCoreError::InvalidRequest(
                 "Transmission RPC authentication failed (HTTP 403): check username, password, or RPC whitelist."

@@ -539,6 +539,7 @@ impl FederatedCatalogSearcher {
 
         struct MergedEntry {
             best_score: f64,
+            primary_score: f64,
             primary_curator: String,
             primary_shard_id: String,
             primary_trust_priority: u32,
@@ -590,17 +591,23 @@ impl FederatedCatalogSearcher {
                         if !entry.sources.iter().any(|s| s == &mirror) {
                             entry.sources.push(mirror);
                         }
-                        if hit.score > entry.best_score {
+                        if tantivy_p2p_vfs::schema::cmp_f64_desc(hit.score, entry.best_score)
+                            == std::cmp::Ordering::Less
+                        {
                             entry.best_score = hit.score;
                         }
                         // Higher trust priority (e.g. Community Metadata Errata) supplies the
                         // winning metadata fields while preserving identical content hash & enriching transports!
+                        let hit_beats_primary =
+                            tantivy_p2p_vfs::schema::cmp_f64_desc(hit.score, entry.primary_score)
+                                == std::cmp::Ordering::Less;
                         let take_metadata = curator.trust_priority > entry.primary_trust_priority
                             || (curator.trust_priority == entry.primary_trust_priority
-                                && hit.score > entry.best_score);
+                                && hit_beats_primary);
                         if take_metadata {
                             let prev_doc = std::mem::replace(&mut entry.doc, hit.doc);
                             enrich_doc_transports(&mut entry.doc, &prev_doc);
+                            entry.primary_score = hit.score;
                             entry.primary_curator = curator.alias.clone();
                             entry.primary_shard_id = hit.shard_id;
                             entry.primary_trust_priority = curator.trust_priority;
@@ -613,6 +620,7 @@ impl FederatedCatalogSearcher {
                             dedup_key,
                             MergedEntry {
                                 best_score: hit.score,
+                                primary_score: hit.score,
                                 primary_curator: curator.alias.clone(),
                                 primary_shard_id: hit.shard_id,
                                 primary_trust_priority: curator.trust_priority,
@@ -649,10 +657,7 @@ impl FederatedCatalogSearcher {
             .collect();
 
         hits.sort_by(|a, b| match query.sort_by {
-            SearchSort::Relevance => b
-                .score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            SearchSort::Relevance => tantivy_p2p_vfs::schema::cmp_f64_desc(a.score, b.score)
                 .then_with(|| b.curators_vouching.len().cmp(&a.curators_vouching.len()))
                 .then_with(|| b.primary_trust_priority.cmp(&a.primary_trust_priority))
                 .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id)),
@@ -1299,5 +1304,41 @@ mod tests {
         assert_eq!(after.last_seen_sequence, 42);
         assert_eq!(after.latest_manifest, Some(m42));
         assert_eq!(after.pending_key_rotation, Some(rot));
+    }
+
+    #[test]
+    fn federated_search_breaks_equal_trust_ties_by_score() {
+        let dir = tempdir().unwrap();
+        let sha = "77".repeat(32);
+
+        let mut fed = FederatedCatalogSearcher::new();
+        for (alias, title, demand) in [
+            ("CuratorLow", "Low Score Title", 0.0),
+            ("CuratorHigh", "High Score Title", 5000.0),
+        ] {
+            let shard_dir = dir.path().join(alias);
+            compile_tantivy_shard(
+                &[sample_doc("wc-tie", title, "Author", &sha, demand)],
+                &shard_dir,
+                &ShardCompileOptions {
+                    shard_id: alias.into(),
+                    build_torrent: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            fed.add_curator(alias, 50, open_local_shard(&shard_dir));
+        }
+        let q = SearchQuery {
+            text: "Score Title".into(),
+            limit: 10,
+            ..Default::default()
+        };
+        let resp = fed.search(&q).unwrap();
+        assert_eq!(resp.hits.len(), 1);
+        let hit = &resp.hits[0];
+        assert_eq!(hit.primary_curator, "CuratorHigh");
+        assert_eq!(hit.doc.title, "High Score Title");
+        assert_eq!(hit.curators_vouching.len(), 2);
     }
 }

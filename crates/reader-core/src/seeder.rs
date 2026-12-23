@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use archive_schema::Bep52Hasher;
@@ -14,6 +16,8 @@ use libtorrent_bridge::{create_torrent, LibtorrentSession};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
+
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::error::ReaderCoreError;
 
@@ -459,6 +463,302 @@ impl RollingCacheManager {
             }
         }
     }
+}
+
+/// Pre-hashed, atomically written book payload & optional BEP 52 `.torrent` prepared without
+/// holding the `RollingCacheManager` mutex.
+pub(crate) struct PreparedBookStorage {
+    pub(crate) cache_dir: PathBuf,
+    pub(crate) file_sha256: String,
+    pub(crate) bt2_merkle_root: Option<String>,
+    pub(crate) ext: String,
+    pub(crate) size_bytes: u64,
+    pub(crate) book_dir: PathBuf,
+    pub(crate) file_path: PathBuf,
+    pub(crate) v2_infohash: Option<String>,
+    pub(crate) v2_torrent_path: Option<PathBuf>,
+    pub(crate) torrent_bytes: Option<Vec<u8>>,
+}
+
+fn write_unique_temp_and_rename(
+    dir: &Path,
+    stem: &str,
+    target: &Path,
+    bytes: &[u8],
+    chmod_644: bool,
+) -> Result<(), ReaderCoreError> {
+    fs::create_dir_all(dir)?;
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{stem}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> Result<(), ReaderCoreError> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if chmod_644 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
+        }
+    }
+    if fs::symlink_metadata(target)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(target);
+    }
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Computes SHA-256 + BEP 52 Merkle root, writes `{sha256}.{ext}` atomically with a unique temp
+/// filename, builds a standalone BEP 52 `.torrent`, and writes it atomically — all without holding
+/// the `RollingCacheManager` lock.
+pub(crate) fn prepare_book_storage(
+    cache_dir: &Path,
+    torrents_dir: &Path,
+    bytes: &[u8],
+    format: &str,
+    title: &str,
+    web_seeds: Vec<String>,
+    precomputed_sha256: Option<&str>,
+) -> Result<PreparedBookStorage, ReaderCoreError> {
+    let file_sha256 = match precomputed_sha256 {
+        Some(pre) if pre.len() == 64 && pre.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            pre.to_ascii_lowercase()
+        }
+        _ => {
+            let mut sha = Sha256::new();
+            sha.update(bytes);
+            hex::encode(sha.finalize())
+        }
+    };
+
+    let mut bep52 = Bep52Hasher::new();
+    bep52.update(bytes);
+    let bt2_merkle_root = bep52.finalize().map(hex::encode);
+
+    // Strictly allowlist cached book extensions so untrusted catalog metadata can never
+    // write executable/script files (e.g. `.exe`, `.bat`, `.command`, `.scpt`, `.sh`) or
+    // traverse outside `book_dir`. Unrecognized formats are quarantined as inert `.bin`.
+    let ext = crate::formats::sanitize_cached_book_extension(format).to_owned();
+
+    let book_dir = cache_dir.join(&file_sha256[..2]).join(&file_sha256);
+    fs::create_dir_all(&book_dir)?;
+    let file_path = book_dir.join(format!("{file_sha256}.{ext}"));
+    if file_path.parent() != Some(book_dir.as_path()) {
+        return Err(ReaderCoreError::InvalidRequest(
+            "refusing to write cached book outside content-addressed directory".into(),
+        ));
+    }
+    write_unique_temp_and_rename(
+        &book_dir,
+        &format!("{file_sha256}.{ext}"),
+        &file_path,
+        bytes,
+        true,
+    )?;
+
+    let mut v2_infohash = None;
+    let mut v2_torrent_path = None;
+    let mut torrent_bytes = None;
+    if !bytes.is_empty() {
+        let piece_size = choose_piece_size(bytes.len() as u64);
+        match create_torrent(&file_path, piece_size, true, web_seeds, title) {
+            Ok(created) => {
+                let tp = torrents_dir.join(format!("{file_sha256}.torrent"));
+                write_unique_temp_and_rename(
+                    torrents_dir,
+                    &format!("{file_sha256}.torrent"),
+                    &tp,
+                    &created.torrent_bytes,
+                    false,
+                )?;
+                v2_infohash = Some(created.v2_infohash);
+                v2_torrent_path = Some(tp);
+                torrent_bytes = Some(created.torrent_bytes);
+            }
+            Err(err) => {
+                warn!(%err, "failed to create BitTorrent v2 promotion torrent");
+            }
+        }
+    }
+
+    Ok(PreparedBookStorage {
+        cache_dir: cache_dir.to_path_buf(),
+        file_sha256,
+        bt2_merkle_root,
+        ext,
+        size_bytes: bytes.len() as u64,
+        book_dir,
+        file_path,
+        v2_infohash,
+        v2_torrent_path,
+        torrent_bytes,
+    })
+}
+
+impl RollingCacheManager {
+    pub(crate) fn storage_dirs(&self) -> (PathBuf, PathBuf) {
+        (self.cache_dir.clone(), self.torrents_dir.clone())
+    }
+
+    /// Commits a previously prepared book under the cache lock, relocating the file if
+    /// `books_storage_dir` changed concurrently while `prepare_book_storage` ran unlocked.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_prepared_book(
+        &mut self,
+        mut prepared: PreparedBookStorage,
+        work_cluster_id: Option<String>,
+        title: String,
+        author: Option<String>,
+        language: Option<String>,
+        year: Option<i64>,
+        source_tier: String,
+        session: &LibtorrentSession,
+        opts: StorePromoteOptions,
+    ) -> Result<(CachedBookEntry, Vec<String>), ReaderCoreError> {
+        if self.cache_dir != prepared.cache_dir {
+            let new_book_dir = self
+                .cache_dir
+                .join(&prepared.file_sha256[..2])
+                .join(&prepared.file_sha256);
+            fs::create_dir_all(&new_book_dir)?;
+            let new_file_path = new_book_dir.join(format!("{}.{}", prepared.file_sha256, prepared.ext));
+            if new_file_path != prepared.file_path {
+                if fs::rename(&prepared.file_path, &new_file_path).is_err() {
+                    let data = fs::read(&prepared.file_path)?;
+                    write_unique_temp_and_rename(
+                        &new_book_dir,
+                        &format!("{}.{}", prepared.file_sha256, prepared.ext),
+                        &new_file_path,
+                        &data,
+                        true,
+                    )?;
+                    let _ = fs::remove_file(&prepared.file_path);
+                }
+                prepared.book_dir = new_book_dir;
+                prepared.file_path = new_file_path;
+            }
+        }
+
+        let mut seeding_active = false;
+        if let Some(ref tb) = prepared.torrent_bytes {
+            if self.seeding_enabled {
+                if let Some(prev_hid) = self.seed_handles.remove(&prepared.file_sha256) {
+                    let _ = session.remove_torrent(prev_hid, false);
+                }
+                if let Ok(hid) =
+                    session.add_torrent_bytes(tb, &prepared.book_dir, true, false, false)
+                {
+                    self.seed_handles.insert(prepared.file_sha256.clone(), hid);
+                    seeding_active = true;
+                }
+            }
+        }
+
+        let now = now_unix_secs();
+        let prev = self.books.get(&prepared.file_sha256);
+        let pending = if prev.is_none() {
+            self.pending_metadata.remove(&prepared.file_sha256)
+        } else {
+            None
+        };
+        let (
+            prev_pinned,
+            reading_status,
+            shelves,
+            tags,
+            series_name,
+            series_index,
+            isbn13,
+            doi,
+            metadata_updated_at,
+        ) = if let Some(b) = prev {
+            (
+                b.pinned_by_user,
+                b.reading_status,
+                b.shelves.clone(),
+                b.tags.clone(),
+                b.series_name.clone(),
+                b.series_index,
+                b.isbn13.clone(),
+                b.doi.clone(),
+                b.metadata_updated_at,
+            )
+        } else if let Some(p) = pending {
+            (
+                p.pinned_by_user || opts.pin_by_default,
+                p.reading_status,
+                normalize_label_list(p.shelves),
+                normalize_label_list(p.tags),
+                p.series_name,
+                p.series_index,
+                p.isbn13,
+                p.doi,
+                p.updated_at,
+            )
+        } else {
+            (
+                opts.pin_by_default,
+                ReadingStatus::Unread,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                0,
+            )
+        };
+        let file_sha256 = prepared.file_sha256;
+        let entry = CachedBookEntry {
+            file_sha256: file_sha256.clone(),
+            work_cluster_id,
+            title,
+            author,
+            format: prepared.ext,
+            language,
+            year,
+            size_bytes: prepared.size_bytes,
+            bt2_merkle_root: prepared.bt2_merkle_root,
+            v2_infohash: prepared.v2_infohash,
+            v2_torrent_path: prepared.v2_torrent_path,
+            file_path: prepared.file_path,
+            acquired_at: now,
+            last_accessed_at: now,
+            pinned_by_user: prev_pinned,
+            seeding_active,
+            bytes_uploaded: 0,
+            source_tier,
+            reading_status,
+            shelves,
+            tags,
+            series_name,
+            series_index,
+            isbn13,
+            doi,
+            metadata_updated_at,
+        };
+        self.books.insert(file_sha256, entry.clone());
+
+        if opts.defer_persist {
+            Ok((entry, Vec::new()))
+        } else {
+            let evicted = self.enforce_rolling_budget(session)?;
+            self.save_index()?;
+            Ok((entry, evicted))
+        }
+    }
 
     /// Stores verified book bytes in the rolling cache, builds a standalone `BEP 52` BitTorrent v2
     /// `.torrent`, starts background seeding (if enabled), and evicts oldest unpinned books if over budget.
@@ -511,172 +811,26 @@ impl RollingCacheManager {
         session: &LibtorrentSession,
         opts: StorePromoteOptions,
     ) -> Result<(CachedBookEntry, Vec<String>), ReaderCoreError> {
-        let file_sha256 = match opts.precomputed_sha256 {
-            Some(ref pre)
-                if pre.len() == 64 && pre.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                pre.to_ascii_lowercase()
-            }
-            _ => {
-                let mut sha = Sha256::new();
-                sha.update(bytes);
-                hex::encode(sha.finalize())
-            }
-        };
-
-        let mut bep52 = Bep52Hasher::new();
-        bep52.update(bytes);
-        let bt2_merkle_root = bep52.finalize().map(hex::encode);
-
-        // Strictly allowlist cached book extensions so untrusted catalog metadata can never
-        // write executable/script files (e.g. `.exe`, `.bat`, `.command`, `.scpt`, `.sh`) or
-        // traverse outside `book_dir`. Unrecognized formats are quarantined as inert `.bin`.
-        let ext = crate::formats::sanitize_cached_book_extension(&format).to_owned();
-
-        let book_dir = self.cache_dir.join(&file_sha256[..2]).join(&file_sha256);
-        fs::create_dir_all(&book_dir)?;
-        let file_path = book_dir.join(format!("{file_sha256}.{ext}"));
-        if file_path.parent() != Some(book_dir.as_path()) {
-            return Err(ReaderCoreError::InvalidRequest(
-                "refusing to write cached book outside content-addressed directory".into(),
-            ));
-        }
-        let tmp_path = book_dir.join(format!("{file_sha256}.{ext}.tmp"));
-        fs::write(&tmp_path, bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
-        }
-        if fs::symlink_metadata(&file_path)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            let _ = fs::remove_file(&file_path);
-        }
-        fs::rename(&tmp_path, &file_path)?;
-
-        // Promote to standalone BitTorrent v2 (BEP 52) torrent for Hot-tier background seeding
-        let mut v2_infohash = None;
-        let mut v2_torrent_path = None;
-        let mut seeding_active = false;
-        if !bytes.is_empty() {
-            let piece_size = choose_piece_size(bytes.len() as u64);
-            match create_torrent(&file_path, piece_size, true, web_seeds, &title) {
-                Ok(created) => {
-                    let tp = self.torrents_dir.join(format!("{file_sha256}.torrent"));
-                    fs::write(&tp, &created.torrent_bytes)?;
-                    v2_infohash = Some(created.v2_infohash);
-                    v2_torrent_path = Some(tp);
-                    if self.seeding_enabled {
-                        if let Some(prev_hid) = self.seed_handles.remove(&file_sha256) {
-                            let _ = session.remove_torrent(prev_hid, false);
-                        }
-                        if let Ok(hid) =
-                            session.add_torrent_bytes(&created.torrent_bytes, &book_dir, true, false, false)
-                        {
-                            self.seed_handles.insert(file_sha256.clone(), hid);
-                            seeding_active = true;
-                        }
-                    }
-                }
-                Err(err) => {
-                    warn!(%err, "failed to create BitTorrent v2 promotion torrent");
-                }
-            }
-        }
-
-        let now = now_unix_secs();
-        let prev = self.books.get(&file_sha256);
-        let pending = if prev.is_none() {
-            self.pending_metadata.remove(&file_sha256)
-        } else {
-            None
-        };
-        let (
-            prev_pinned,
-            reading_status,
-            shelves,
-            tags,
-            series_name,
-            series_index,
-            isbn13,
-            doi,
-            metadata_updated_at,
-        ) = if let Some(b) = prev {
-            (
-                b.pinned_by_user,
-                b.reading_status,
-                b.shelves.clone(),
-                b.tags.clone(),
-                b.series_name.clone(),
-                b.series_index,
-                b.isbn13.clone(),
-                b.doi.clone(),
-                b.metadata_updated_at,
-            )
-        } else if let Some(p) = pending {
-            (
-                p.pinned_by_user || opts.pin_by_default,
-                p.reading_status,
-                normalize_label_list(p.shelves),
-                normalize_label_list(p.tags),
-                p.series_name,
-                p.series_index,
-                p.isbn13,
-                p.doi,
-                p.updated_at,
-            )
-        } else {
-            (
-                opts.pin_by_default,
-                ReadingStatus::Unread,
-                Vec::new(),
-                Vec::new(),
-                None,
-                None,
-                None,
-                None,
-                0,
-            )
-        };
-        let entry = CachedBookEntry {
-            file_sha256: file_sha256.clone(),
+        let prepared = prepare_book_storage(
+            &self.cache_dir,
+            &self.torrents_dir,
+            bytes,
+            &format,
+            &title,
+            web_seeds,
+            opts.precomputed_sha256.as_deref(),
+        )?;
+        self.commit_prepared_book(
+            prepared,
             work_cluster_id,
             title,
             author,
-            format: ext,
             language,
             year,
-            size_bytes: bytes.len() as u64,
-            bt2_merkle_root,
-            v2_infohash,
-            v2_torrent_path,
-            file_path,
-            acquired_at: now,
-            last_accessed_at: now,
-            pinned_by_user: prev_pinned,
-            seeding_active,
-            bytes_uploaded: 0,
             source_tier,
-            reading_status,
-            shelves,
-            tags,
-            series_name,
-            series_index,
-            isbn13,
-            doi,
-            metadata_updated_at,
-        };
-        self.books.insert(file_sha256.clone(), entry.clone());
-
-        if opts.defer_persist {
-            Ok((entry, Vec::new()))
-        } else {
-            let evicted = self.enforce_rolling_budget(session)?;
-            self.save_index()?;
-            Ok((entry, evicted))
-        }
+            session,
+            opts,
+        )
     }
 
     pub(crate) fn flush_index(&self) -> Result<(), ReaderCoreError> {
@@ -1703,5 +1857,52 @@ mod tests {
             &healed.format
         )
         .is_err());
+    }
+
+    #[test]
+    fn concurrent_prepare_book_storage_and_relocate_on_commit_succeed() {
+        let tmp = tempdir().unwrap();
+        let cache_a = tmp.path().join("cache_a");
+        let torrents_a = tmp.path().join("torrents_a");
+        let payload = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n".repeat(40);
+
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let c = cache_a.clone();
+            let t = torrents_a.clone();
+            let p = payload.clone();
+            handles.push(std::thread::spawn(move || {
+                prepare_book_storage(&c, &t, &p, "pdf", "Concurrent Book", vec![], None).unwrap()
+            }));
+        }
+        let mut prepared_list: Vec<PreparedBookStorage> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let first_sha = prepared_list[0].file_sha256.clone();
+        assert!(prepared_list.iter().all(|p| p.file_sha256 == first_sha));
+
+        // Simulate books_storage_dir changing between prepare and commit.
+        let data_b = tmp.path().join("data_b");
+        let mut mgr_b = RollingCacheManager::open(&data_b, 50_000_000, false).unwrap();
+        let sess = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        let (entry, _) = mgr_b
+            .commit_prepared_book(
+                prepared_list.pop().unwrap(),
+                None,
+                "Concurrent Book".into(),
+                None,
+                None,
+                None,
+                "local-import".into(),
+                &sess,
+                StorePromoteOptions {
+                    precomputed_sha256: None,
+                    pin_by_default: true,
+                    defer_persist: false,
+                },
+            )
+            .unwrap();
+        assert!(entry.file_path.starts_with(mgr_b.books_dir()));
+        assert!(entry.file_path.is_file());
+        assert_eq!(fs::read(&entry.file_path).unwrap(), payload);
     }
 }

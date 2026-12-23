@@ -1160,10 +1160,7 @@ pub fn merge_multi_source_hits_sorted(
     }
 
     merged.sort_by(|a, b| match sort_by {
-        SearchSort::Relevance => b
-            .score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        SearchSort::Relevance => tantivy_p2p_vfs::schema::cmp_f64_desc(a.score, b.score)
             .then_with(|| b.sources.len().cmp(&a.sources.len()))
             .then_with(|| b.primary_trust_priority.cmp(&a.primary_trust_priority))
             .then_with(|| a.doc.work_cluster_id.cmp(&b.doc.work_cluster_id)),

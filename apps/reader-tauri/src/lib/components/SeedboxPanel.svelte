@@ -353,7 +353,7 @@
           {t('settings.seedbox.torrents_summary', { count: liveStatus.managed_torrents.length })}
         </summary>
         <div class="seedbox-list">
-          {#each liveStatus.managed_torrents.slice(0, 50) as item (item.infohash)}
+          {#each liveStatus.managed_torrents.slice(0, 50) as item, idx (`${item.infohash}:${idx}`)}
             <div class="seedbox-row">
               <div class="seedbox-row-main">
                 <div class="seedbox-row-title">{item.name}</div>
@@ -657,7 +657,7 @@
 
         {#if plan.selected.length > 0}
           <div class="seedbox-list">
-            {#each plan.selected.slice(0, 40) as cand (cand.infohash)}
+            {#each plan.selected.slice(0, 40) as cand, idx (`${cand.infohash}:${idx}`)}
               <div class="seedbox-row">
                 <div class="seedbox-row-main">
                   <div class="seedbox-row-title">{cand.name}</div>

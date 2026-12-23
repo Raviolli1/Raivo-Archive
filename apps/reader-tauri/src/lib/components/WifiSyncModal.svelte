@@ -24,6 +24,7 @@
   let error = $state<string | null>(null);
   let copiedField = $state<string | null>(null);
   let qrSvg = $state<string>('');
+  let qrSeq = 0;
 
   $effect(() => {
     if (!initialized) {
@@ -35,6 +36,7 @@
 
   $effect(() => {
     const url = status?.portal_url ?? '';
+    const seq = ++qrSeq;
     if (!url) {
       qrSvg = '';
       return;
@@ -45,10 +47,10 @@
       color: { dark: '#1c1917', light: '#ffffff' },
     })
       .then((svg) => {
-        qrSvg = svg;
+        if (seq === qrSeq) qrSvg = svg;
       })
       .catch(() => {
-        qrSvg = '';
+        if (seq === qrSeq) qrSvg = '';
       });
   });
 

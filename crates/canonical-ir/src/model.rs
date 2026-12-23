@@ -352,6 +352,17 @@ impl CanonicalBook {
     /// Verifies that `self.edition_id` matches the deterministic SHA-256 of the AST content
     /// without cloning the book.
     pub fn verify_edition_id(&self) -> Result<(), crate::error::CanonicalError> {
+        if self.schema_version != RBOOK_SCHEMA_VERSION {
+            return Err(crate::error::CanonicalError::InvalidFrame(format!(
+                "unsupported inner .rbook schema_version {} (expected {RBOOK_SCHEMA_VERSION})",
+                self.schema_version,
+            )));
+        }
+        if self.edition_id.trim().is_empty() {
+            return Err(crate::error::CanonicalError::InvalidFrame(
+                "missing or empty .rbook edition_id".into(),
+            ));
+        }
         let mut buf = Vec::with_capacity(1024);
         crate::cbor::encode_canonical_book_cbor_into(self, false, &mut buf)?;
         let actual = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&buf));
