@@ -431,6 +431,7 @@ impl CtxBucket {
 
 /// Deterministic chunk-local integer cache-LM adapter (multi-order context + longest-match).
 /// Reset strictly at every independent chapter chunk boundary so chunks decode in parallel!
+#[derive(Clone)]
 struct DeterministicIntCache {
     max_order: usize,
     history: Vec<u8>,
@@ -585,6 +586,7 @@ impl DeterministicIntCache {
 }
 
 /// Recurrent per-chunk inference state for [`RnlmModel`] (100% integer-only).
+#[derive(Clone)]
 pub struct RnlmState {
     d_model: usize,
     prev_x: Vec<Vec<i32>>,

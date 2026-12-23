@@ -41,6 +41,12 @@ pub const DEFAULT_NEURAL_CHUNK_BYTES: usize = 16 * 1024;
 pub const MIN_NEURAL_CHUNK_BYTES: usize = 1_024;
 /// Maximum allowed chunk size (`128 KiB`).
 pub const MAX_NEURAL_CHUNK_BYTES: usize = 128 * 1024;
+/// Maximum allowed conditioning prompt size (`1 KiB`) to stop CPU amplification across chunks.
+pub const MAX_RNS1_PROMPT_BYTES: usize = 1_024;
+/// Maximum allowed chunks per `RNS1` stream (`4,096`).
+pub const MAX_RNS1_CHUNKS: usize = 4_096;
+/// Maximum allowed total uncompressed bytes per `RNS1` stream (`64 MiB`).
+pub const MAX_RNS1_TOTAL_UNCOMPRESSED: usize = 64 * 1024 * 1024;
 
 /// Cheap metadata extracted from `CatalogDocument` or `CanonicalBook` prepended as a free
 /// conditioning prompt before coding every independent chapter chunk.
@@ -186,15 +192,34 @@ pub fn inspect_rns1_header(stream: &[u8]) -> Result<Rns1Header, NeuralCodecError
     let total_uncompressed_len = u32::from_le_bytes(stream[8..12].try_into().unwrap());
     let prompt_len = u16::from_le_bytes([stream[12], stream[13]]) as usize;
 
+    if chunk_count > MAX_RNS1_CHUNKS {
+        return Err(NeuralCodecError::InvalidBitstream(format!(
+            "RNS1 chunk_count {chunk_count} exceeds safety limit {MAX_RNS1_CHUNKS}"
+        )));
+    }
+    if total_uncompressed_len as usize > MAX_RNS1_TOTAL_UNCOMPRESSED {
+        return Err(NeuralCodecError::InvalidBitstream(format!(
+            "RNS1 total_uncompressed_len {total_uncompressed_len} exceeds safety limit {MAX_RNS1_TOTAL_UNCOMPRESSED}"
+        )));
+    }
+    if prompt_len > MAX_RNS1_PROMPT_BYTES {
+        return Err(NeuralCodecError::InvalidBitstream(format!(
+            "RNS1 prompt_len {prompt_len} exceeds safety limit {MAX_RNS1_PROMPT_BYTES}"
+        )));
+    }
+
     let mut cursor = RNS1_FIXED_HEADER_LEN;
-    if cursor + prompt_len > stream.len() {
+    let prompt_end = cursor
+        .checked_add(prompt_len)
+        .ok_or_else(|| NeuralCodecError::InvalidBitstream("RNS1 prompt offset overflow".into()))?;
+    if prompt_end > stream.len() {
         return Err(NeuralCodecError::InvalidBitstream(
             "truncated RNS1 inline prompt".into(),
         ));
     }
     let inline_prompt = if (flags & RNS1_FLAG_INLINE_PROMPT) != 0 {
-        let p = stream[cursor..cursor + prompt_len].to_vec();
-        cursor += prompt_len;
+        let p = stream[cursor..prompt_end].to_vec();
+        cursor = prompt_end;
         Some(p)
     } else if prompt_len == 0 {
         None
@@ -204,19 +229,33 @@ pub fn inspect_rns1_header(stream: &[u8]) -> Result<Rns1Header, NeuralCodecError
         ));
     };
 
-    let table_bytes = chunk_count * 8;
-    if cursor + table_bytes > stream.len() {
+    let table_bytes = chunk_count
+        .checked_mul(8)
+        .ok_or_else(|| NeuralCodecError::InvalidBitstream("RNS1 chunk table overflow".into()))?;
+    let mut payload_offset = cursor
+        .checked_add(table_bytes)
+        .ok_or_else(|| NeuralCodecError::InvalidBitstream("RNS1 table offset overflow".into()))?;
+    if payload_offset > stream.len() {
         return Err(NeuralCodecError::InvalidBitstream(
             "truncated RNS1 chunk table".into(),
         ));
     }
-    let mut payload_offset = cursor + table_bytes;
-    let mut chunks = Vec::with_capacity(chunk_count);
+    let mut chunks = Vec::with_capacity(chunk_count.min(1024));
     let mut sum_uncomp = 0u64;
     for _ in 0..chunk_count {
         let uncompressed_len = u32::from_le_bytes(stream[cursor..cursor + 4].try_into().unwrap());
         let compressed_len = u32::from_le_bytes(stream[cursor + 4..cursor + 8].try_into().unwrap());
         cursor += 8;
+        if uncompressed_len == 0 || uncompressed_len as usize > MAX_NEURAL_CHUNK_BYTES {
+            return Err(NeuralCodecError::InvalidBitstream(format!(
+                "RNS1 chunk uncompressed_len {uncompressed_len} out of bounds (1..={MAX_NEURAL_CHUNK_BYTES})"
+            )));
+        }
+        if compressed_len < 4 {
+            return Err(NeuralCodecError::InvalidBitstream(format!(
+                "RNS1 chunk compressed_len {compressed_len} smaller than 4-byte rANS state"
+            )));
+        }
         let end = payload_offset
             .checked_add(compressed_len as usize)
             .ok_or_else(|| {
@@ -233,7 +272,16 @@ pub fn inspect_rns1_header(stream: &[u8]) -> Result<Rns1Header, NeuralCodecError
             payload_offset,
         });
         payload_offset = end;
-        sum_uncomp += uncompressed_len as u64;
+        sum_uncomp = sum_uncomp
+            .checked_add(uncompressed_len as u64)
+            .ok_or_else(|| {
+                NeuralCodecError::InvalidBitstream("RNS1 uncompressed sum overflow".into())
+            })?;
+        if sum_uncomp > MAX_RNS1_TOTAL_UNCOMPRESSED as u64 {
+            return Err(NeuralCodecError::InvalidBitstream(format!(
+                "RNS1 cumulative uncompressed size {sum_uncomp} exceeds safety limit {MAX_RNS1_TOTAL_UNCOMPRESSED}"
+            )));
+        }
     }
 
     if sum_uncomp != total_uncompressed_len as u64 {
@@ -272,10 +320,16 @@ pub fn compress_chunked(
 ) -> Result<Vec<u8>, NeuralCodecError> {
     let cs = chunk_size.clamp(MIN_NEURAL_CHUNK_BYTES, MAX_NEURAL_CHUNK_BYTES);
     let prompt_bytes = metadata.map(ConditioningMetadata::format_prompt).unwrap_or_default();
-    if prompt_bytes.len() > u16::MAX as usize {
-        return Err(NeuralCodecError::InvalidConfig(
-            "conditioning prompt exceeds 65535 bytes".into(),
-        ));
+    if prompt_bytes.len() > MAX_RNS1_PROMPT_BYTES {
+        return Err(NeuralCodecError::InvalidConfig(format!(
+            "conditioning prompt exceeds {MAX_RNS1_PROMPT_BYTES} bytes"
+        )));
+    }
+    if raw.len() > MAX_RNS1_TOTAL_UNCOMPRESSED {
+        return Err(NeuralCodecError::InvalidConfig(format!(
+            "payload length {} exceeds safety limit {MAX_RNS1_TOTAL_UNCOMPRESSED}",
+            raw.len()
+        )));
     }
 
     let raw_chunks: Vec<&[u8]> = if raw.is_empty() {
@@ -283,11 +337,10 @@ pub fn compress_chunked(
     } else {
         raw.chunks(cs).collect()
     };
-    if raw_chunks.len() > u16::MAX as usize {
+    if raw_chunks.len() > MAX_RNS1_CHUNKS {
         return Err(NeuralCodecError::InvalidConfig(format!(
-            "payload requires {} chunks (max {})",
-            raw_chunks.len(),
-            u16::MAX
+            "payload requires {} chunks (max {MAX_RNS1_CHUNKS})",
+            raw_chunks.len()
         )));
     }
 
@@ -348,16 +401,32 @@ pub fn decompress_chunked(
         }
     }
     let prompt_bytes = resolve_prompt_bytes(&hdr, external_metadata);
+    if prompt_bytes.len() > MAX_RNS1_PROMPT_BYTES {
+        return Err(NeuralCodecError::InvalidBitstream(format!(
+            "conditioning prompt length {} exceeds safety limit {MAX_RNS1_PROMPT_BYTES}",
+            prompt_bytes.len()
+        )));
+    }
     if hdr.chunks.is_empty() {
         return Ok(Vec::new());
     }
+
+    // Pre-warm the conditioning prefix ONCE per stream instead of once per chunk.
+    let mut base_state = model.new_state();
+    base_state.feed_prefix(model, &prompt_bytes);
 
     let decoded_chunks: Vec<Vec<u8>> = hdr
         .chunks
         .par_iter()
         .map(|entry| {
-            let slice = &stream[entry.payload_offset..entry.payload_offset + entry.compressed_len as usize];
-            decode_single_chunk(model, slice, entry.uncompressed_len as usize, &prompt_bytes)
+            let slice =
+                &stream[entry.payload_offset..entry.payload_offset + entry.compressed_len as usize];
+            decode_single_chunk_with_state(
+                model,
+                base_state.clone(),
+                slice,
+                entry.uncompressed_len as usize,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -430,12 +499,49 @@ fn decode_single_chunk(
     uncompressed_len: usize,
     prompt_bytes: &[u8],
 ) -> Result<Vec<u8>, NeuralCodecError> {
+    if prompt_bytes.len() > MAX_RNS1_PROMPT_BYTES {
+        return Err(NeuralCodecError::InvalidBitstream(format!(
+            "conditioning prompt length {} exceeds safety limit {MAX_RNS1_PROMPT_BYTES}",
+            prompt_bytes.len()
+        )));
+    }
+    if uncompressed_len > MAX_NEURAL_CHUNK_BYTES {
+        return Err(NeuralCodecError::InvalidBitstream(format!(
+            "chunk uncompressed_len {uncompressed_len} exceeds safety limit {MAX_NEURAL_CHUNK_BYTES}"
+        )));
+    }
     if uncompressed_len == 0 {
         return Ok(Vec::new());
     }
+    if encoded.len() < 4 {
+        return Err(NeuralCodecError::InvalidBitstream(
+            "rANS chunk shorter than 4-byte state".into(),
+        ));
+    }
     let mut state = model.new_state();
     state.feed_prefix(model, prompt_bytes);
+    decode_single_chunk_with_state(model, state, encoded, uncompressed_len)
+}
 
+fn decode_single_chunk_with_state(
+    model: &RnlmModel,
+    mut state: crate::model::RnlmState,
+    encoded: &[u8],
+    uncompressed_len: usize,
+) -> Result<Vec<u8>, NeuralCodecError> {
+    if uncompressed_len > MAX_NEURAL_CHUNK_BYTES {
+        return Err(NeuralCodecError::InvalidBitstream(format!(
+            "chunk uncompressed_len {uncompressed_len} exceeds safety limit {MAX_NEURAL_CHUNK_BYTES}"
+        )));
+    }
+    if uncompressed_len == 0 {
+        return Ok(Vec::new());
+    }
+    if encoded.len() < 4 {
+        return Err(NeuralCodecError::InvalidBitstream(
+            "rANS chunk shorter than 4-byte state".into(),
+        ));
+    }
     let mut dec = RansDecoder::new(encoded)?;
     let mut out = Vec::with_capacity(uncompressed_len);
     for _ in 0..uncompressed_len {
@@ -446,4 +552,82 @@ fn decode_single_chunk(
     }
     dec.finish()?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::train::{train_rnlm_from_corpus, TrainRnlmOptions};
+
+    fn make_header(flags: u8, chunks: u16, total_uncomp: u32, prompt_len: u16) -> Vec<u8> {
+        let mut h = Vec::with_capacity(RNS1_FIXED_HEADER_LEN);
+        h.extend_from_slice(RNS1_MAGIC);
+        h.push(RNS1_VERSION);
+        h.push(flags);
+        h.extend_from_slice(&chunks.to_le_bytes());
+        h.extend_from_slice(&total_uncomp.to_le_bytes());
+        h.extend_from_slice(&prompt_len.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn inspect_and_decode_reject_rns1_bombs_and_prompt_amplification() {
+        // 1. 4 GiB total uncompressed length
+        let h_4g = make_header(0, 1, u32::MAX, 0);
+        assert!(inspect_rns1_header(&h_4g)
+            .unwrap_err()
+            .to_string()
+            .contains("safety limit"));
+
+        // 2. 65,535 chunks CPU amplification
+        let h_chunks = make_header(0, u16::MAX, 16, 0);
+        assert!(inspect_rns1_header(&h_chunks)
+            .unwrap_err()
+            .to_string()
+            .contains("chunk_count"));
+
+        // 3. Oversized inline prompt (2048 > MAX_RNS1_PROMPT_BYTES)
+        let mut h_prompt = make_header(RNS1_FLAG_INLINE_PROMPT, 0, 0, 2048);
+        h_prompt.resize(RNS1_FIXED_HEADER_LEN + 2048, b'a');
+        assert!(inspect_rns1_header(&h_prompt)
+            .unwrap_err()
+            .to_string()
+            .contains("prompt_len"));
+
+        // 4. Zero-byte padding chunk & tiny compressed_len
+        let mut h_zero = make_header(0, 1, 0, 0);
+        h_zero.extend_from_slice(&0u32.to_le_bytes());
+        h_zero.extend_from_slice(&4u32.to_le_bytes());
+        h_zero.extend_from_slice(&[0u8; 4]);
+        assert!(inspect_rns1_header(&h_zero)
+            .unwrap_err()
+            .to_string()
+            .contains("out of bounds"));
+
+        let mut h_short_comp = make_header(0, 1, 16, 0);
+        h_short_comp.extend_from_slice(&16u32.to_le_bytes());
+        h_short_comp.extend_from_slice(&2u32.to_le_bytes());
+        h_short_comp.extend_from_slice(&[0u8; 2]);
+        assert!(inspect_rns1_header(&h_short_comp)
+            .unwrap_err()
+            .to_string()
+            .contains("4-byte rANS"));
+
+        // 5. Direct decode_single_chunk rejects 4 GiB length and oversized prompt without allocating
+        let sample = b"hello world ".repeat(16);
+        let (model, _) = train_rnlm_from_corpus(
+            &[sample.as_slice()],
+            &TrainRnlmOptions {
+                d_model: 16,
+                d_ffn: 32,
+                n_layers: 1,
+                epochs: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(decode_single_chunk(&model, &[0u8; 8], u32::MAX as usize, &[]).is_err());
+        assert!(decode_single_chunk(&model, &[0u8; 8], 16, &vec![b'x'; MAX_RNS1_PROMPT_BYTES + 1]).is_err());
+        assert!(decode_single_chunk(&model, &[0u8; 2], 16, &[]).is_err());
+    }
 }

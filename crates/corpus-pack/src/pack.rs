@@ -21,7 +21,8 @@ use container_index::rpk::{
 use container_index::{
     decode_rpk_frame_entry_with_custom_codec, read_rpk_dictionary, scan_rpk, RpfFrameHeader,
     RpkBookEntry, RpkDecodedEntry, RpkError, RpkFooterIndex, RpkFrameMeta, RpkHeader,
-    RpkPackStats, RpkTrailer, RPF_HEADER_LEN, RPK_HEADER_LEN,
+    RpkPackStats, RpkTrailer, MAX_RPK_FRAME_UNCOMPRESSED, MAX_RPK_FRAME_WIRE_LEN, RPF_HEADER_LEN,
+    RPK_HEADER_LEN,
 };
 use neural_codec::{
     compress_chunked, decompress_chunked, ConditioningMetadata, RnlmModel,
@@ -1314,7 +1315,7 @@ impl<R: Read + Seek> RpkReader<R> {
             }
             (None, None) => None,
         };
-        let mut by_edition_id = HashMap::with_capacity(index.books.len());
+        let mut by_edition_id = HashMap::with_capacity(index.books.len().min(65_536));
         for (idx, b) in index.books.iter().enumerate() {
             by_edition_id.insert(b.edition_id.clone(), idx);
         }
@@ -1341,7 +1342,7 @@ impl<R: Read + Seek> RpkReader<R> {
                 });
             }
         }
-        let mut by_edition_id = HashMap::with_capacity(index.books.len());
+        let mut by_edition_id = HashMap::with_capacity(index.books.len().min(65_536));
         for (idx, b) in index.books.iter().enumerate() {
             by_edition_id.insert(b.edition_id.clone(), idx);
         }
@@ -1392,7 +1393,7 @@ impl<R: Read + Seek> RpkReader<R> {
                 });
             }
         }
-        let mut by_edition_id = HashMap::with_capacity(index.books.len());
+        let mut by_edition_id = HashMap::with_capacity(index.books.len().min(65_536));
         for (idx, b) in index.books.iter().enumerate() {
             by_edition_id.insert(b.edition_id.clone(), idx);
         }
@@ -1438,6 +1439,37 @@ impl<R: Read + Seek> RpkReader<R> {
                 CorpusPackError::BookNotFound(format!("frame:{}", entry.frame_index))
             })?
             .clone();
+
+        if frame.wire_len < RPF_HEADER_LEN as u64 || frame.wire_len > MAX_RPK_FRAME_WIRE_LEN {
+            return Err(CorpusPackError::Rpk(RpkError::InvalidFrame(format!(
+                "frame {} wire_len {} out of bounds ({RPF_HEADER_LEN}..={MAX_RPK_FRAME_WIRE_LEN})",
+                frame.frame_index, frame.wire_len
+            ))));
+        }
+        if frame.uncompressed_len as usize > MAX_RPK_FRAME_UNCOMPRESSED {
+            return Err(CorpusPackError::Rpk(RpkError::InvalidFrame(format!(
+                "frame {} uncompressed_len {} exceeds safety limit {MAX_RPK_FRAME_UNCOMPRESSED}",
+                frame.frame_index, frame.uncompressed_len
+            ))));
+        }
+        if frame.file_offset < RPK_HEADER_LEN as u64 {
+            return Err(CorpusPackError::Rpk(RpkError::InvalidFrame(format!(
+                "frame {} file_offset {} overlaps RPK1 header",
+                frame.frame_index, frame.file_offset
+            ))));
+        }
+        let frame_end = frame.file_offset.checked_add(frame.wire_len).ok_or_else(|| {
+            CorpusPackError::Rpk(RpkError::InvalidFrame(format!(
+                "frame {} byte range overflow",
+                frame.frame_index
+            )))
+        })?;
+        if frame_end > self.trailer.footer_offset {
+            return Err(CorpusPackError::Rpk(RpkError::InvalidFrame(format!(
+                "frame {} end {frame_end} exceeds footer_offset {}",
+                frame.frame_index, self.trailer.footer_offset
+            ))));
+        }
 
         self.reader.seek(SeekFrom::Start(frame.file_offset))?;
         let mut wire = vec![0u8; frame.wire_len as usize];

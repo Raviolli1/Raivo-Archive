@@ -688,3 +688,86 @@ fn epub3_and_html_renderers_block_lang_asset_href_css_and_svg_injection() {
     assert!(!all_text.to_ascii_lowercase().contains("javascript:"), "{all_text}");
     assert!(!all_text.contains("url(https://evil.example"), "{all_text}");
 }
+
+#[test]
+fn apply_edition_delta_rejects_reuse_chapter_and_copy_range_bombs() {
+    use canonical_ir::{BlockDeltaOp, ChapterDeltaOp, EditionDelta};
+
+    // Build a base book with one chapter holding 500 small paragraphs (~100 KiB est.)
+    let base_blocks: Vec<Block> = (0..500)
+        .map(|i| Block::Paragraph {
+            c: vec![Inline::Text {
+                v: format!("Paragraph {i}: ").repeat(8),
+            }],
+            align: None,
+        })
+        .collect();
+    let mut base = CanonicalBook {
+        schema_version: 1,
+        edition_id: String::new(),
+        work_cluster_id: "wc-bomb".into(),
+        metadata: BookMetadata {
+            title: "Base".into(),
+            ..Default::default()
+        },
+        style_preset: StylePreset::TradeNovel,
+        style_overrides: vec![],
+        provenance: ProvenanceRecord::default(),
+        assets: vec![],
+        toc: vec![],
+        chapters: vec![CanonicalChapter {
+            id: "ch1".into(),
+            title: "One".into(),
+            blocks: base_blocks,
+        }],
+        footnotes: BTreeMap::new(),
+        facsimile_fallbacks: vec![],
+    };
+    base.finalize_edition_id().unwrap();
+
+    // 1. ReuseBaseChapter bomb: 5,000 copies of a 500-block chapter = 2.5M blocks (> 250k limit)
+    let reuse_bomb = EditionDelta {
+        schema_version: 1,
+        work_cluster_id: "wc-bomb".into(),
+        base_edition_id: base.edition_id.clone(),
+        target_edition_id: "0".repeat(64),
+        metadata: base.metadata.clone(),
+        style_preset: base.style_preset,
+        style_overrides: vec![],
+        provenance: ProvenanceRecord::default(),
+        assets: vec![],
+        toc: vec![],
+        chapter_ops: (0..5_000)
+            .map(|_| ChapterDeltaOp::ReuseBaseChapter {
+                base_chapter_index: 0,
+                id: None,
+                title: None,
+            })
+            .collect(),
+        footnotes: BTreeMap::new(),
+        facsimile_fallbacks: vec![],
+    };
+    let err1 = apply_edition_delta(&base, &reuse_bomb).unwrap_err();
+    assert!(
+        err1.to_string().contains("safety limit"),
+        "expected safety limit error, got: {err1}"
+    );
+
+    // 2. CopyBaseRange bomb: 600 copies of 500 blocks = 300k blocks (> 250k limit)
+    let copy_bomb = EditionDelta {
+        chapter_ops: vec![ChapterDeltaOp::PatchChapter {
+            base_chapter_index: 0,
+            id: "ch1".into(),
+            title: "Bomb".into(),
+            block_ops: (0..600)
+                .map(|_| BlockDeltaOp::CopyBaseRange { start: 0, len: 500 })
+                .collect(),
+        }],
+        ..reuse_bomb
+    };
+    let err2 = apply_edition_delta(&base, &copy_bomb).unwrap_err();
+    assert!(
+        err2.to_string().contains("safety limit"),
+        "expected safety limit error, got: {err2}"
+    );
+}

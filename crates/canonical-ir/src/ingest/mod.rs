@@ -98,11 +98,23 @@ pub(crate) fn compute_source_provenance(bytes: &[u8], source_format: &str) -> Pr
     }
 }
 
-/// Unpacks all uncompressed/Deflate ZIP entries into a normalized path map.
+const MAX_ZIP_ENTRIES: usize = 8_192;
+const MAX_ZIP_ENTRY_UNCOMPRESSED: usize = 32 * 1024 * 1024;
+const MAX_ZIP_TOTAL_UNCOMPRESSED: usize = 128 * 1024 * 1024;
+
+/// Unpacks all uncompressed/Deflate ZIP entries into a normalized path map with strict
+/// entry-count, per-entry, and cumulative decompression limits.
 pub(crate) fn read_zip_entry_map(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, CanonicalError> {
     let mut cursor = Cursor::new(bytes);
     let entries = scan_zip(&mut cursor, false)?;
-    let mut map = HashMap::with_capacity(entries.len());
+    if entries.len() > MAX_ZIP_ENTRIES {
+        return Err(CanonicalError::Ingest(format!(
+            "ZIP archive has {} entries (max {MAX_ZIP_ENTRIES})",
+            entries.len()
+        )));
+    }
+    let mut map = HashMap::with_capacity(entries.len().min(1024));
+    let mut total_unpacked = 0usize;
     for entry in &entries {
         if entry.path.ends_with('/') {
             continue;
@@ -117,18 +129,36 @@ pub(crate) fn read_zip_entry_map(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>
                 entry.path
             )));
         }
+        let remaining_budget = MAX_ZIP_TOTAL_UNCOMPRESSED.saturating_sub(total_unpacked);
+        let entry_cap = MAX_ZIP_ENTRY_UNCOMPRESSED.min(remaining_budget);
         let raw = &bytes[start..end];
         let unpacked = match entry.compression_flag {
-            CompressionFlag::None => raw.to_vec(),
+            CompressionFlag::None => {
+                if raw.len() > entry_cap {
+                    return Err(CanonicalError::Ingest(format!(
+                        "ZIP entry '{}' ({} bytes) exceeds decompression budget ({entry_cap} bytes)",
+                        entry.path,
+                        raw.len()
+                    )));
+                }
+                raw.to_vec()
+            }
             CompressionFlag::ZipDeflate => {
-                let mut dec = DeflateDecoder::new(raw);
-                let mut out =
-                    Vec::with_capacity(entry.uncompressed_size.min(32 * 1024 * 1024) as usize);
+                let mut dec = DeflateDecoder::new(raw).take((entry_cap as u64).saturating_add(1));
+                let init_cap = raw.len().saturating_mul(4).min(entry_cap).min(1024 * 1024);
+                let mut out = Vec::with_capacity(init_cap);
                 dec.read_to_end(&mut out)?;
+                if out.len() > entry_cap {
+                    return Err(CanonicalError::Ingest(format!(
+                        "ZIP entry '{}' exceeds decompression budget ({entry_cap} bytes)",
+                        entry.path
+                    )));
+                }
                 out
             }
             _ => continue,
         };
+        total_unpacked = total_unpacked.saturating_add(unpacked.len());
         map.insert(normalize_rel_path(&entry.path), unpacked);
     }
     Ok(map)
@@ -605,6 +635,31 @@ mod tests {
         assert_eq!(
             super::decode_xml_entities(input),
             "AT&T says hello\u{201D} — ©"
+        );
+    }
+
+    #[test]
+    fn zip_entry_map_rejects_deflate_bomb_and_cumulative_budget_overflow() {
+        let big_single = vec![0u8; super::MAX_ZIP_ENTRY_UNCOMPRESSED + 1024];
+        let single_bomb = container_index::zip::build_test_zip(&[("bomb.xml", &big_single, true)]);
+        let err = super::read_zip_entry_map(&single_bomb).unwrap_err();
+        assert!(
+            err.to_string().contains("decompression budget"),
+            "unexpected error: {err}"
+        );
+
+        let chunk = vec![0u8; 28 * 1024 * 1024];
+        let cumulative_bomb = container_index::zip::build_test_zip(&[
+            ("a.xml", &chunk, true),
+            ("b.xml", &chunk, true),
+            ("c.xml", &chunk, true),
+            ("d.xml", &chunk, true),
+            ("e.xml", &chunk, true),
+        ]);
+        let err2 = super::read_zip_entry_map(&cumulative_bomb).unwrap_err();
+        assert!(
+            err2.to_string().contains("decompression budget"),
+            "unexpected error: {err2}"
         );
     }
 }

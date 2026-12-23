@@ -782,3 +782,90 @@ fn global_asset_pool_uses_two_level_sharding_sqlite_direct_reads_and_legacy_migr
     let loaded = migrated.get_asset(&legacy_sha).unwrap().unwrap();
     assert_eq!(loaded.bytes, legacy_bytes);
 }
+
+#[test]
+fn rpk_reader_rejects_forged_wire_len_without_allocating() {
+    use container_index::{
+        RpkBookEntry, RpkFooterIndex, RpkFrameMeta, RpkHeader, RpkPackStats, RpkTrailer,
+        RPK_HEADER_LEN,
+    };
+
+    let build_forged_rpk = |wire_len: u64| -> Vec<u8> {
+        let footer = RpkFooterIndex {
+            schema_version: 1,
+            shard_name: "forged".into(),
+            piece_length: 16_384,
+            codec_id: None,
+            dict_sha256: None,
+            dict_offset: 0,
+            dict_len: 0,
+            frames: vec![RpkFrameMeta {
+                frame_index: 0,
+                file_offset: RPK_HEADER_LEN as u64,
+                wire_len,
+                uncompressed_len: 1024,
+                entry_count: 1,
+                compression_flag: 0,
+            }],
+            books: vec![RpkBookEntry {
+                edition_id: "ed-forged".into(),
+                work_cluster_id: "wc-forged".into(),
+                title: "Forged".into(),
+                author: None,
+                language: None,
+                domain: None,
+                simhash: 0,
+                frame_index: 0,
+                entry_index: 0,
+                is_delta: false,
+                base_edition_id: None,
+                rbk_byte_len: 1024,
+                rbk_crc32: 0,
+                rbk_sha256: "0".repeat(64),
+                rbk_md5: "0".repeat(32),
+                rbk_bt2_merkle_root: None,
+                source_byte_len: 1024,
+                asset_sha256s: vec![],
+            }],
+            stats: RpkPackStats::default(),
+        };
+        let footer_json = serde_json::to_vec(&footer).unwrap();
+        let footer_crc = crc32fast::hash(&footer_json);
+        let footer_comp = zstd::bulk::compress(&footer_json, 3).unwrap();
+
+        let mut buf = Vec::new();
+        let hdr = RpkHeader {
+            schema_version: 1,
+            piece_length: 16_384,
+            flags: 0,
+            dict_len: 0,
+            dict_sha256: [0u8; 32],
+        };
+        buf.extend_from_slice(&hdr.encode());
+        let footer_offset = buf.len() as u64;
+        buf.extend_from_slice(&footer_comp);
+        let trailer = RpkTrailer {
+            footer_offset,
+            footer_len: footer_comp.len() as u64,
+            footer_uncompressed_len: footer_json.len() as u32,
+            footer_crc32: footer_crc,
+            dict_offset: 0,
+            dict_len: 0,
+            piece_length: 16_384,
+            flags: 0,
+        };
+        buf.extend_from_slice(&trailer.encode());
+        buf
+    };
+
+    let mut r_max = RpkReader::from_bytes(build_forged_rpk(u64::MAX)).unwrap();
+    let err1 = r_max.read_rbk_bytes_by_index(0).unwrap_err();
+    assert!(err1.to_string().contains("wire_len"), "unexpected error: {err1}");
+
+    let mut r_over = RpkReader::from_bytes(build_forged_rpk(50_000_000)).unwrap();
+    let err2 = r_over.read_rbk_bytes_by_index(0).unwrap_err();
+    assert!(
+        err2.to_string().contains("exceeds footer_offset"),
+        "unexpected error: {err2}"
+    );
+}

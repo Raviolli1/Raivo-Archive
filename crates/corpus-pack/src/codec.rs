@@ -81,8 +81,48 @@ impl CorpusCodec for ZstdSolidCodec {
         compressed: &[u8],
         expected_uncompressed_len: usize,
     ) -> Result<Vec<u8>, CorpusPackError> {
-        Ok(zstd::bulk::decompress(compressed, expected_uncompressed_len)?)
+        zstd_decompress_bounded(compressed, None, expected_uncompressed_len)
     }
+}
+
+fn zstd_decompress_bounded(
+    compressed: &[u8],
+    dict: Option<&[u8]>,
+    expected_uncompressed_len: usize,
+) -> Result<Vec<u8>, CorpusPackError> {
+    use std::io::Read;
+
+    if expected_uncompressed_len > container_index::MAX_RPK_FRAME_UNCOMPRESSED {
+        return Err(CorpusPackError::Rpk(container_index::RpkError::InvalidFrame(
+            format!(
+                "expected uncompressed length {expected_uncompressed_len} exceeds safety limit {}",
+                container_index::MAX_RPK_FRAME_UNCOMPRESSED
+            ),
+        )));
+    }
+    let limit = (expected_uncompressed_len as u64).saturating_add(1);
+    let init_cap = compressed
+        .len()
+        .saturating_mul(4)
+        .min(expected_uncompressed_len)
+        .min(1024 * 1024);
+    let mut out = Vec::with_capacity(init_cap);
+    match dict {
+        Some(d) => {
+            let mut dec = zstd::stream::Decoder::with_dictionary(compressed, d)?.take(limit);
+            dec.read_to_end(&mut out)?;
+        }
+        None => {
+            let mut dec = zstd::stream::Decoder::new(compressed)?.take(limit);
+            dec.read_to_end(&mut out)?;
+        }
+    }
+    if out.len() > expected_uncompressed_len {
+        return Err(CorpusPackError::Rpk(container_index::RpkError::InvalidFrame(
+            format!("zstd payload expanded beyond expected {expected_uncompressed_len} bytes"),
+        )));
+    }
+    Ok(out)
 }
 
 /// Stage A Pluggable Codec: Immutable per-language / per-domain Zstandard dictionary
@@ -169,8 +209,7 @@ impl CorpusCodec for ZstdDictCodec {
         compressed: &[u8],
         expected_uncompressed_len: usize,
     ) -> Result<Vec<u8>, CorpusPackError> {
-        let mut decompressor = zstd::bulk::Decompressor::with_dictionary(&self.dict_bytes)?;
-        Ok(decompressor.decompress(compressed, expected_uncompressed_len)?)
+        zstd_decompress_bounded(compressed, Some(&self.dict_bytes), expected_uncompressed_len)
     }
 }
 

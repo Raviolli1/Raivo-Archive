@@ -44,12 +44,23 @@ pub fn parse_epub_file(path: &Path) -> Result<ParsedEpubBook, ReaderCoreError> {
     parse_epub_bytes(&bytes)
 }
 
+const MAX_EPUB_ZIP_ENTRIES: usize = 4_096;
+const MAX_EPUB_ENTRY_UNCOMPRESSED: usize = 16 * 1024 * 1024;
+const MAX_EPUB_TOTAL_UNCOMPRESSED: usize = 128 * 1024 * 1024;
+
 /// Parses an `.epub` ZIP byte buffer into ordered sanitized chapters + metadata.
 pub fn parse_epub_bytes(bytes: &[u8]) -> Result<ParsedEpubBook, ReaderCoreError> {
     let mut cursor = Cursor::new(bytes);
     let entries = scan_zip(&mut cursor, false)?;
+    if entries.len() > MAX_EPUB_ZIP_ENTRIES {
+        return Err(ReaderCoreError::EpubParse(format!(
+            "EPUB archive has {} entries (max {MAX_EPUB_ZIP_ENTRIES})",
+            entries.len()
+        )));
+    }
 
-    let mut entry_map: HashMap<String, Vec<u8>> = HashMap::with_capacity(entries.len());
+    let mut entry_map: HashMap<String, Vec<u8>> = HashMap::with_capacity(entries.len().min(1024));
+    let mut total_unpacked = 0usize;
     for entry in &entries {
         if entry.path.ends_with('/') {
             continue;
@@ -64,17 +75,41 @@ pub fn parse_epub_bytes(bytes: &[u8]) -> Result<ParsedEpubBook, ReaderCoreError>
                 entry.path
             )));
         }
+        let remaining_budget = MAX_EPUB_TOTAL_UNCOMPRESSED.saturating_sub(total_unpacked);
+        let entry_cap = MAX_EPUB_ENTRY_UNCOMPRESSED.min(remaining_budget);
         let raw_slice = &bytes[start..end];
         let unpacked = match entry.compression_flag {
-            CompressionFlag::None => raw_slice.to_vec(),
+            CompressionFlag::None => {
+                if raw_slice.len() > entry_cap {
+                    return Err(ReaderCoreError::EpubParse(format!(
+                        "ZIP entry '{}' ({} bytes) exceeds decompression budget ({entry_cap} bytes)",
+                        entry.path,
+                        raw_slice.len()
+                    )));
+                }
+                raw_slice.to_vec()
+            }
             CompressionFlag::ZipDeflate => {
-                let mut dec = DeflateDecoder::new(raw_slice);
-                let mut out = Vec::with_capacity(entry.uncompressed_size.min(16 * 1024 * 1024) as usize);
+                let mut dec =
+                    DeflateDecoder::new(raw_slice).take((entry_cap as u64).saturating_add(1));
+                let init_cap = raw_slice
+                    .len()
+                    .saturating_mul(4)
+                    .min(entry_cap)
+                    .min(1024 * 1024);
+                let mut out = Vec::with_capacity(init_cap);
                 dec.read_to_end(&mut out)?;
+                if out.len() > entry_cap {
+                    return Err(ReaderCoreError::EpubParse(format!(
+                        "ZIP entry '{}' exceeds decompression budget ({entry_cap} bytes)",
+                        entry.path
+                    )));
+                }
                 out
             }
             _ => continue,
         };
+        total_unpacked = total_unpacked.saturating_add(unpacked.len());
         entry_map.insert(normalize_zip_path(&entry.path), unpacked);
     }
 
@@ -1426,5 +1461,16 @@ mod tests {
         assert!(valid.contains("data-math-syntax=\"latex\""), "{valid}");
         assert!(valid.contains(&format!("src=\"data:image/png;base64,{valid_png_b64}\"")), "{valid}");
         assert_eq!(sanitize_reader_html("<p>1 < 2 < 3</p>"), "<p>1 &lt; 2 &lt; 3</p>");
+    }
+
+    #[test]
+    fn parse_epub_bytes_rejects_deflate_bomb() {
+        let huge = vec![0u8; MAX_EPUB_ENTRY_UNCOMPRESSED + 4096];
+        let bomb = container_index::zip::build_test_zip(&[("bomb.xhtml", &huge, true)]);
+        let err = parse_epub_bytes(&bomb).unwrap_err();
+        assert!(
+            err.to_string().contains("decompression budget"),
+            "unexpected error: {err}"
+        );
     }
 }

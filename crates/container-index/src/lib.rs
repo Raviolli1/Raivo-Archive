@@ -18,13 +18,15 @@ pub use rpk::{
     decode_rpk_frame_entry, decode_rpk_frame_entry_with_custom_codec,
     parse_rpk_dictionary_from_piece0, read_rpk_dictionary, scan_rpk, RpfFrameHeader, RpkBookEntry,
     RpkDecodedEntry, RpkError, RpkFooterIndex, RpkFrameMeta, RpkHeader, RpkPackStats, RpkTrailer,
-    RPF_HEADER_LEN, RPF_MAGIC, RPK_FLAG_EXTERNAL_CODEC_DICT, RPK_FLAG_EXTERNAL_NEURAL_MODEL,
-    RPK_HEADER_LEN, RPK_MAGIC, RPK_TRAILER_LEN,
+    MAX_RPK_DICT_BYTES, MAX_RPK_FOOTER_COMPRESSED, MAX_RPK_FRAME_UNCOMPRESSED,
+    MAX_RPK_FRAME_WIRE_LEN, RPF_HEADER_LEN, RPF_MAGIC, RPK_FLAG_EXTERNAL_CODEC_DICT,
+    RPK_FLAG_EXTERNAL_NEURAL_MODEL, RPK_HEADER_LEN, RPK_MAGIC, RPK_TRAILER_LEN,
 };
 pub use torrent::{TorrentError, TorrentFileEntry, TorrentMeta, TorrentVersion};
 pub use verify::{
     extract_and_verify_from_stream, extract_and_verify_from_stream_with_dict, VerifiedSlice,
-    VerifyError, VirtualTorrentStream,
+    VerifyError, VirtualTorrentStream, MAX_SLICE_PIECE_LENGTH, MAX_SLICE_RAW_BYTES,
+    MAX_SLICE_UNCOMPRESSED_BYTES,
 };
 pub use zip::{
     is_deferred_lfh_zip_record, locate_zip_central_directory_from_tail,

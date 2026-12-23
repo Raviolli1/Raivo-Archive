@@ -181,7 +181,39 @@ where
     N: FnMut(&[u8; 32]) -> Option<Arc<RnlmModel>>,
 {
     let infohash = parse_v1_infohash(record)?;
-    let expected_pieces = (record.end_piece - record.start_piece + 1) as usize;
+    if record.piece_length == 0
+        || record.piece_length > container_index::MAX_SLICE_PIECE_LENGTH
+    {
+        return Err(WireSliceError::Rpk(format!(
+            "piece_length {} out of bounds (1..={})",
+            record.piece_length,
+            container_index::MAX_SLICE_PIECE_LENGTH
+        )));
+    }
+    if record.end_piece < record.start_piece {
+        return Err(WireSliceError::Rpk(format!(
+            "invalid piece range {}..={}",
+            record.start_piece, record.end_piece
+        )));
+    }
+    if record.uncompressed_length > container_index::MAX_SLICE_UNCOMPRESSED_BYTES {
+        return Err(WireSliceError::Rpk(format!(
+            "uncompressed_length {} exceeds safety limit {}",
+            record.uncompressed_length,
+            container_index::MAX_SLICE_UNCOMPRESSED_BYTES
+        )));
+    }
+    let expected_pieces_u64 = (record.end_piece as u64 - record.start_piece as u64) + 1;
+    let expected_pieces = usize::try_from(expected_pieces_u64)
+        .map_err(|_| WireSliceError::Rpk("piece range exceeds addressable usize".into()))?;
+    if expected_pieces_u64.saturating_mul(record.piece_length as u64)
+        > container_index::MAX_SLICE_RAW_BYTES.saturating_add(record.piece_length as u64)
+    {
+        return Err(WireSliceError::Rpk(format!(
+            "requested piece range exceeds raw slice limit {}",
+            container_index::MAX_SLICE_RAW_BYTES
+        )));
+    }
     if record.piece_sha1_list.len() != expected_pieces {
         return Err(WireSliceError::PieceHashCountMismatch {
             start: record.start_piece,
@@ -808,7 +840,22 @@ where
     F: FnMut(&[u8; 32]) -> Option<Vec<u8>>,
     N: FnMut(&[u8; 32]) -> Option<Arc<RnlmModel>>,
 {
-    let slice_start = record.intra_piece_offset as usize;
+    if record.uncompressed_length > container_index::MAX_SLICE_UNCOMPRESSED_BYTES {
+        return Err(WireSliceError::Protocol {
+            peer: peer_used,
+            detail: format!(
+                "uncompressed_length {} exceeds safety limit {}",
+                record.uncompressed_length,
+                container_index::MAX_SLICE_UNCOMPRESSED_BYTES
+            ),
+        });
+    }
+    let slice_start = usize::try_from(record.intra_piece_offset).map_err(|_| {
+        WireSliceError::Protocol {
+            peer: peer_used,
+            detail: "intra_piece_offset exceeds usize".into(),
+        }
+    })?;
     let stored = if container_index::is_deferred_lfh_zip_record(record) {
         container_index::resolve_lfh_payload_slice(raw_pieces_buf, slice_start, record.byte_length)
             .map_err(|err| WireSliceError::Protocol {
@@ -816,7 +863,18 @@ where
                 detail: format!("ZIP local file header resolution failed: {err}"),
             })?
     } else {
-        let slice_end = slice_start + record.byte_length as usize;
+        let byte_len = usize::try_from(record.byte_length).map_err(|_| {
+            WireSliceError::Protocol {
+                peer: peer_used,
+                detail: "byte_length exceeds usize".into(),
+            }
+        })?;
+        let slice_end = slice_start
+            .checked_add(byte_len)
+            .ok_or_else(|| WireSliceError::Protocol {
+                peer: peer_used,
+                detail: "slice range overflow".into(),
+            })?;
         if slice_end > raw_pieces_buf.len() {
             return Err(WireSliceError::Protocol {
                 peer: peer_used,
@@ -860,22 +918,53 @@ where
         match record.compression_flag {
             CompressionFlag::None => stored.to_vec(),
             CompressionFlag::ZipDeflate => {
-                let mut dec = DeflateDecoder::new(stored);
-                let mut out = Vec::with_capacity(record.uncompressed_length as usize);
+                let limit = record.uncompressed_length.saturating_add(1);
+                let init_cap = stored
+                    .len()
+                    .saturating_mul(4)
+                    .min(record.uncompressed_length as usize)
+                    .min(4 * 1024 * 1024);
+                let mut dec = DeflateDecoder::new(stored).take(limit);
+                let mut out = Vec::with_capacity(init_cap);
                 dec.read_to_end(&mut out)
                     .map_err(|source| WireSliceError::Io {
                         peer: peer_used,
                         source,
                     })?;
+                if out.len() as u64 > record.uncompressed_length {
+                    return Err(WireSliceError::UncompressedLengthMismatch {
+                        expected: record.uncompressed_length,
+                        actual: out.len() as u64,
+                    });
+                }
                 out
             }
             CompressionFlag::ZipZstd => {
-                zstd::bulk::decompress(stored, record.uncompressed_length as usize).map_err(
-                    |source| WireSliceError::Io {
+                let limit = record.uncompressed_length.saturating_add(1);
+                let init_cap = stored
+                    .len()
+                    .saturating_mul(4)
+                    .min(record.uncompressed_length as usize)
+                    .min(4 * 1024 * 1024);
+                let mut dec = zstd::stream::Decoder::new(stored)
+                    .map_err(|source| WireSliceError::Io {
                         peer: peer_used,
                         source,
-                    },
-                )?
+                    })?
+                    .take(limit);
+                let mut out = Vec::with_capacity(init_cap);
+                dec.read_to_end(&mut out)
+                    .map_err(|source| WireSliceError::Io {
+                        peer: peer_used,
+                        source,
+                    })?;
+                if out.len() as u64 > record.uncompressed_length {
+                    return Err(WireSliceError::UncompressedLengthMismatch {
+                        expected: record.uncompressed_length,
+                        actual: out.len() as u64,
+                    });
+                }
+                out
             }
             other => return Err(WireSliceError::UnsupportedCompression(other)),
         }
@@ -1086,5 +1175,58 @@ mod tests {
             .unwrap_err();
         server.join().unwrap();
         assert!(err.to_string().contains("choked"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn extract_and_verify_rejects_forged_len_and_compression_bombs() {
+        use flate2::{write::DeflateEncoder, Compression};
+
+        let peer: SocketAddr = "127.0.0.1:6881".parse().unwrap();
+        let zeros = vec![0u8; 128 * 1024];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&zeros).unwrap();
+        let deflate_payload = enc.finish().unwrap();
+        let zstd_payload = zstd::bulk::compress(&zeros, 3).unwrap();
+
+        let make_rec = |data: &[u8], flag: CompressionFlag, uncomp: u64| {
+            let mut r = make_record(data);
+            r.compression_flag = flag;
+            r.uncompressed_length = uncomp;
+            r.crc32 = None;
+            r.file_sha256 = None;
+            r.file_md5 = None;
+            r
+        };
+
+        let run = |r: &ContainerOffsetRecord, data: &[u8]| {
+            extract_and_verify_payload_with_codec_resolvers(
+                r,
+                data,
+                data.len() as u64,
+                1,
+                peer,
+                None,
+                |_| None,
+                |_| None,
+            )
+            .unwrap_err()
+        };
+
+        assert!(matches!(
+            run(&make_rec(&deflate_payload, CompressionFlag::ZipDeflate, u64::MAX), &deflate_payload),
+            WireSliceError::Protocol { .. }
+        ));
+        assert!(matches!(
+            run(&make_rec(&zstd_payload, CompressionFlag::ZipZstd, u64::MAX), &zstd_payload),
+            WireSliceError::Protocol { .. }
+        ));
+        assert!(matches!(
+            run(&make_rec(&deflate_payload, CompressionFlag::ZipDeflate, 1024), &deflate_payload),
+            WireSliceError::UncompressedLengthMismatch { .. }
+        ));
+        assert!(matches!(
+            run(&make_rec(&zstd_payload, CompressionFlag::ZipZstd, 1024), &zstd_payload),
+            WireSliceError::UncompressedLengthMismatch { .. }
+        ));
     }
 }

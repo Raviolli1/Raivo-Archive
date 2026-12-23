@@ -210,8 +210,106 @@ pub fn compute_edition_delta(
     })
 }
 
+/// Maximum allowed chapter count produced by [`apply_edition_delta`].
+pub const MAX_DELTA_CHAPTERS: usize = 8_192;
+/// Maximum allowed total block count produced by [`apply_edition_delta`].
+pub const MAX_DELTA_TOTAL_BLOCKS: usize = 250_000;
+/// Maximum allowed estimated memory footprint (`64 MiB`) reconstructed by [`apply_edition_delta`].
+pub const MAX_DELTA_RECONSTRUCTED_BYTES: usize = 64 * 1024 * 1024;
+
+fn estimate_inline_bytes(inline: &crate::model::Inline) -> usize {
+    use crate::model::Inline;
+    let base = 32usize;
+    match inline {
+        Inline::Text { v } | Inline::Code { v } => base.saturating_add(v.len()),
+        Inline::Emphasis { c }
+        | Inline::Strong { c }
+        | Inline::Superscript { c }
+        | Inline::Subscript { c } => c
+            .iter()
+            .fold(base, |acc, x| acc.saturating_add(estimate_inline_bytes(x))),
+        Inline::MathInline { source, .. } => base.saturating_add(source.len()),
+        Inline::FootnoteRef { id } => base.saturating_add(id.len()),
+        Inline::Link { href, c } => c.iter().fold(base.saturating_add(href.len()), |acc, x| {
+            acc.saturating_add(estimate_inline_bytes(x))
+        }),
+        Inline::InlineImage { asset_sha256, alt } => base
+            .saturating_add(asset_sha256.len())
+            .saturating_add(alt.len()),
+        Inline::SoftBreak => base,
+    }
+}
+
+fn estimate_inlines_bytes(inlines: &[crate::model::Inline]) -> usize {
+    inlines
+        .iter()
+        .fold(0usize, |acc, x| acc.saturating_add(estimate_inline_bytes(x)))
+}
+
+fn estimate_block_bytes(block: &Block) -> usize {
+    let base = 64usize;
+    match block {
+        Block::Heading { id, c, .. } => base
+            .saturating_add(id.as_deref().map_or(0, str::len))
+            .saturating_add(estimate_inlines_bytes(c)),
+        Block::Paragraph { c, .. } => base.saturating_add(estimate_inlines_bytes(c)),
+        Block::BlockQuote { blocks } => blocks
+            .iter()
+            .fold(base, |acc, b| acc.saturating_add(estimate_block_bytes(b))),
+        Block::Poem { title, stanzas } => {
+            let mut sum = base.saturating_add(title.as_deref().map_or(0, estimate_inlines_bytes));
+            for stanza in stanzas {
+                for line in stanza {
+                    sum = sum.saturating_add(estimate_inlines_bytes(line));
+                }
+            }
+            sum
+        }
+        Block::CodeBlock { language, code } => base
+            .saturating_add(language.as_deref().map_or(0, str::len))
+            .saturating_add(code.len()),
+        Block::MathBlock { source, label, .. } => base
+            .saturating_add(source.len())
+            .saturating_add(label.as_deref().map_or(0, str::len)),
+        Block::Table {
+            caption,
+            headers,
+            rows,
+        } => {
+            let mut sum =
+                base.saturating_add(caption.as_deref().map_or(0, estimate_inlines_bytes));
+            for row in headers.iter().chain(rows.iter()) {
+                for cell in row {
+                    sum = sum.saturating_add(estimate_inlines_bytes(cell));
+                }
+            }
+            sum
+        }
+        Block::List { items, .. } => {
+            let mut sum = base;
+            for item in items {
+                for b in item {
+                    sum = sum.saturating_add(estimate_block_bytes(b));
+                }
+            }
+            sum
+        }
+        Block::Figure {
+            asset_sha256,
+            alt,
+            caption,
+            ..
+        } => base
+            .saturating_add(asset_sha256.len())
+            .saturating_add(alt.len())
+            .saturating_add(caption.as_deref().map_or(0, estimate_inlines_bytes)),
+        Block::PageBreak { print_label, .. } => base.saturating_add(print_label.len()),
+        Block::ThematicBreak => base,
+    }
+}
+
 /// Reconstructs the target [`CanonicalBook`] from `base` + `delta`, strictly verifying both
-/// `base.edition_id` and the reconstructed `target.edition_id` SHA-256 hash.
+/// `base.edition_id`, reconstruction resource budgets, and the target `edition_id` SHA-256 hash.
 pub fn apply_edition_delta(
     base: &CanonicalBook,
     delta: &EditionDelta,
@@ -222,6 +320,12 @@ pub fn apply_edition_delta(
             delta.schema_version
         )));
     }
+    if delta.chapter_ops.len() > MAX_DELTA_CHAPTERS {
+        return Err(CanonicalError::Delta(format!(
+            "delta chapter_ops count {} exceeds safety limit {MAX_DELTA_CHAPTERS}",
+            delta.chapter_ops.len()
+        )));
+    }
     let actual_base_id = resolve_edition_id(base)?;
     if actual_base_id != delta.base_edition_id {
         return Err(CanonicalError::IntegrityMismatch {
@@ -230,7 +334,41 @@ pub fn apply_edition_delta(
         });
     }
 
-    let mut chapters = Vec::with_capacity(delta.chapter_ops.len());
+    // Precompute O(1) prefix sums of estimated block sizes per base chapter so repeated
+    // ReuseBaseChapter / CopyBaseRange ops are charged before any cloning occurs.
+    let mut base_block_prefix: Vec<Vec<usize>> = Vec::with_capacity(base.chapters.len());
+    for ch in &base.chapters {
+        let mut prefix = Vec::with_capacity(ch.blocks.len() + 1);
+        prefix.push(0usize);
+        let mut acc = 0usize;
+        for b in &ch.blocks {
+            acc = acc.saturating_add(estimate_block_bytes(b));
+            prefix.push(acc);
+        }
+        base_block_prefix.push(prefix);
+    }
+
+    let mut total_blocks = 0usize;
+    let mut total_est_bytes = 0usize;
+    let mut charge_budget = |add_blocks: usize, add_bytes: usize| -> Result<(), CanonicalError> {
+        let next_blocks = total_blocks.saturating_add(add_blocks);
+        if next_blocks > MAX_DELTA_TOTAL_BLOCKS {
+            return Err(CanonicalError::Delta(format!(
+                "delta reconstructed block count {next_blocks} exceeds safety limit {MAX_DELTA_TOTAL_BLOCKS}"
+            )));
+        }
+        let next_bytes = total_est_bytes.saturating_add(add_bytes);
+        if next_bytes > MAX_DELTA_RECONSTRUCTED_BYTES {
+            return Err(CanonicalError::Delta(format!(
+                "delta reconstructed size {next_bytes} exceeds safety limit {MAX_DELTA_RECONSTRUCTED_BYTES}"
+            )));
+        }
+        total_blocks = next_blocks;
+        total_est_bytes = next_bytes;
+        Ok(())
+    };
+
+    let mut chapters = Vec::with_capacity(delta.chapter_ops.len().min(1024));
     for op in &delta.chapter_ops {
         match op {
             ChapterDeltaOp::ReuseBaseChapter {
@@ -238,15 +376,23 @@ pub fn apply_edition_delta(
                 id,
                 title,
             } => {
-                let base_ch = base
-                    .chapters
-                    .get(*base_chapter_index as usize)
-                    .ok_or_else(|| {
-                        CanonicalError::Delta(format!(
-                            "base_chapter_index {base_chapter_index} out of bounds (len {})",
-                            base.chapters.len()
-                        ))
-                    })?;
+                let idx = *base_chapter_index as usize;
+                let base_ch = base.chapters.get(idx).ok_or_else(|| {
+                    CanonicalError::Delta(format!(
+                        "base_chapter_index {base_chapter_index} out of bounds (len {})",
+                        base.chapters.len()
+                    ))
+                })?;
+                let id_len = id.as_deref().unwrap_or(&base_ch.id).len();
+                let title_len = title.as_deref().unwrap_or(&base_ch.title).len();
+                let ch_bytes = base_block_prefix[idx]
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(id_len)
+                    .saturating_add(title_len)
+                    .saturating_add(64);
+                charge_budget(base_ch.blocks.len(), ch_bytes)?;
                 chapters.push(CanonicalChapter {
                     id: id.clone().unwrap_or_else(|| base_ch.id.clone()),
                     title: title.clone().unwrap_or_else(|| base_ch.title.clone()),
@@ -259,15 +405,15 @@ pub fn apply_edition_delta(
                 title,
                 block_ops,
             } => {
-                let base_ch = base
-                    .chapters
-                    .get(*base_chapter_index as usize)
-                    .ok_or_else(|| {
-                        CanonicalError::Delta(format!(
-                            "base_chapter_index {base_chapter_index} out of bounds (len {})",
-                            base.chapters.len()
-                        ))
-                    })?;
+                let idx = *base_chapter_index as usize;
+                let base_ch = base.chapters.get(idx).ok_or_else(|| {
+                    CanonicalError::Delta(format!(
+                        "base_chapter_index {base_chapter_index} out of bounds (len {})",
+                        base.chapters.len()
+                    ))
+                })?;
+                let prefix = &base_block_prefix[idx];
+                charge_budget(0, id.len().saturating_add(title.len()).saturating_add(64))?;
                 let mut blocks = Vec::new();
                 for bop in block_ops {
                     match bop {
@@ -282,9 +428,15 @@ pub fn apply_edition_delta(
                                     base_ch.blocks.len()
                                 )));
                             }
+                            let range_bytes = prefix[e].saturating_sub(prefix[s]);
+                            charge_budget(*len as usize, range_bytes)?;
                             blocks.extend_from_slice(&base_ch.blocks[s..e]);
                         }
                         BlockDeltaOp::InsertBlocks { blocks: inserted } => {
+                            let ins_bytes = inserted
+                                .iter()
+                                .fold(0usize, |acc, b| acc.saturating_add(estimate_block_bytes(b)));
+                            charge_budget(inserted.len(), ins_bytes)?;
                             blocks.extend_from_slice(inserted);
                         }
                     }
@@ -296,6 +448,18 @@ pub fn apply_edition_delta(
                 });
             }
             ChapterDeltaOp::FullChapter { chapter } => {
+                let ch_bytes = chapter
+                    .blocks
+                    .iter()
+                    .fold(
+                        chapter
+                            .id
+                            .len()
+                            .saturating_add(chapter.title.len())
+                            .saturating_add(64),
+                        |acc, b| acc.saturating_add(estimate_block_bytes(b)),
+                    );
+                charge_budget(chapter.blocks.len(), ch_bytes)?;
                 chapters.push(chapter.clone());
             }
         }

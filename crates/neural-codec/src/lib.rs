@@ -26,8 +26,8 @@ pub use rans::{encode_rans_symbols, RansDecoder, RansSymbol, RANS_L};
 pub use stream::{
     compress_chunked, decompress_chunked, decompress_single_chunk, inspect_rns1_header,
     ConditioningMetadata, Rns1ChunkEntry, Rns1Header, DEFAULT_NEURAL_CHUNK_BYTES,
-    MAX_NEURAL_CHUNK_BYTES, MIN_NEURAL_CHUNK_BYTES, RNS1_FLAG_INLINE_PROMPT, RNS1_MAGIC,
-    RNS1_VERSION,
+    MAX_NEURAL_CHUNK_BYTES, MAX_RNS1_CHUNKS, MAX_RNS1_PROMPT_BYTES, MAX_RNS1_TOTAL_UNCOMPRESSED,
+    MIN_NEURAL_CHUNK_BYTES, RNS1_FLAG_INLINE_PROMPT, RNS1_MAGIC, RNS1_VERSION,
 };
 pub use train::{train_rnlm_from_corpus, TrainRnlmOptions};
 

@@ -45,6 +45,12 @@ pub const RPK_FLAG_EXTERNAL_NEURAL_MODEL: u32 = 1 << 2;
 pub const MAX_RPK_FRAME_UNCOMPRESSED: usize = 64 * 1024 * 1024;
 /// Maximum allowed decompressed footer index size (`128 MiB`).
 pub const MAX_RPK_FOOTER_UNCOMPRESSED: usize = 128 * 1024 * 1024;
+/// Maximum allowed compressed footer index size (`64 MiB`).
+pub const MAX_RPK_FOOTER_COMPRESSED: u64 = 64 * 1024 * 1024;
+/// Maximum allowed inline Piece 0 Zstd dictionary size (`16 MiB`).
+pub const MAX_RPK_DICT_BYTES: u32 = 16 * 1024 * 1024;
+/// Maximum allowed wire length of a single `RPF1` frame (`52 + 64 MiB`).
+pub const MAX_RPK_FRAME_WIRE_LEN: u64 = (RPF_HEADER_LEN + MAX_RPK_FRAME_UNCOMPRESSED) as u64;
 
 /// Entry storage mode inside a decompressed solid frame.
 pub const RPK_ENTRY_KIND_FULL_RBK: u8 = 0;
@@ -326,6 +332,42 @@ pub enum RpkDecodedEntry {
     },
 }
 
+fn zstd_decompress_bounded(
+    compressed: &[u8],
+    dict: Option<&[u8]>,
+    max_len: usize,
+) -> Result<Vec<u8>, String> {
+    let limit = (max_len as u64).saturating_add(1);
+    let init_cap = compressed
+        .len()
+        .saturating_mul(4)
+        .min(max_len)
+        .min(1024 * 1024);
+    let mut out = Vec::with_capacity(init_cap);
+    match dict {
+        Some(d) => {
+            let mut dec = zstd::stream::Decoder::with_dictionary(compressed, d)
+                .map_err(|e| format!("failed to init zstd dict decompressor: {e}"))?
+                .take(limit);
+            dec.read_to_end(&mut out)
+                .map_err(|e| format!("zstd dict decompress failed: {e}"))?;
+        }
+        None => {
+            let mut dec = zstd::stream::Decoder::new(compressed)
+                .map_err(|e| format!("failed to init zstd decompressor: {e}"))?
+                .take(limit);
+            dec.read_to_end(&mut out)
+                .map_err(|e| format!("zstd decompress failed: {e}"))?;
+        }
+    }
+    if out.len() > max_len {
+        return Err(format!(
+            "zstd payload expanded beyond safety limit ({max_len} bytes)"
+        ));
+    }
+    Ok(out)
+}
+
 /// Scans a `.rpk` container in $O(1)$ tail seeks by reading the 48-byte EOF trailer
 /// and decompressing its compact [`RpkFooterIndex`].
 pub fn scan_rpk<R: Read + Seek>(reader: &mut R) -> Result<(RpkTrailer, RpkFooterIndex), RpkError> {
@@ -340,7 +382,22 @@ pub fn scan_rpk<R: Read + Seek>(reader: &mut R) -> Result<(RpkTrailer, RpkFooter
     reader.read_exact(&mut trailer_buf)?;
     let trailer = RpkTrailer::decode(&trailer_buf)?;
 
-    if trailer.footer_offset + trailer.footer_len > file_len - RPK_TRAILER_LEN as u64 {
+    if trailer.footer_offset < RPK_HEADER_LEN as u64 {
+        return Err(RpkError::InvalidFormat(
+            "footer_offset overlaps RPK1 header".into(),
+        ));
+    }
+    if trailer.footer_len == 0 || trailer.footer_len > MAX_RPK_FOOTER_COMPRESSED {
+        return Err(RpkError::InvalidFormat(format!(
+            "compressed footer length {} out of bounds (1..={MAX_RPK_FOOTER_COMPRESSED})",
+            trailer.footer_len
+        )));
+    }
+    let footer_end = trailer
+        .footer_offset
+        .checked_add(trailer.footer_len)
+        .ok_or_else(|| RpkError::InvalidFormat("footer range overflow".into()))?;
+    if footer_end > file_len - RPK_TRAILER_LEN as u64 {
         return Err(RpkError::InvalidFormat(
             "footer range exceeds .rpk file bounds".into(),
         ));
@@ -355,11 +412,19 @@ pub fn scan_rpk<R: Read + Seek>(reader: &mut R) -> Result<(RpkTrailer, RpkFooter
     let mut compressed_footer = vec![0u8; trailer.footer_len as usize];
     reader.read_exact(&mut compressed_footer)?;
 
-    let raw_footer = zstd::bulk::decompress(
+    let raw_footer = zstd_decompress_bounded(
         &compressed_footer,
+        None,
         trailer.footer_uncompressed_len as usize,
     )
     .map_err(|e| RpkError::InvalidFormat(format!("zstd footer decompress failed: {e}")))?;
+    if raw_footer.len() != trailer.footer_uncompressed_len as usize {
+        return Err(RpkError::InvalidFormat(format!(
+            "footer uncompressed length mismatch: expected {}, got {}",
+            trailer.footer_uncompressed_len,
+            raw_footer.len()
+        )));
+    }
 
     let actual_crc = crc32fast::hash(&raw_footer);
     if actual_crc != trailer.footer_crc32 {
@@ -377,8 +442,9 @@ pub fn scan_rpk<R: Read + Seek>(reader: &mut R) -> Result<(RpkTrailer, RpkFooter
         )));
     }
     if index.stats.final_rpk_bytes == 0 {
-        index.stats.final_rpk_bytes =
-            trailer.footer_offset + trailer.footer_len + RPK_TRAILER_LEN as u64;
+        index.stats.final_rpk_bytes = footer_end
+            .checked_add(RPK_TRAILER_LEN as u64)
+            .ok_or_else(|| RpkError::InvalidFormat("final_rpk_bytes overflow".into()))?;
     }
     Ok((trailer, index))
 }
@@ -390,6 +456,12 @@ pub type RpkDictionary = ([u8; 32], Vec<u8>);
 pub fn read_rpk_dictionary<R: Read + Seek>(
     reader: &mut R,
 ) -> Result<Option<RpkDictionary>, RpkError> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    if file_len < RPK_HEADER_LEN as u64 {
+        return Err(RpkError::InvalidFormat(format!(
+            ".rpk file too small for header ({file_len} bytes)"
+        )));
+    }
     reader.seek(SeekFrom::Start(0))?;
     let mut hdr_buf = [0u8; RPK_HEADER_LEN];
     reader.read_exact(&mut hdr_buf)?;
@@ -397,6 +469,21 @@ pub fn read_rpk_dictionary<R: Read + Seek>(
     if hdr.dict_len == 0 {
         return Ok(None);
     }
+    if hdr.dict_len > MAX_RPK_DICT_BYTES {
+        return Err(RpkError::InvalidFormat(format!(
+            "Zstd dictionary length {} exceeds safety limit {MAX_RPK_DICT_BYTES}",
+            hdr.dict_len
+        )));
+    }
+    let dict_end = (RPK_HEADER_LEN as u64)
+        .checked_add(hdr.dict_len as u64)
+        .ok_or_else(|| RpkError::InvalidFormat("dictionary range overflow".into()))?;
+    if dict_end > file_len {
+        return Err(RpkError::InvalidFormat(format!(
+            "Zstd dictionary range exceeds .rpk file bounds ({dict_end} > {file_len})"
+        )));
+    }
+    reader.seek(SeekFrom::Start(RPK_HEADER_LEN as u64))?;
     let mut dict = vec![0u8; hdr.dict_len as usize];
     reader.read_exact(&mut dict)?;
     let actual: [u8; 32] = Sha256::digest(&dict).into();
@@ -417,7 +504,15 @@ pub fn parse_rpk_dictionary_from_piece0(
     if hdr.dict_len == 0 {
         return Ok(None);
     }
-    let end = RPK_HEADER_LEN + hdr.dict_len as usize;
+    if hdr.dict_len > MAX_RPK_DICT_BYTES {
+        return Err(RpkError::InvalidFormat(format!(
+            "Zstd dictionary length {} exceeds safety limit {MAX_RPK_DICT_BYTES}",
+            hdr.dict_len
+        )));
+    }
+    let end = RPK_HEADER_LEN
+        .checked_add(hdr.dict_len as usize)
+        .ok_or_else(|| RpkError::InvalidFormat("Piece 0 dictionary range overflow".into()))?;
     if end > piece0_bytes.len() {
         return Err(RpkError::InvalidFormat(format!(
             "Piece 0 truncated before end of Zstd dictionary ({end} > {})",
@@ -463,7 +558,9 @@ where
     F: FnMut(CompressionFlag, &[u8; 32], &[u8], usize) -> Result<Vec<u8>, RpkError>,
 {
     let hdr = RpfFrameHeader::decode(frame_wire_bytes)?;
-    let payload_end = RPF_HEADER_LEN + hdr.compressed_len as usize;
+    let payload_end = RPF_HEADER_LEN
+        .checked_add(hdr.compressed_len as usize)
+        .ok_or_else(|| RpkError::InvalidFrame("RPF1 compressed_len overflow".into()))?;
     if payload_end > frame_wire_bytes.len() {
         return Err(RpkError::InvalidFrame(format!(
             "truncated RPF1 frame: expected {payload_end} bytes, got {}",
@@ -481,9 +578,9 @@ where
     let uncompressed = match hdr.compression_flag {
         CompressionFlag::None => compressed.to_vec(),
         CompressionFlag::ZipZstd => {
-            zstd::bulk::decompress(compressed, hdr.uncompressed_len as usize).map_err(|e| {
-                RpkError::InvalidFrame(format!("zstd solid frame decompress failed: {e}"))
-            })?
+            zstd_decompress_bounded(compressed, None, hdr.uncompressed_len as usize).map_err(
+                |e| RpkError::InvalidFrame(format!("zstd solid frame decompress failed: {e}")),
+            )?
         }
         CompressionFlag::ZstdDict => {
             let dict = dict_bytes.ok_or_else(|| RpkError::MissingDictionary {
@@ -496,11 +593,7 @@ where
                     actual: hex::encode(actual_dict_sha),
                 });
             }
-            let mut decompressor = zstd::bulk::Decompressor::with_dictionary(dict).map_err(|e| {
-                RpkError::InvalidFrame(format!("failed to init zstd dict decompressor: {e}"))
-            })?;
-            decompressor
-                .decompress(compressed, hdr.uncompressed_len as usize)
+            zstd_decompress_bounded(compressed, Some(dict), hdr.uncompressed_len as usize)
                 .map_err(|e| {
                     RpkError::InvalidFrame(format!("zstd dict frame decompress failed: {e}"))
                 })?
@@ -547,7 +640,10 @@ fn extract_entry_from_solid_block(
         });
     }
 
-    let dir_bytes_len = 2 + (entry_count as usize) * RPF_DIR_ENTRY_LEN;
+    let dir_bytes_len = (entry_count as usize)
+        .checked_mul(RPF_DIR_ENTRY_LEN)
+        .and_then(|n| n.checked_add(2))
+        .ok_or_else(|| RpkError::InvalidFrame("solid block directory size overflow".into()))?;
     if dir_bytes_len > block.len() {
         return Err(RpkError::InvalidFrame(
             "solid block truncated inside entry directory".into(),
@@ -608,5 +704,94 @@ fn extract_entry_from_solid_block(
         other => Err(RpkError::InvalidFrame(format!(
             "unknown solid frame entry kind {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn scan_rpk_rejects_footer_offset_overflow_and_invalid_bounds() {
+        let mut buf = vec![0u8; RPK_HEADER_LEN + RPK_TRAILER_LEN];
+        let hdr = RpkHeader {
+            schema_version: RPK_SCHEMA_VERSION,
+            piece_length: 16_384,
+            flags: 0,
+            dict_len: 0,
+            dict_sha256: [0u8; 32],
+        };
+        buf[..RPK_HEADER_LEN].copy_from_slice(&hdr.encode());
+        let trailer = RpkTrailer {
+            footer_offset: u64::MAX - 8,
+            footer_len: 32,
+            footer_uncompressed_len: 128,
+            footer_crc32: 0,
+            dict_offset: 0,
+            dict_len: 0,
+            piece_length: 16_384,
+            flags: 0,
+        };
+        buf[RPK_HEADER_LEN..].copy_from_slice(&trailer.encode());
+        let err = scan_rpk(&mut Cursor::new(&buf)).unwrap_err();
+        assert!(err.to_string().contains("overflow"), "unexpected error: {err}");
+
+        // footer_offset overlapping header
+        let trailer_hdr = RpkTrailer {
+            footer_offset: 0,
+            footer_len: 16,
+            ..trailer
+        };
+        buf[RPK_HEADER_LEN..].copy_from_slice(&trailer_hdr.encode());
+        let err2 = scan_rpk(&mut Cursor::new(&buf)).unwrap_err();
+        assert!(err2.to_string().contains("overlaps"), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn read_rpk_dictionary_rejects_four_gib_dict_len_without_allocating() {
+        let mut buf = vec![0u8; RPK_HEADER_LEN + RPK_TRAILER_LEN];
+        let hdr = RpkHeader {
+            schema_version: RPK_SCHEMA_VERSION,
+            piece_length: 16_384,
+            flags: RPK_FLAG_HAS_ZSTD_DICT,
+            dict_len: u32::MAX,
+            dict_sha256: [0u8; 32],
+        };
+        buf[..RPK_HEADER_LEN].copy_from_slice(&hdr.encode());
+        let err = read_rpk_dictionary(&mut Cursor::new(&buf)).unwrap_err();
+        assert!(err.to_string().contains("safety limit"), "unexpected error: {err}");
+        let err2 = parse_rpk_dictionary_from_piece0(&buf).unwrap_err();
+        assert!(err2.to_string().contains("safety limit"), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn decode_rpk_frame_entry_rejects_huge_uncompressed_len_and_zstd_bomb() {
+        let zeros = vec![0u8; 256 * 1024];
+        let comp = zstd::bulk::compress(&zeros, 3).unwrap();
+
+        let mut frame = Vec::with_capacity(RPF_HEADER_LEN + comp.len());
+        let hdr_huge = RpfFrameHeader {
+            compression_flag: CompressionFlag::ZipZstd,
+            flags: 0,
+            entry_count: 1,
+            uncompressed_len: u32::MAX,
+            compressed_len: comp.len() as u32,
+            uncompressed_crc32: 0,
+            dict_sha256: [0u8; 32],
+        };
+        frame.extend_from_slice(&hdr_huge.encode());
+        frame.extend_from_slice(&comp);
+        let err = decode_rpk_frame_entry(&frame, 0, None).unwrap_err();
+        assert!(err.to_string().contains("safety guard"), "unexpected error: {err}");
+
+        // Claim tiny uncompressed_len (1024) for 256 KiB zstd payload -> bomb rejected!
+        let hdr_bomb = RpfFrameHeader {
+            uncompressed_len: 1024,
+            ..hdr_huge
+        };
+        frame[..RPF_HEADER_LEN].copy_from_slice(&hdr_bomb.encode());
+        let err2 = decode_rpk_frame_entry(&frame, 0, None).unwrap_err();
+        assert!(err2.to_string().contains("safety limit"), "unexpected error: {err2}");
     }
 }

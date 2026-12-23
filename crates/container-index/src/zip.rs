@@ -28,6 +28,8 @@ const ZIP64_EOCD_MIN_LEN: u64 = 56;
 /// 56-byte ZIP64 EOCD record (`65_535 + 22 + 20 + 56 = 65_633` bytes).
 pub const ZIP_TAIL_WINDOW_MAX: u64 =
     MAX_ZIP_COMMENT + EOCD_MIN_LEN + ZIP64_LOCATOR_LEN + ZIP64_EOCD_MIN_LEN;
+/// Maximum allowed ZIP Central Directory byte size (`128 MiB`) to prevent allocation bombs.
+pub const MAX_ZIP_CENTRAL_DIRECTORY_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ZipScanError {
@@ -348,7 +350,12 @@ pub fn scan_zip<R: Read + Seek>(
             }
         };
 
-    // Read the entire Central Directory (typically tiny relative to payload bytes).
+    // Read the entire Central Directory (bounded to guard against corrupt/hostile multi-GB CD sizes).
+    if cd_size > MAX_ZIP_CENTRAL_DIRECTORY_BYTES {
+        return Err(ZipScanError::Corrupt(format!(
+            "ZIP Central Directory size {cd_size} exceeds safety limit {MAX_ZIP_CENTRAL_DIRECTORY_BYTES}"
+        )));
+    }
     reader.seek(SeekFrom::Start(cd_offset))?;
     let mut cd_buf = vec![0u8; cd_size as usize];
     reader.read_exact(&mut cd_buf)?;
@@ -356,7 +363,7 @@ pub fn scan_zip<R: Read + Seek>(
     let raw_entries = parse_zip_central_directory_bytes(&cd_buf, file_len)?;
 
     // Resolve exact Local File Header lengths so payload_offset is 100% exact.
-    let mut results = Vec::with_capacity(raw_entries.len());
+    let mut results = Vec::with_capacity(raw_entries.len().min(4096));
     let mut lfh = [0u8; 30];
     let mut copy_buf = if hash_payloads {
         vec![0u8; 64 * 1024]
@@ -365,7 +372,11 @@ pub fn scan_zip<R: Read + Seek>(
     };
 
     for entry in raw_entries {
-        if entry.local_header_offset + 30 > file_len {
+        let lfh_end = entry
+            .local_header_offset
+            .checked_add(30)
+            .ok_or_else(|| ZipScanError::Corrupt("LFH offset overflow".into()))?;
+        if lfh_end > file_len {
             return Err(ZipScanError::Corrupt(format!(
                 "LFH offset {} out of bounds for '{}'",
                 entry.local_header_offset, entry.path
@@ -382,9 +393,12 @@ pub fn scan_zip<R: Read + Seek>(
 
         let lfh_name_len = read_u16_le(&lfh, 26) as u64;
         let lfh_extra_len = read_u16_le(&lfh, 28) as u64;
-        let payload_offset = entry.local_header_offset + 30 + lfh_name_len + lfh_extra_len;
+        let payload_offset = lfh_end
+            .checked_add(lfh_name_len)
+            .and_then(|v| v.checked_add(lfh_extra_len))
+            .ok_or_else(|| ZipScanError::Corrupt("payload offset overflow".into()))?;
 
-        if payload_offset.saturating_add(entry.compressed_size) > file_len {
+        if payload_offset.checked_add(entry.compressed_size).is_none_or(|e| e > file_len) {
             return Err(ZipScanError::Corrupt(format!(
                 "payload range [{}..+{}) out of bounds for '{}'",
                 payload_offset, entry.compressed_size, entry.path
@@ -397,12 +411,22 @@ pub fn scan_zip<R: Read + Seek>(
             reader.seek(SeekFrom::Start(payload_offset))?;
             let limited = reader.by_ref().take(entry.compressed_size);
             let d = match compression_flag {
-                CompressionFlag::None => {
-                    hash_and_check_crc(limited, entry.crc32, &entry.path, &mut copy_buf)?
-                }
+                CompressionFlag::None => hash_and_check_crc(
+                    limited,
+                    entry.crc32,
+                    entry.uncompressed_size,
+                    &entry.path,
+                    &mut copy_buf,
+                )?,
                 CompressionFlag::ZipDeflate => {
                     let decoder = DeflateDecoder::new(limited);
-                    hash_and_check_crc(decoder, entry.crc32, &entry.path, &mut copy_buf)?
+                    hash_and_check_crc(
+                        decoder,
+                        entry.crc32,
+                        entry.uncompressed_size,
+                        &entry.path,
+                        &mut copy_buf,
+                    )?
                 }
                 _ => {
                     return Err(ZipScanError::UnsupportedCompressionForHashing {
@@ -501,17 +525,26 @@ fn apply_zip64_extra(
 }
 
 fn hash_and_check_crc<R: Read>(
-    mut stream: R,
+    stream: R,
     expected_crc: u32,
+    expected_uncompressed: u64,
     path: &str,
     buf: &mut [u8],
 ) -> Result<FileDigests, ZipScanError> {
+    let mut limited = stream.take(expected_uncompressed.saturating_add(1));
     let mut hasher = MultiHasher::new();
     let mut crc = Crc32Hasher::new();
+    let mut total_read = 0u64;
     loop {
-        let n = stream.read(buf)?;
+        let n = limited.read(buf)?;
         if n == 0 {
             break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > expected_uncompressed {
+            return Err(ZipScanError::Corrupt(format!(
+                "ZIP entry '{path}' expanded beyond declared uncompressed size {expected_uncompressed}"
+            )));
         }
         hasher.update(&buf[..n]);
         crc.update(&buf[..n]);

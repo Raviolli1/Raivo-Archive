@@ -19,6 +19,13 @@ use crate::indexer::resolve_on_disk;
 use crate::rpk::{decode_rpk_frame_entry, RpkDecodedEntry, RpkError};
 use crate::torrent::TorrentMeta;
 
+/// Maximum allowed BitTorrent piece size (`64 MiB`) when verifying a slice record.
+pub const MAX_SLICE_PIECE_LENGTH: u32 = 64 * 1024 * 1024;
+/// Maximum allowed cumulative raw piece bytes read for a single slice (`256 MiB`).
+pub const MAX_SLICE_RAW_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum allowed uncompressed output bytes for a single slice (`256 MiB`).
+pub const MAX_SLICE_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum VerifyError {
     #[error("I/O error: {0}")]
@@ -44,6 +51,8 @@ pub enum VerifyError {
     Crc32Mismatch { expected: u32, actual: u32 },
     #[error("uncompressed length mismatch: expected {expected}, got {actual}")]
     UncompressedLengthMismatch { expected: u64, actual: u64 },
+    #[error("slice safety limit exceeded: {0}")]
+    SliceLimitExceeded(String),
     #[error("SHA-256 mismatch: expected {expected}, got {actual}")]
     Sha256Mismatch { expected: String, actual: String },
     #[error("MD5 mismatch: expected {expected}, got {actual}")]
@@ -92,8 +101,29 @@ pub fn extract_and_verify_from_stream_with_dict<R: Read + Seek>(
     if record.piece_sha1_list.is_empty() {
         return Err(VerifyError::MissingPieceHashes);
     }
+    if record.piece_length == 0 || record.piece_length > MAX_SLICE_PIECE_LENGTH {
+        return Err(VerifyError::SliceLimitExceeded(format!(
+            "piece_length {} out of bounds (1..={MAX_SLICE_PIECE_LENGTH})",
+            record.piece_length
+        )));
+    }
+    if record.end_piece < record.start_piece {
+        return Err(VerifyError::SliceLimitExceeded(format!(
+            "invalid piece range {}..={}",
+            record.start_piece, record.end_piece
+        )));
+    }
+    if record.uncompressed_length > MAX_SLICE_UNCOMPRESSED_BYTES {
+        return Err(VerifyError::SliceLimitExceeded(format!(
+            "uncompressed_length {} exceeds limit {MAX_SLICE_UNCOMPRESSED_BYTES}",
+            record.uncompressed_length
+        )));
+    }
 
-    let expected_pieces = (record.end_piece - record.start_piece + 1) as usize;
+    let expected_pieces_u64 = (record.end_piece as u64 - record.start_piece as u64) + 1;
+    let expected_pieces = usize::try_from(expected_pieces_u64).map_err(|_| {
+        VerifyError::SliceLimitExceeded("piece range exceeds addressable usize".into())
+    })?;
     if record.piece_sha1_list.len() != expected_pieces {
         return Err(VerifyError::PieceHashCountMismatch {
             start: record.start_piece,
@@ -111,6 +141,12 @@ pub fn extract_and_verify_from_stream_with_dict<R: Read + Seek>(
         let piece_idx = record.start_piece + idx as u32;
         let piece_start = piece_idx as u64 * pl;
         let piece_len = pl.min(total_stream_len.saturating_sub(piece_start)) as usize;
+        let next_raw_len = (raw_pieces_buf.len() as u64).saturating_add(piece_len as u64);
+        if next_raw_len > MAX_SLICE_RAW_BYTES {
+            return Err(VerifyError::SliceLimitExceeded(format!(
+                "raw piece bytes {next_raw_len} exceeds limit {MAX_SLICE_RAW_BYTES}"
+            )));
+        }
 
         stream.seek(SeekFrom::Start(piece_start))?;
         stream.read_exact(&mut piece_buf[..piece_len])?;
@@ -127,12 +163,25 @@ pub fn extract_and_verify_from_stream_with_dict<R: Read + Seek>(
     }
 
     let raw_piece_bytes_read = raw_pieces_buf.len() as u64;
-    let slice_start = record.intra_piece_offset as usize;
+    let slice_start = usize::try_from(record.intra_piece_offset).map_err(|_| {
+        VerifyError::SliceLimitExceeded("intra_piece_offset exceeds usize".into())
+    })?;
     let stored_payload = if crate::zip::is_deferred_lfh_zip_record(record) {
         crate::zip::resolve_lfh_payload_slice(&raw_pieces_buf, slice_start, record.byte_length)
             .map_err(|e| VerifyError::ZipHeader(e.to_string()))?
     } else {
-        let slice_end = slice_start + record.byte_length as usize;
+        let byte_len = usize::try_from(record.byte_length).map_err(|_| {
+            VerifyError::SliceLimitExceeded("byte_length exceeds usize".into())
+        })?;
+        let slice_end = slice_start
+            .checked_add(byte_len)
+            .ok_or_else(|| VerifyError::SliceLimitExceeded("slice range overflow".into()))?;
+        if slice_end > raw_pieces_buf.len() {
+            return Err(VerifyError::SliceLimitExceeded(format!(
+                "slice range {slice_start}..{slice_end} exceeds read piece buffer {}",
+                raw_pieces_buf.len()
+            )));
+        }
         &raw_pieces_buf[slice_start..slice_end]
     };
 
@@ -147,13 +196,40 @@ pub fn extract_and_verify_from_stream_with_dict<R: Read + Seek>(
         match record.compression_flag {
             CompressionFlag::None => stored_payload.to_vec(),
             CompressionFlag::ZipDeflate => {
-                let mut dec = DeflateDecoder::new(stored_payload);
-                let mut out = Vec::with_capacity(record.uncompressed_length as usize);
+                let limit = record.uncompressed_length.saturating_add(1);
+                let init_cap = stored_payload
+                    .len()
+                    .saturating_mul(4)
+                    .min(record.uncompressed_length as usize)
+                    .min(4 * 1024 * 1024);
+                let mut dec = DeflateDecoder::new(stored_payload).take(limit);
+                let mut out = Vec::with_capacity(init_cap);
                 dec.read_to_end(&mut out)?;
+                if out.len() as u64 > record.uncompressed_length {
+                    return Err(VerifyError::UncompressedLengthMismatch {
+                        expected: record.uncompressed_length,
+                        actual: out.len() as u64,
+                    });
+                }
                 out
             }
             CompressionFlag::ZipZstd => {
-                zstd::bulk::decompress(stored_payload, record.uncompressed_length as usize)?
+                let limit = record.uncompressed_length.saturating_add(1);
+                let init_cap = stored_payload
+                    .len()
+                    .saturating_mul(4)
+                    .min(record.uncompressed_length as usize)
+                    .min(4 * 1024 * 1024);
+                let mut dec = zstd::stream::Decoder::new(stored_payload)?.take(limit);
+                let mut out = Vec::with_capacity(init_cap);
+                dec.read_to_end(&mut out)?;
+                if out.len() as u64 > record.uncompressed_length {
+                    return Err(VerifyError::UncompressedLengthMismatch {
+                        expected: record.uncompressed_length,
+                        actual: out.len() as u64,
+                    });
+                }
+                out
             }
             other => return Err(VerifyError::UnsupportedCompression(other)),
         }
@@ -313,5 +389,102 @@ impl Seek for VirtualTorrentStream {
         }
         self.cursor = next as u64;
         Ok(self.cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::DeflateEncoder, Compression};
+    use std::io::{Cursor, Write};
+
+    fn make_single_piece_record(
+        payload: &[u8],
+        compression_flag: CompressionFlag,
+        uncompressed_length: u64,
+    ) -> ContainerOffsetRecord {
+        let sha1: [u8; 20] = Sha1::digest(payload).into();
+        ContainerOffsetRecord {
+            file_sha256: None,
+            file_md5: None,
+            bt2_merkle_root: None,
+            v1_infohash: Some("0".repeat(40)),
+            v2_infohash: None,
+            torrent_name: "t".into(),
+            torrent_file_index: 0,
+            torrent_file_path: "f.bin".into(),
+            inner_path: None,
+            container_type: ContainerType::LooseFile,
+            piece_length: 65_536,
+            torrent_total_length: payload.len() as u64,
+            start_piece: 0,
+            end_piece: 0,
+            piece_sha1_list: vec![sha1],
+            global_byte_offset: 0,
+            container_byte_offset: 0,
+            intra_piece_offset: 0,
+            local_header_offset: None,
+            byte_length: payload.len() as u64,
+            uncompressed_length,
+            compression_flag,
+            raw_compression_method: 0,
+            crc32: None,
+        }
+    }
+
+    #[test]
+    fn extract_and_verify_rejects_slice_bombs_and_invalid_ranges() {
+        let zeros = vec![0u8; 128 * 1024];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&zeros).unwrap();
+        let deflate_payload = enc.finish().unwrap();
+        let zstd_payload = zstd::bulk::compress(&zeros, 3).unwrap();
+
+        // 1. Forged u64::MAX uncompressed_length on Deflate and Zstd
+        let r_def_max = make_single_piece_record(&deflate_payload, CompressionFlag::ZipDeflate, u64::MAX);
+        assert!(matches!(
+            extract_and_verify_from_stream(&mut Cursor::new(&deflate_payload), deflate_payload.len() as u64, &r_def_max),
+            Err(VerifyError::SliceLimitExceeded(_))
+        ));
+        let r_zst_max = make_single_piece_record(&zstd_payload, CompressionFlag::ZipZstd, u64::MAX);
+        assert!(matches!(
+            extract_and_verify_from_stream(&mut Cursor::new(&zstd_payload), zstd_payload.len() as u64, &r_zst_max),
+            Err(VerifyError::SliceLimitExceeded(_))
+        ));
+
+        // 2. Deflate bomb and Zstd bomb exceeding declared uncompressed_length
+        let r_def_bomb = make_single_piece_record(&deflate_payload, CompressionFlag::ZipDeflate, 1024);
+        assert!(matches!(
+            extract_and_verify_from_stream(&mut Cursor::new(&deflate_payload), deflate_payload.len() as u64, &r_def_bomb),
+            Err(VerifyError::UncompressedLengthMismatch { .. })
+        ));
+        let r_zst_bomb = make_single_piece_record(&zstd_payload, CompressionFlag::ZipZstd, 1024);
+        assert!(matches!(
+            extract_and_verify_from_stream(&mut Cursor::new(&zstd_payload), zstd_payload.len() as u64, &r_zst_bomb),
+            Err(VerifyError::UncompressedLengthMismatch { .. })
+        ));
+
+        // 3. Invalid piece range, piece_length == 0, and out-of-bounds intra_piece_offset
+        let mut r_bad_range = make_single_piece_record(&zstd_payload, CompressionFlag::None, 1);
+        r_bad_range.start_piece = 2;
+        r_bad_range.end_piece = 1;
+        assert!(matches!(
+            extract_and_verify_from_stream(&mut Cursor::new(&zstd_payload), zstd_payload.len() as u64, &r_bad_range),
+            Err(VerifyError::SliceLimitExceeded(_))
+        ));
+
+        let mut r_zero_pl = make_single_piece_record(&zstd_payload, CompressionFlag::None, 1);
+        r_zero_pl.piece_length = 0;
+        assert!(matches!(
+            extract_and_verify_from_stream(&mut Cursor::new(&zstd_payload), zstd_payload.len() as u64, &r_zero_pl),
+            Err(VerifyError::SliceLimitExceeded(_))
+        ));
+
+        let mut r_oob = make_single_piece_record(&zstd_payload, CompressionFlag::None, 10);
+        r_oob.intra_piece_offset = (zstd_payload.len() + 100) as u32;
+        assert!(matches!(
+            extract_and_verify_from_stream(&mut Cursor::new(&zstd_payload), zstd_payload.len() as u64, &r_oob),
+            Err(VerifyError::SliceLimitExceeded(_))
+        ));
     }
 }

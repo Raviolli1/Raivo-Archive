@@ -13,6 +13,11 @@ use tantivy_p2p_vfs::{normalize_language_code, tokenize_multilingual, CatalogDoc
 use thiserror::Error;
 use tracing::info;
 
+/// Maximum allowed decompressed offline SQLite catalog size (`4 GiB`).
+pub const MAX_OFFLINE_SQLITE_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum allowed offline catalog Zstd dictionary size (`64 MiB`).
+pub const MAX_OFFLINE_SQLITE_DICT_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum SqliteBuildError {
     #[error("I/O error: {0}")]
@@ -23,6 +28,10 @@ pub enum SqliteBuildError {
     Json(#[from] serde_json::Error),
     #[error("SHA-256 verification failed decompressing offline catalog: expected {expected}, got {actual}")]
     Sha256Mismatch { expected: String, actual: String },
+    #[error("offline catalog exceeded decompression limit of {limit} bytes")]
+    DecompressionLimitExceeded { limit: u64 },
+    #[error("offline catalog dictionary ({size} bytes) exceeds limit of {limit} bytes")]
+    DictionaryTooLarge { size: u64, limit: u64 },
 }
 
 /// Metadata manifest emitted alongside `core_catalog.sqlite.zst` and `catalog.zdict`.
@@ -266,56 +275,92 @@ pub fn build_offline_sqlite_bundle(
 }
 
 /// Decompresses `core_catalog.sqlite.zst` (optionally with `catalog.zdict`) into
-/// `dest_sqlite`, verifying the decompressed SHA-256 if `expected_sha256` is supplied.
+/// `dest_sqlite`, enforcing [`MAX_OFFLINE_SQLITE_UNCOMPRESSED_BYTES`] and verifying the
+/// decompressed SHA-256 in a sibling temp file before atomically replacing `dest_sqlite`.
 pub fn decompress_offline_sqlite_bundle(
     compressed_path: &Path,
     dict_path: Option<&Path>,
     dest_sqlite: &Path,
     expected_sha256: Option<&str>,
 ) -> Result<u64, SqliteBuildError> {
-    if let Some(parent) = dest_sqlite.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
+    decompress_offline_sqlite_bundle_with_limit(
+        compressed_path,
+        dict_path,
+        dest_sqlite,
+        expected_sha256,
+        MAX_OFFLINE_SQLITE_UNCOMPRESSED_BYTES,
+    )
+}
+
+/// Same as [`decompress_offline_sqlite_bundle`], with an explicit `max_uncompressed_bytes` limit.
+///
+/// Writes exclusively to a sibling temporary file and atomically persists to `dest_sqlite` only
+/// after decompression completes within bounds and passes `expected_sha256` verification, so any
+/// bomb or tampered bundle leaves any pre-existing `dest_sqlite` untouched.
+pub fn decompress_offline_sqlite_bundle_with_limit(
+    compressed_path: &Path,
+    dict_path: Option<&Path>,
+    dest_sqlite: &Path,
+    expected_sha256: Option<&str>,
+    max_uncompressed_bytes: u64,
+) -> Result<u64, SqliteBuildError> {
+    let dest_parent = dest_sqlite
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dest_parent)?;
 
     let in_file = File::open(compressed_path)?;
-    let mut out_file = File::create(dest_sqlite)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
     let mut hasher = Sha256::new();
     let mut total_written = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
 
+    let mut drain = |reader: &mut dyn Read| -> Result<(), SqliteBuildError> {
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let next_total = total_written
+                .checked_add(n as u64)
+                .ok_or(SqliteBuildError::DecompressionLimitExceeded {
+                    limit: max_uncompressed_bytes,
+                })?;
+            if next_total > max_uncompressed_bytes {
+                return Err(SqliteBuildError::DecompressionLimitExceeded {
+                    limit: max_uncompressed_bytes,
+                });
+            }
+            tmp.as_file_mut().write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            total_written = next_total;
+        }
+        Ok(())
+    };
+
     if let Some(dp) = dict_path {
+        let dict_len = fs::metadata(dp)?.len();
+        if dict_len > MAX_OFFLINE_SQLITE_DICT_BYTES {
+            return Err(SqliteBuildError::DictionaryTooLarge {
+                size: dict_len,
+                limit: MAX_OFFLINE_SQLITE_DICT_BYTES,
+            });
+        }
         let dict = fs::read(dp)?;
         let mut decoder =
             zstd::stream::Decoder::with_dictionary(io::BufReader::new(in_file), &dict)?;
-        loop {
-            let n = decoder.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out_file.write_all(&buf[..n])?;
-            hasher.update(&buf[..n]);
-            total_written += n as u64;
-        }
+        drain(&mut decoder)?;
     } else {
         let mut decoder = zstd::stream::Decoder::new(in_file)?;
-        loop {
-            let n = decoder.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out_file.write_all(&buf[..n])?;
-            hasher.update(&buf[..n]);
-            total_written += n as u64;
-        }
+        drain(&mut decoder)?;
     }
-    out_file.flush()?;
+    tmp.as_file_mut().flush()?;
+    tmp.as_file_mut().sync_all()?;
 
     if let Some(exp) = expected_sha256 {
         let actual = hex::encode(hasher.finalize());
         if !actual.eq_ignore_ascii_case(exp) {
-            let _ = fs::remove_file(dest_sqlite);
             return Err(SqliteBuildError::Sha256Mismatch {
                 expected: exp.to_string(),
                 actual,
@@ -323,5 +368,7 @@ pub fn decompress_offline_sqlite_bundle(
         }
     }
 
+    tmp.persist(dest_sqlite)
+        .map_err(|e| SqliteBuildError::Io(e.error))?;
     Ok(total_written)
 }

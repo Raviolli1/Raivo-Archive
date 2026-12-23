@@ -8,8 +8,9 @@ pub mod tantivy_builder;
 
 pub use parquet_input::load_documents_from_parquet;
 pub use sqlite_builder::{
-    build_offline_sqlite_bundle, decompress_offline_sqlite_bundle, CompiledOfflineCatalog,
-    OfflineBundleManifest, SqliteBuildError,
+    build_offline_sqlite_bundle, decompress_offline_sqlite_bundle,
+    decompress_offline_sqlite_bundle_with_limit, CompiledOfflineCatalog, OfflineBundleManifest,
+    SqliteBuildError, MAX_OFFLINE_SQLITE_DICT_BYTES, MAX_OFFLINE_SQLITE_UNCOMPRESSED_BYTES,
 };
 pub use tantivy_builder::{
     compile_tantivy_shard, CompileError, CompiledShard, ShardCompileOptions,
@@ -376,6 +377,49 @@ mod tests {
                 .any(|f| f.value == "en" && f.count > 0),
             "SQLite searcher must return dynamic language facets"
         );
+    }
+
+    #[test]
+    fn offline_sqlite_decompress_rejects_bomb_and_sha_mismatch_preserving_existing_db() {
+        let dir = tempdir().unwrap();
+        let bomb_src = vec![0u8; 2 * 1024 * 1024];
+        let bomb_zst = dir.path().join("bomb.sqlite.zst");
+        fs::write(&bomb_zst, zstd::bulk::compress(&bomb_src, 3).unwrap()).unwrap();
+
+        let dest_db = dir.path().join("live.sqlite");
+        let sentinel = b"LIVE_GOOD_SQLITE_DB";
+        fs::write(&dest_db, sentinel).unwrap();
+
+        // 1. Decompression limit exceeded preserves existing live.sqlite and leaves no temp file
+        let err = decompress_offline_sqlite_bundle_with_limit(
+            &bomb_zst,
+            None,
+            &dest_db,
+            None,
+            64 * 1024,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            SqliteBuildError::DecompressionLimitExceeded { .. }
+        ));
+        assert_eq!(fs::read(&dest_db).unwrap(), sentinel);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // 2. SHA-256 mismatch preserves existing live.sqlite and leaves no temp file
+        let small_zst = dir.path().join("small.sqlite.zst");
+        fs::write(&small_zst, zstd::bulk::compress(b"tampered", 3).unwrap()).unwrap();
+        let err2 = decompress_offline_sqlite_bundle_with_limit(
+            &small_zst,
+            None,
+            &dest_db,
+            Some(&"0".repeat(64)),
+            1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(matches!(err2, SqliteBuildError::Sha256Mismatch { .. }));
+        assert_eq!(fs::read(&dest_db).unwrap(), sentinel);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     /// Verifies multilingual tokenization (CJK bigrams, Spanish/French/German/Baltic diacritics,
