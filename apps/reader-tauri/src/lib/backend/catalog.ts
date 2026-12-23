@@ -67,7 +67,7 @@ export async function getAppStatus(): Promise<AppStatusSnapshot> {
   const used = preview.previewBooks.reduce((a, b) => a + b.size_bytes, 0);
   const uploaded = preview.previewBooks.reduce((a, b) => a + b.bytes_uploaded, 0);
   return {
-    app_version: '0.16.0',
+    app_version: '0.16.1',
     data_dir: '~/.local/share/org.raivoarchive.reader',
     effective_books_dir:
       preview.previewSettings.books_storage_dir ?? '~/.local/share/org.raivoarchive.reader/books',

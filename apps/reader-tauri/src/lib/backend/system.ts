@@ -280,7 +280,7 @@ export async function exportReadingStateBackup(
   const payload = {
     schema_version: 1,
     exported_at: Math.floor(Date.now() / 1000),
-    app_version: '0.16.0',
+    app_version: '0.16.1',
     device_label: deviceLabel?.trim() || null,
     reading_progress,
     annotations,

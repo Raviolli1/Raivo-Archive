@@ -471,7 +471,7 @@
           type="number"
           min="1"
           max="50000"
-          step="10"
+          step="1"
           bind:value={budgetGb}
         />
       </div>
@@ -580,7 +580,7 @@
           type="number"
           min="1"
           max="2000"
-          step="10"
+          step="1"
           bind:value={maxTorrents}
         />
       </div>

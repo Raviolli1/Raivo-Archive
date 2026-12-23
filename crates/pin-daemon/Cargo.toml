@@ -6,15 +6,18 @@ license-file.workspace = true
 description = "Library@Home headless auto-pinning daemon with BEP 33 DHT rarity balancing and fail-closed I2P SAM v3 / SOCKS5 / WireGuard privacy transports"
 
 [dependencies]
+base64.workspace = true
 container-index.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 libtorrent-bridge.workspace = true
 manifest.workspace = true
+md-5.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

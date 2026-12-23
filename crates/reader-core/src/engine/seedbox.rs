@@ -30,8 +30,9 @@ impl ReaderEngine {
         &self,
         req: SaveSeedboxConfigRequest,
     ) -> Result<SeedboxConfigView, ReaderCoreError> {
-        let normalized_url = normalize_seedbox_url(&req.url)?;
         let mut guard = lock_unpoisoned(&self.seedbox_config);
+        let effective_url = pin_daemon::http_auth::restore_redacted_url_password(&req.url, &guard.url);
+        let normalized_url = normalize_seedbox_url(&effective_url)?;
         guard.client = req.client;
         guard.url = normalized_url;
         guard.username = req

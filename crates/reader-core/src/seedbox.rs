@@ -16,8 +16,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
+use pin_daemon::http_auth::{
+    concise_error_snippet, extract_clean_origin, looks_like_html, redact_url_credentials,
+    same_host_https_upgrade_base, split_url_credentials, HttpProxyAuthSession,
+    ProxyChallengeOutcome,
+};
 use reqwest::blocking::Client;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, SET_COOKIE};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, REFERER, SET_COOKIE};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -152,7 +157,7 @@ impl SeedboxConfig {
         SeedboxConfigView {
             configured: self.is_configured(),
             client: self.client,
-            url: self.url.clone(),
+            url: redact_url_credentials(&self.url),
             username: self.username.clone(),
             has_password: self.password.as_deref().is_some_and(|p| !p.is_empty()),
             tag: self.tag.clone(),
@@ -392,21 +397,21 @@ pub fn is_loopback_http_url(url: &str) -> bool {
 }
 
 fn origin_from_url(url: &str) -> String {
-    let scheme_end = url.find("://").map(|i| i + 3).unwrap_or(0);
-    match url[scheme_end..].find('/') {
-        Some(rel) => url[..scheme_end + rel].to_owned(),
-        None => url.to_owned(),
-    }
+    extract_clean_origin(url).unwrap_or_else(|| split_url_credentials(url).clean_url)
 }
 
 fn build_http_client(
+    target_url: &str,
     socks5_proxy: Option<&str>,
     timeout: Duration,
 ) -> Result<Client, ReaderCoreError> {
     let mut builder = Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("raivo-archive/", env!("CARGO_PKG_VERSION")));
-    if let Some(proxy_addr) = socks5_proxy {
+    if is_loopback_http_url(target_url) {
+        builder = builder.no_proxy();
+    } else if let Some(proxy_addr) = socks5_proxy {
         let proxy_url = if proxy_addr.contains("://") {
             proxy_addr.to_owned()
         } else {
@@ -742,7 +747,7 @@ pub fn fetch_seedbox_status(
     timeout: Duration,
 ) -> Result<(SeedboxStatusSnapshot, HashSet<String>), ReaderCoreError> {
     let base_url = normalize_seedbox_url(&cfg.url)?;
-    let client = build_http_client(socks5_proxy, timeout)?;
+    let client = build_http_client(&base_url, socks5_proxy, timeout)?;
     let tag = if cfg.tag.trim().is_empty() {
         DEFAULT_SEEDBOX_TAG
     } else {
@@ -764,7 +769,7 @@ pub fn push_candidates_to_seedbox(
     timeout: Duration,
 ) -> Result<SeedboxPushReport, ReaderCoreError> {
     let base_url = normalize_seedbox_url(&cfg.url)?;
-    let client = build_http_client(socks5_proxy, timeout)?;
+    let client = build_http_client(&base_url, socks5_proxy, timeout)?;
     let tag = if cfg.tag.trim().is_empty() {
         DEFAULT_SEEDBOX_TAG.to_owned()
     } else {
@@ -778,8 +783,8 @@ pub fn push_candidates_to_seedbox(
 
     match cfg.client {
         SeedboxClientKind::Qbittorrent => {
-            let cookie = qbittorrent_login(&client, &base_url, cfg)?;
-            let (_, existing) = qbittorrent_fetch_status_with_cookie(&client, &base_url, &cookie, &tag)?;
+            let mut session = qbittorrent_login(&client, &base_url, cfg)?;
+            let (_, existing) = qbittorrent_fetch_status_with_session(&client, &mut session, &tag)?;
             for cand in &plan.selected {
                 if existing.contains(&cand.infohash)
                     || cand
@@ -791,7 +796,7 @@ pub fn push_candidates_to_seedbox(
                     continue;
                 }
                 let torrent_bytes = resolved_torrents.get(&cand.infohash).map(Vec::as_slice);
-                match qbittorrent_add_one(&client, &base_url, &cookie, cfg, &tag, cand, torrent_bytes) {
+                match qbittorrent_add_one(&client, &mut session, cfg, &tag, cand, torrent_bytes) {
                     Ok(()) => {
                         pushed_count += 1;
                         if torrent_bytes.is_some() {
@@ -807,7 +812,7 @@ pub fn push_candidates_to_seedbox(
                     }
                 }
             }
-            let status = qbittorrent_fetch_status_with_cookie(&client, &base_url, &cookie, &tag)
+            let status = qbittorrent_fetch_status_with_session(&client, &mut session, &tag)
                 .ok()
                 .map(|(s, _)| s);
             Ok(SeedboxPushReport {
@@ -824,10 +829,9 @@ pub fn push_candidates_to_seedbox(
             })
         }
         SeedboxClientKind::Transmission => {
-            let rpc_url = normalize_transmission_rpc_url(&base_url);
-            let mut session_id = String::new();
+            let mut session = TransmissionSession::new(&base_url, cfg);
             let (_, existing) =
-                transmission_fetch_status_with_session(&client, &rpc_url, cfg, &tag, &mut session_id)?;
+                transmission_fetch_status_with_session(&client, &mut session, &tag)?;
             for cand in &plan.selected {
                 if existing.contains(&cand.infohash)
                     || cand
@@ -841,12 +845,11 @@ pub fn push_candidates_to_seedbox(
                 let torrent_bytes = resolved_torrents.get(&cand.infohash).map(Vec::as_slice);
                 match transmission_add_one(
                     &client,
-                    &rpc_url,
+                    &mut session,
                     cfg,
                     &tag,
                     cand,
                     torrent_bytes,
-                    &mut session_id,
                 ) {
                     Ok(TransmissionAddOutcome::Added) => {
                         pushed_count += 1;
@@ -866,15 +869,9 @@ pub fn push_candidates_to_seedbox(
                     }
                 }
             }
-            let status = transmission_fetch_status_with_session(
-                &client,
-                &rpc_url,
-                cfg,
-                &tag,
-                &mut session_id,
-            )
-            .ok()
-            .map(|(s, _)| s);
+            let status = transmission_fetch_status_with_session(&client, &mut session, &tag)
+                .ok()
+                .map(|(s, _)| s);
             Ok(SeedboxPushReport {
                 client: cfg.client,
                 tag,
@@ -893,56 +890,345 @@ pub fn push_candidates_to_seedbox(
 
 // --- qBittorrent WebUI API v2 helpers ---
 
-fn qbittorrent_login(
+struct QbitAuthSession {
+    /// Normalized WebUI URL with any embedded `user:pass@` stripped.
+    base_url: String,
+    /// Session cookie(s) returned by `/api/v2/auth/login` (`SID=...` or `QBT_SID_<port>=...`).
+    cookie: Option<String>,
+    /// Optional reverse-proxy HTTP Basic / Digest authentication state.
+    proxy_auth: HttpProxyAuthSession,
+    /// Omitted by default (like Sonarr/Radarr/`curl`) so reverse proxies rewriting `Host`
+    /// do not trip qBittorrent's CSRF origin check (`HTTP 401`); auto-enabled on fallback if
+    /// an older or strict server demands `Referer`/`Origin`.
+    send_origin_headers: bool,
+}
+
+impl QbitAuthSession {
+    fn apply_headers(
+        &mut self,
+        mut req: reqwest::blocking::RequestBuilder,
+        method: &str,
+        full_url: &str,
+    ) -> reqwest::blocking::RequestBuilder {
+        if self.send_origin_headers {
+            let origin = origin_from_url(&self.base_url);
+            req = req
+                .header(REFERER, format!("{}/", self.base_url))
+                .header(ORIGIN, origin);
+        }
+        if let Some(auth) = self.proxy_auth.authorization_header(method, full_url) {
+            req = req.header(AUTHORIZATION, auth);
+        }
+        if let Some(ref c) = self.cookie {
+            req = req.header(COOKIE, c);
+        }
+        req
+    }
+}
+
+fn format_proxy_auth_error(outcome: ProxyChallengeOutcome) -> Option<ReaderCoreError> {
+    match outcome {
+        ProxyChallengeOutcome::NoProxyChallenge | ProxyChallengeOutcome::RetryWithAuth(_) => None,
+        ProxyChallengeOutcome::MissingCredentials(scheme) => Some(ReaderCoreError::InvalidRequest(
+            format!(
+                "Seedbox reverse proxy requires HTTP {scheme} authentication (HTTP 401): enter your seedbox username and password."
+            ),
+        )),
+        ProxyChallengeOutcome::CredentialsRejected(scheme) => Some(ReaderCoreError::InvalidRequest(
+            format!(
+                "Seedbox reverse proxy rejected HTTP {scheme} credentials (HTTP 401): verify your seedbox username/password (or use https://proxyuser:proxypass@host in WebUI URL if your reverse-proxy login differs from qBittorrent)."
+            ),
+        )),
+        ProxyChallengeOutcome::UnsupportedScheme(scheme) => Some(ReaderCoreError::InvalidRequest(
+            format!(
+                "Seedbox reverse proxy requires unsupported HTTP authentication scheme '{scheme}' (HTTP 401)."
+            ),
+        )),
+    }
+}
+
+fn qbittorrent_probe_version_with_session(
     client: &Client,
-    base_url: &str,
-    cfg: &SeedboxConfig,
-) -> Result<Option<String>, ReaderCoreError> {
-    let user = cfg.username.as_deref().unwrap_or("").trim();
-    let pass = cfg.password.as_deref().unwrap_or("");
-    if user.is_empty() && pass.is_empty() {
-        return Ok(None);
+    session: &mut QbitAuthSession,
+) -> Result<String, ReaderCoreError> {
+    let mut upgraded_https = false;
+    for _ in 0..4 {
+        let ver_url = format!("{}/api/v2/app/version", session.base_url);
+        let req = session.apply_headers(client.get(&ver_url), "GET", &ver_url);
+        let resp = req.send().map_err(|e| {
+            ReaderCoreError::InvalidRequest(format!(
+                "could not reach qBittorrent WebUI at {}: {e}",
+                session.base_url
+            ))
+        })?;
+        let status = resp.status();
+        let code = status.as_u16();
+        if (300..400).contains(&code) {
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if !upgraded_https {
+                if let Some(next_base) =
+                    same_host_https_upgrade_base(&session.base_url, "/api/v2/app/version", &loc)
+                {
+                    session.base_url = next_base;
+                    upgraded_https = true;
+                    continue;
+                }
+            }
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent WebUI redirected (HTTP {code} -> {loc}): check your WebUI URL or reverse-proxy login portal."
+            )));
+        }
+        if code == 401 {
+            let outcome = session.proxy_auth.handle_401(resp.headers());
+            if matches!(outcome, ProxyChallengeOutcome::RetryWithAuth(_)) {
+                continue;
+            }
+            if let Some(err) = format_proxy_auth_error(outcome) {
+                return Err(err);
+            }
+            let body = resp.text().unwrap_or_default();
+            let detail = concise_error_snippet(&body)
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent WebUI returned HTTP 401 Unauthorized at /api/v2/app/version{detail}: verify credentials and WebUI URL."
+            )));
+        }
+        if code == 403 {
+            let body = resp.text().unwrap_or_default();
+            let detail = concise_error_snippet(&body)
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent returned HTTP 403 Forbidden{detail}: check credentials or WebUI IP/host header settings."
+            )));
+        }
+        let text = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent WebUI returned HTTP {code} at /api/v2/app/version"
+            )));
+        }
+        if looks_like_html(&text) {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent WebUI URL ({}) returned an HTML page instead of the WebUI API: check the URL or subpath (e.g. /qbittorrent).",
+                session.base_url
+            )));
+        }
+        return Ok(text.trim().to_owned());
     }
 
-    let origin = origin_from_url(base_url);
+    Err(ReaderCoreError::InvalidRequest(
+        "qBittorrent WebUI version probe failed after authentication retries.".into(),
+    ))
+}
+
+fn qbittorrent_login(
+    client: &Client,
+    raw_base_url: &str,
+    cfg: &SeedboxConfig,
+) -> Result<QbitAuthSession, ReaderCoreError> {
+    let split = split_url_credentials(raw_base_url);
+    let form_user = cfg.username.as_deref().unwrap_or("").trim();
+    let form_pass = cfg.password.as_deref().unwrap_or("");
+
+    let (proxy_auth, login_user, login_pass) = match split.credentials {
+        Some((pu, pp)) => {
+            let lu = if form_user.is_empty() && form_pass.is_empty() {
+                pu.clone()
+            } else {
+                form_user.to_owned()
+            };
+            let lp = if form_user.is_empty() && form_pass.is_empty() {
+                pp.clone()
+            } else {
+                form_pass.to_owned()
+            };
+            (HttpProxyAuthSession::new(&pu, &pp, true), lu, lp)
+        }
+        None => (
+            HttpProxyAuthSession::new(form_user, form_pass, false),
+            form_user.to_owned(),
+            form_pass.to_owned(),
+        ),
+    };
+
+    let mut session = QbitAuthSession {
+        base_url: split.clean_url,
+        cookie: None,
+        proxy_auth,
+        send_origin_headers: false,
+    };
+
+    if login_user.is_empty() && login_pass.is_empty() {
+        return Ok(session);
+    }
+
     let body = format!(
         "username={}&password={}",
-        url_encode_form_value(user),
-        url_encode_form_value(pass)
+        url_encode_form_value(&login_user),
+        url_encode_form_value(&login_pass)
     );
-    let resp = client
-        .post(format!("{base_url}/api/v2/auth/login"))
-        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(REFERER, format!("{base_url}/"))
-        .header(ORIGIN, &origin)
-        .body(body)
-        .send()
-        .map_err(|e| ReaderCoreError::InvalidRequest(format!("qBittorrent login request failed: {e}")))?;
+    let mut tried_origin_fallback = false;
+    let mut upgraded_https = false;
 
-    let status = resp.status();
-    let mut cookies = Vec::new();
-    for val in resp.headers().get_all(SET_COOKIE) {
-        if let Ok(s) = val.to_str() {
-            if let Some(pair) = s.split(';').next() {
-                let p = pair.trim();
-                if !p.is_empty() {
-                    cookies.push(p.to_owned());
+    for _ in 0..6 {
+        let login_url = format!("{}/api/v2/auth/login", session.base_url);
+        let req = session
+            .apply_headers(client.post(&login_url), "POST", &login_url)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body.clone());
+        let resp = req.send().map_err(|e| {
+            ReaderCoreError::InvalidRequest(format!("qBittorrent login request failed: {e}"))
+        })?;
+
+        let status = resp.status();
+        let code = status.as_u16();
+
+        if (300..400).contains(&code) {
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if !upgraded_https {
+                if let Some(next_base) =
+                    same_host_https_upgrade_base(&session.base_url, "/api/v2/auth/login", &loc)
+                {
+                    session.base_url = next_base;
+                    upgraded_https = true;
+                    continue;
+                }
+            }
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent URL redirected (HTTP {code} -> {loc}): update the WebUI URL or check if a reverse-proxy SSO portal is intercepting API requests."
+            )));
+        }
+
+        if code == 401 {
+            let outcome = session.proxy_auth.handle_401(resp.headers());
+            if matches!(outcome, ProxyChallengeOutcome::RetryWithAuth(_)) {
+                continue;
+            }
+            if let Some(err) = format_proxy_auth_error(outcome) {
+                return Err(err);
+            }
+
+            // No `WWW-Authenticate` header => the 401 came from qBittorrent itself
+            // (qBittorrent 5.2+ bad credentials OR strict Origin/Referer CSRF check).
+            let text = resp.text().unwrap_or_default();
+            let text_low = text.trim().to_ascii_lowercase();
+            let looks_like_bad_creds = text_low.contains("fails")
+                || text_low.contains("invalid")
+                || text_low.contains("password")
+                || text_low.contains("banned");
+
+            if !session.send_origin_headers && !tried_origin_fallback && !looks_like_bad_creds {
+                session.send_origin_headers = true;
+                tried_origin_fallback = true;
+                continue;
+            }
+
+            // If reverse-proxy HTTP auth already passed, check whether qBittorrent behind it
+            // bypasses local auth (`LocalHostAuth=false`).
+            if session.proxy_auth.is_active()
+                && qbittorrent_probe_version_with_session(client, &mut session).is_ok()
+            {
+                return Ok(session);
+            }
+
+            let detail = concise_error_snippet(&text)
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent authentication failed (HTTP 401{detail}): check your qBittorrent WebUI username, password, and WebUI URL (some seedboxes use a subpath like /qbittorrent, or a separate password from your seedbox panel)."
+            )));
+        }
+
+        if code == 403 {
+            let text = resp.text().unwrap_or_default();
+            if text.to_ascii_lowercase().contains("banned") {
+                return Err(ReaderCoreError::InvalidRequest(
+                    "qBittorrent temporarily banned this IP after too many failed logins (HTTP 403): wait a few minutes or restart qBittorrent on your seedbox, then verify credentials."
+                        .into(),
+                ));
+            }
+            if !session.send_origin_headers && !tried_origin_fallback {
+                session.send_origin_headers = true;
+                tried_origin_fallback = true;
+                continue;
+            }
+            let detail = concise_error_snippet(&text)
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent returned HTTP 403 Forbidden{detail}: check credentials or WebUI Host/CSRF settings."
+            )));
+        }
+
+        if code == 404 || code == 405 {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent API endpoint not found at {}/api/v2/auth/login (HTTP {code}): check your WebUI URL (some seedboxes use a subpath such as /qbittorrent, while dedicated Easy-SSL subdomains use no subpath).",
+                session.base_url
+            )));
+        }
+
+        let mut cookies = Vec::new();
+        for val in resp.headers().get_all(SET_COOKIE) {
+            if let Ok(s) = val.to_str() {
+                if let Some(pair) = s.split(';').next() {
+                    let p = pair.trim();
+                    if !p.is_empty() {
+                        cookies.push(p.to_owned());
+                    }
                 }
             }
         }
+        let text = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            let detail = concise_error_snippet(&text)
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent authentication failed (HTTP {code}{detail}): check username, password, and WebUI URL."
+            )));
+        }
+        if text.trim().eq_ignore_ascii_case("fails.") {
+            // Proxy-authenticated seedboxes often disable qBittorrent's internal localhost auth.
+            if session.proxy_auth.is_active()
+                && qbittorrent_probe_version_with_session(client, &mut session).is_ok()
+            {
+                return Ok(session);
+            }
+            return Err(ReaderCoreError::InvalidRequest(
+                "qBittorrent rejected username or password (\"Fails.\"): verify your qBittorrent WebUI credentials (note: on some seedboxes qBittorrent has its own WebUI password separate from your seedbox panel)."
+                    .into(),
+            ));
+        }
+        if cookies.is_empty() && looks_like_html(&text) {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "qBittorrent URL ({}) returned an HTML page instead of the WebUI API: check your WebUI URL/subpath or reverse-proxy SSO settings.",
+                session.base_url
+            )));
+        }
+        if !cookies.is_empty() {
+            session.cookie = Some(cookies.join("; "));
+        }
+        return Ok(session);
     }
-    let text = resp.text().unwrap_or_default();
-    if !status.is_success() || text.trim().eq_ignore_ascii_case("fails.") {
-        return Err(ReaderCoreError::InvalidRequest(format!(
-            "qBittorrent authentication failed (HTTP {}): check username, password, and WebUI URL.",
-            status.as_u16()
-        )));
-    }
-    if cookies.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(cookies.join("; ")))
-    }
+
+    Err(ReaderCoreError::InvalidRequest(
+        "qBittorrent authentication failed after multiple proxy/header negotiation attempts."
+            .into(),
+    ))
 }
 
 fn qbittorrent_fetch_status(
@@ -951,51 +1237,41 @@ fn qbittorrent_fetch_status(
     cfg: &SeedboxConfig,
     tag: &str,
 ) -> Result<(SeedboxStatusSnapshot, HashSet<String>), ReaderCoreError> {
-    let cookie = qbittorrent_login(client, base_url, cfg)?;
-    qbittorrent_fetch_status_with_cookie(client, base_url, &cookie, tag)
+    let mut session = qbittorrent_login(client, base_url, cfg)?;
+    qbittorrent_fetch_status_with_session(client, &mut session, tag)
 }
 
-fn qbittorrent_fetch_status_with_cookie(
+fn qbittorrent_fetch_status_with_session(
     client: &Client,
-    base_url: &str,
-    cookie: &Option<String>,
+    session: &mut QbitAuthSession,
     tag: &str,
 ) -> Result<(SeedboxStatusSnapshot, HashSet<String>), ReaderCoreError> {
-    let origin = origin_from_url(base_url);
-    let mut ver_req = client
-        .get(format!("{base_url}/api/v2/app/version"))
-        .header(REFERER, format!("{base_url}/"))
-        .header(ORIGIN, &origin);
-    if let Some(c) = cookie {
-        ver_req = ver_req.header(COOKIE, c);
-    }
-    let ver_resp = ver_req.send().map_err(|e| {
-        ReaderCoreError::InvalidRequest(format!("could not reach qBittorrent WebUI at {base_url}: {e}"))
-    })?;
-    if ver_resp.status().as_u16() == 403 {
-        return Err(ReaderCoreError::InvalidRequest(
-            "qBittorrent returned HTTP 403 Forbidden: check credentials or WebUI IP/host header settings."
-                .into(),
-        ));
-    }
-    if !ver_resp.status().is_success() {
-        return Err(ReaderCoreError::InvalidRequest(format!(
-            "qBittorrent WebUI returned HTTP {} at /api/v2/app/version",
-            ver_resp.status().as_u16()
-        )));
-    }
-    let client_version = ver_resp.text().unwrap_or_default().trim().to_owned();
+    let client_version = qbittorrent_probe_version_with_session(client, session)?;
 
-    let mut list_req = client
-        .get(format!("{base_url}/api/v2/torrents/info"))
-        .header(REFERER, format!("{base_url}/"))
-        .header(ORIGIN, &origin);
-    if let Some(c) = cookie {
-        list_req = list_req.header(COOKIE, c);
+    let list_url = format!("{}/api/v2/torrents/info", session.base_url);
+    let mut list_resp = session
+        .apply_headers(client.get(&list_url), "GET", &list_url)
+        .send()
+        .map_err(|e| {
+            ReaderCoreError::InvalidRequest(format!(
+                "failed querying qBittorrent /api/v2/torrents/info: {e}"
+            ))
+        })?;
+    if list_resp.status().as_u16() == 401 {
+        let outcome = session.proxy_auth.handle_401(list_resp.headers());
+        if matches!(outcome, ProxyChallengeOutcome::RetryWithAuth(_)) {
+            list_resp = session
+                .apply_headers(client.get(&list_url), "GET", &list_url)
+                .send()
+                .map_err(|e| {
+                    ReaderCoreError::InvalidRequest(format!(
+                        "failed querying qBittorrent /api/v2/torrents/info after auth retry: {e}"
+                    ))
+                })?;
+        } else if let Some(err) = format_proxy_auth_error(outcome) {
+            return Err(err);
+        }
     }
-    let list_resp = list_req.send().map_err(|e| {
-        ReaderCoreError::InvalidRequest(format!("failed querying qBittorrent /api/v2/torrents/info: {e}"))
-    })?;
     if !list_resp.status().is_success() {
         return Err(ReaderCoreError::InvalidRequest(format!(
             "qBittorrent /api/v2/torrents/info returned HTTP {}",
@@ -1003,10 +1279,14 @@ fn qbittorrent_fetch_status_with_cookie(
         )));
     }
     let raw_bytes = list_resp.bytes().map_err(|e| {
-        ReaderCoreError::InvalidRequest(format!("failed reading qBittorrent /api/v2/torrents/info body: {e}"))
+        ReaderCoreError::InvalidRequest(format!(
+            "failed reading qBittorrent /api/v2/torrents/info body: {e}"
+        ))
     })?;
     let raw_list: Vec<serde_json::Value> = serde_json::from_slice(&raw_bytes).map_err(|e| {
-        ReaderCoreError::InvalidRequest(format!("invalid JSON from qBittorrent /api/v2/torrents/info: {e}"))
+        ReaderCoreError::InvalidRequest(format!(
+            "invalid JSON from qBittorrent /api/v2/torrents/info: {e}"
+        ))
     })?;
 
     let tag_lower = tag.to_ascii_lowercase();
@@ -1152,7 +1432,7 @@ fn qbittorrent_fetch_status_with_cookie(
             } else {
                 client_version
             },
-            url: base_url.to_owned(),
+            url: session.base_url.clone(),
             tag: tag.to_owned(),
             total_seedbox_torrents: raw_list.len(),
             managed_count: managed_torrents.len(),
@@ -1172,8 +1452,7 @@ fn qbittorrent_fetch_status_with_cookie(
 
 fn qbittorrent_add_one(
     client: &Client,
-    base_url: &str,
-    cookie: &Option<String>,
+    session: &mut QbitAuthSession,
     cfg: &SeedboxConfig,
     tag: &str,
     cand: &SeedboxCandidate,
@@ -1218,22 +1497,29 @@ fn qbittorrent_add_one(
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
 
-    let origin = origin_from_url(base_url);
-    let mut req = client
-        .post(format!("{base_url}/api/v2/torrents/add"))
-        .header(
-            CONTENT_TYPE,
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .header(REFERER, format!("{base_url}/"))
-        .header(ORIGIN, &origin)
-        .body(body);
-    if let Some(c) = cookie {
-        req = req.header(COOKIE, c);
-    }
-    let resp = req
+    let add_url = format!("{}/api/v2/torrents/add", session.base_url);
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let mut resp = session
+        .apply_headers(client.post(&add_url), "POST", &add_url)
+        .header(CONTENT_TYPE, &content_type)
+        .body(body.clone())
         .send()
         .map_err(|e| ReaderCoreError::InvalidRequest(format!("qBittorrent add failed: {e}")))?;
+    if resp.status().as_u16() == 401 {
+        let outcome = session.proxy_auth.handle_401(resp.headers());
+        if matches!(outcome, ProxyChallengeOutcome::RetryWithAuth(_)) {
+            resp = session
+                .apply_headers(client.post(&add_url), "POST", &add_url)
+                .header(CONTENT_TYPE, &content_type)
+                .body(body)
+                .send()
+                .map_err(|e| {
+                    ReaderCoreError::InvalidRequest(format!("qBittorrent add retry failed: {e}"))
+                })?;
+        } else if let Some(err) = format_proxy_auth_error(outcome) {
+            return Err(err);
+        }
+    }
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if !status.is_success() || text.trim().eq_ignore_ascii_case("fails.") {
@@ -1248,6 +1534,31 @@ fn qbittorrent_add_one(
 
 // --- Transmission RPC helpers ---
 
+struct TransmissionSession {
+    rpc_url: String,
+    session_id: String,
+    proxy_auth: HttpProxyAuthSession,
+}
+
+impl TransmissionSession {
+    fn new(raw_base_url: &str, cfg: &SeedboxConfig) -> Self {
+        let split = split_url_credentials(raw_base_url);
+        let rpc_url = normalize_transmission_rpc_url(&split.clean_url);
+        let (user, pass) = match split.credentials {
+            Some((u, p)) => (u, p),
+            None => (
+                cfg.username.as_deref().unwrap_or("").trim().to_owned(),
+                cfg.password.as_deref().unwrap_or("").to_owned(),
+            ),
+        };
+        Self {
+            rpc_url,
+            session_id: String::new(),
+            proxy_auth: HttpProxyAuthSession::new(&user, &pass, true),
+        }
+    }
+}
+
 fn normalize_transmission_rpc_url(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     if trimmed.to_ascii_lowercase().ends_with("/rpc") {
@@ -1257,61 +1568,92 @@ fn normalize_transmission_rpc_url(base_url: &str) -> String {
     }
 }
 
-fn transmission_auth_header(cfg: &SeedboxConfig) -> Option<String> {
-    let user = cfg.username.as_deref().unwrap_or("").trim();
-    let pass = cfg.password.as_deref().unwrap_or("");
-    if user.is_empty() && pass.is_empty() {
-        return None;
-    }
-    let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-    Some(format!("Basic {token}"))
-}
-
 fn transmission_rpc_call(
     client: &Client,
-    rpc_url: &str,
-    cfg: &SeedboxConfig,
-    session_id: &mut String,
+    session: &mut TransmissionSession,
     payload: &serde_json::Value,
 ) -> Result<serde_json::Value, ReaderCoreError> {
-    let auth = transmission_auth_header(cfg);
     let body_bytes = serde_json::to_vec(payload)?;
+    let mut upgraded_https = false;
 
-    for attempt in 0..2 {
+    for _ in 0..5 {
         let mut req = client
-            .post(rpc_url)
+            .post(&session.rpc_url)
             .header(CONTENT_TYPE, "application/json")
             .body(body_bytes.clone());
-        if let Some(ref a) = auth {
-            req = req.header(AUTHORIZATION, a);
+        if let Some(auth) = session
+            .proxy_auth
+            .authorization_header("POST", &session.rpc_url)
+        {
+            req = req.header(AUTHORIZATION, auth);
         }
-        if !session_id.is_empty() {
-            req = req.header("X-Transmission-Session-Id", session_id.as_str());
+        if !session.session_id.is_empty() {
+            req = req.header("X-Transmission-Session-Id", session.session_id.as_str());
         }
 
         let resp = req.send().map_err(|e| {
             ReaderCoreError::InvalidRequest(format!(
-                "could not reach Transmission RPC at {rpc_url}: {e}"
+                "could not reach Transmission RPC at {}: {e}",
+                session.rpc_url
             ))
         })?;
         let status = resp.status().as_u16();
-        if status == 409 && attempt == 0 {
+        if (300..400).contains(&status) {
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if !upgraded_https {
+                if let Some(next_rpc) =
+                    same_host_https_upgrade_base(&session.rpc_url, "", &loc)
+                {
+                    session.rpc_url = next_rpc;
+                    upgraded_https = true;
+                    continue;
+                }
+            }
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "Transmission RPC redirected (HTTP {status} -> {loc}): check your RPC URL."
+            )));
+        }
+        if status == 409 {
             if let Some(sid) = resp
                 .headers()
                 .get("x-transmission-session-id")
                 .and_then(|v| v.to_str().ok())
             {
-                *session_id = sid.trim().to_owned();
-                continue;
+                let next_sid = sid.trim().to_owned();
+                if !next_sid.is_empty() && next_sid != session.session_id {
+                    session.session_id = next_sid;
+                    continue;
+                }
             }
             return Err(ReaderCoreError::InvalidRequest(
-                "Transmission RPC returned 409 without X-Transmission-Session-Id header.".into(),
+                "Transmission RPC returned 409 without a valid X-Transmission-Session-Id header."
+                    .into(),
             ));
         }
-        if status == 401 || status == 403 {
-            return Err(ReaderCoreError::InvalidRequest(format!(
-                "Transmission RPC authentication failed (HTTP {status}): check username and password."
-            )));
+        if status == 401 {
+            let outcome = session.proxy_auth.handle_401(resp.headers());
+            if matches!(outcome, ProxyChallengeOutcome::RetryWithAuth(_)) {
+                continue;
+            }
+            if let Some(err) = format_proxy_auth_error(outcome) {
+                return Err(err);
+            }
+            return Err(ReaderCoreError::InvalidRequest(
+                "Transmission RPC authentication failed (HTTP 401): check username and password."
+                    .into(),
+            ));
+        }
+        if status == 403 {
+            return Err(ReaderCoreError::InvalidRequest(
+                "Transmission RPC authentication failed (HTTP 403): check username, password, or RPC whitelist."
+                    .into(),
+            ));
         }
         if !(200..300).contains(&status) {
             return Err(ReaderCoreError::InvalidRequest(format!(
@@ -1344,23 +1686,18 @@ fn transmission_fetch_status(
     cfg: &SeedboxConfig,
     tag: &str,
 ) -> Result<(SeedboxStatusSnapshot, HashSet<String>), ReaderCoreError> {
-    let rpc_url = normalize_transmission_rpc_url(base_url);
-    let mut session_id = String::new();
-    transmission_fetch_status_with_session(client, &rpc_url, cfg, tag, &mut session_id)
+    let mut session = TransmissionSession::new(base_url, cfg);
+    transmission_fetch_status_with_session(client, &mut session, tag)
 }
 
 fn transmission_fetch_status_with_session(
     client: &Client,
-    rpc_url: &str,
-    cfg: &SeedboxConfig,
+    session: &mut TransmissionSession,
     tag: &str,
-    session_id: &mut String,
 ) -> Result<(SeedboxStatusSnapshot, HashSet<String>), ReaderCoreError> {
     let sess = transmission_rpc_call(
         client,
-        rpc_url,
-        cfg,
-        session_id,
+        session,
         &serde_json::json!({ "method": "session-get" }),
     )?;
     let client_version = sess
@@ -1371,9 +1708,7 @@ fn transmission_fetch_status_with_session(
 
     let list_res = transmission_rpc_call(
         client,
-        rpc_url,
-        cfg,
-        session_id,
+        session,
         &serde_json::json!({
             "method": "torrent-get",
             "arguments": {
@@ -1518,7 +1853,7 @@ fn transmission_fetch_status_with_session(
             connected: true,
             client: SeedboxClientKind::Transmission,
             client_version,
-            url: rpc_url.to_owned(),
+            url: session.rpc_url.clone(),
             tag: tag.to_owned(),
             total_seedbox_torrents: raw_list.len(),
             managed_count: managed_torrents.len(),
@@ -1543,12 +1878,11 @@ enum TransmissionAddOutcome {
 
 fn transmission_add_one(
     client: &Client,
-    rpc_url: &str,
+    session: &mut TransmissionSession,
     cfg: &SeedboxConfig,
     tag: &str,
     cand: &SeedboxCandidate,
     torrent_bytes: Option<&[u8]>,
-    session_id: &mut String,
 ) -> Result<TransmissionAddOutcome, ReaderCoreError> {
     let mut args = serde_json::Map::new();
     if let Some(raw) = torrent_bytes {
@@ -1576,9 +1910,7 @@ fn transmission_add_one(
 
     let res = transmission_rpc_call(
         client,
-        rpc_url,
-        cfg,
-        session_id,
+        session,
         &serde_json::json!({
             "method": "torrent-add",
             "arguments": args,
@@ -1593,9 +1925,7 @@ fn transmission_add_one(
     if let Some(added_id) = res.pointer("/arguments/torrent-added/id").and_then(|v| v.as_i64()) {
         if let Err(err) = transmission_rpc_call(
             client,
-            rpc_url,
-            cfg,
-            session_id,
+            session,
             &serde_json::json!({
                 "method": "torrent-set",
                 "arguments": {
@@ -1781,7 +2111,8 @@ mod tests {
                 let first = req_str.lines().next().unwrap_or("");
                 let (status, extra_hdr, body) = if first.starts_with("POST /api/v2/auth/login") {
                     assert!(req_str.contains("username=alice&password=secret"));
-                    assert!(req_str.to_ascii_lowercase().contains("referer:"));
+                    assert!(!req_str.to_ascii_lowercase().contains("origin:"));
+                    assert!(!req_str.to_ascii_lowercase().contains("referer:"));
                     ("200 OK", "Set-Cookie: SID=test-sid-123; Path=/\r\n", "Ok.".to_owned())
                 } else if first.starts_with("GET /api/v2/app/version") {
                     assert!(req_str.contains("SID=test-sid-123"));
@@ -2022,5 +2353,315 @@ mod tests {
         assert!(view.has_password);
         let view_json = serde_json::to_string(&view).unwrap();
         assert!(!view_json.contains("pass123"));
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    #[test]
+    fn qbittorrent_behind_basic_auth_reverse_proxy_and_v52_204_login_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("user:seedpass")
+        );
+        let expected_basic_bg = expected_basic.clone();
+
+        thread::spawn(move || {
+            let mut handled = 0;
+            while handled < 8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                handled += 1;
+                let req_str = read_http_request(&mut stream);
+                let first = req_str.lines().next().unwrap_or("");
+                let has_basic = req_str
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case(&format!("authorization: {expected_basic_bg}")));
+
+                let (status, extra_hdr, body) = if !has_basic {
+                    (
+                        "401 Unauthorized",
+                        "WWW-Authenticate: Basic realm=\"RapidSeedbox\"\r\n",
+                        "<html>401 Authorization Required</html>".to_owned(),
+                    )
+                } else if first.starts_with("POST /api/v2/auth/login") {
+                    // Simulate qBittorrent 5.2+ returning 204 No Content + QBT_SID_<port>
+                    (
+                        "204 No Content",
+                        "Set-Cookie: QBT_SID_18180=qbt52-tok; Path=/\r\n",
+                        String::new(),
+                    )
+                } else if first.starts_with("GET /api/v2/app/version") {
+                    assert!(req_str.contains("QBT_SID_18180=qbt52-tok"));
+                    ("200 OK", "", "v5.2.1".to_owned())
+                } else if first.starts_with("GET /api/v2/torrents/info") {
+                    assert!(req_str.contains("QBT_SID_18180=qbt52-tok"));
+                    ("200 OK", "Content-Type: application/json\r\n", "[]".to_owned())
+                } else if first.starts_with("POST /api/v2/torrents/add") {
+                    assert!(req_str.contains("QBT_SID_18180=qbt52-tok"));
+                    ("200 OK", "", "Ok.".to_owned())
+                } else {
+                    ("404 Not Found", "", "not found".to_owned())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = SeedboxConfig {
+            client: SeedboxClientKind::Qbittorrent,
+            url: format!("http://{addr}"),
+            username: Some("user".into()),
+            password: Some("seedpass".into()),
+            tag: "raivo-archive".into(),
+            ..Default::default()
+        };
+
+        let ih_new = "e".repeat(40);
+        let plan = plan_seedbox_swarms(
+            vec![make_cand("Proxy Basic Swarm", &ih_new, 4096, Some(1), false)],
+            &HashSet::new(),
+            0,
+            20_000,
+            Some(10),
+            None,
+            None,
+            50,
+            vec![],
+        );
+
+        let report = push_candidates_to_seedbox(
+            &cfg,
+            &plan,
+            &HashMap::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(report.pushed_count, 1);
+        assert_eq!(report.failed_count, 0);
+        let st = report.status.unwrap();
+        assert!(st.connected);
+        assert_eq!(st.client_version, "v5.2.1");
+    }
+
+    #[test]
+    fn qbittorrent_behind_digest_auth_proxy_with_localhost_auth_bypass() {
+        use md5::{Digest as _, Md5};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let verify_digest = |method: &str, uri: &str, req_str: &str| -> bool {
+            let Some(auth_line) = req_str
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization: digest "))
+            else {
+                return false;
+            };
+            let rest = &auth_line["authorization: digest ".len()..];
+            let mut cnonce = String::new();
+            let mut nc = String::new();
+            let mut response = String::new();
+            let mut got_uri = String::new();
+            for part in rest.split(',') {
+                if let Some((k, v)) = part.trim().split_once('=') {
+                    let val = v.trim().trim_matches('"').to_owned();
+                    match k.trim() {
+                        "cnonce" => cnonce = val,
+                        "nc" => nc = val,
+                        "response" => response = val,
+                        "uri" => got_uri = val,
+                        _ => {}
+                    }
+                }
+            }
+            if got_uri != uri {
+                return false;
+            }
+            let ha1 = hex::encode(Md5::digest(b"user:SeedboxRealm:digestpw"));
+            let ha2 = hex::encode(Md5::digest(format!("{method}:{uri}").as_bytes()));
+            let expected = hex::encode(Md5::digest(
+                format!("{ha1}:nonce-42:{nc}:{cnonce}:auth:{ha2}").as_bytes(),
+            ));
+            response == expected
+        };
+
+        thread::spawn(move || {
+            let mut handled = 0;
+            while handled < 6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                handled += 1;
+                let req_str = read_http_request(&mut stream);
+                let first = req_str.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let uri = parts.next().unwrap_or("");
+
+                let (status, extra_hdr, body) = if !verify_digest(method, uri, &req_str) {
+                    (
+                        "401 Unauthorized",
+                        "WWW-Authenticate: Digest realm=\"SeedboxRealm\", nonce=\"nonce-42\", qop=\"auth\"\r\n",
+                        "Unauthorized".to_owned(),
+                    )
+                } else if uri == "/api/v2/auth/login" {
+                    // Simulate LocalHostAuth=false where qBit rejects form login with Fails.,
+                    // but allows /api/v2/app/version and /api/v2/torrents/info directly once
+                    // Nginx Digest Auth passes.
+                    ("200 OK", "", "Fails.".to_owned())
+                } else if uri == "/api/v2/app/version" {
+                    ("200 OK", "", "v5.0.3".to_owned())
+                } else if uri == "/api/v2/torrents/info" {
+                    ("200 OK", "Content-Type: application/json\r\n", "[]".to_owned())
+                } else {
+                    ("404 Not Found", "", "not found".to_owned())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = SeedboxConfig {
+            client: SeedboxClientKind::Qbittorrent,
+            url: format!("http://{addr}"),
+            username: Some("user".into()),
+            password: Some("digestpw".into()),
+            tag: "raivo-archive".into(),
+            ..Default::default()
+        };
+
+        let (snap, _) = fetch_seedbox_status(&cfg, None, Duration::from_secs(5)).unwrap();
+        assert!(snap.connected);
+        assert_eq!(snap.client_version, "v5.0.3");
+    }
+
+    #[test]
+    fn qbittorrent_separate_url_proxy_creds_and_strict_referer_fallback_never_leak_secret() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_proxy = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("proxyuser:proxypass")
+        );
+        let expected_proxy_bg = expected_proxy.clone();
+
+        thread::spawn(move || {
+            let mut handled = 0;
+            while handled < 6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                handled += 1;
+                let req_str = read_http_request(&mut stream);
+                let first = req_str.lines().next().unwrap_or("");
+                assert!(
+                    req_str
+                        .lines()
+                        .any(|l| l.eq_ignore_ascii_case(&format!("authorization: {expected_proxy_bg}"))),
+                    "missing separate proxy Basic auth header"
+                );
+                // Ensure Referer/Origin never leak embedded proxy credentials!
+                for line in req_str.lines() {
+                    let low = line.to_ascii_lowercase();
+                    if low.starts_with("referer:") || low.starts_with("origin:") {
+                        assert!(!line.contains("proxypass"));
+                        assert!(!line.contains("proxyuser"));
+                    }
+                }
+
+                let has_referer = req_str.to_ascii_lowercase().contains("referer:");
+                let (status, extra_hdr, body) = if first.starts_with("POST /api/v2/auth/login") {
+                    if !has_referer {
+                        // Simulate a strict server requiring Referer on login.
+                        ("401 Unauthorized", "", "Unauthorized".to_owned())
+                    } else {
+                        assert!(req_str.contains("username=qbituser&password=qbitpass"));
+                        ("200 OK", "Set-Cookie: SID=dual-auth-sid; Path=/\r\n", "Ok.".to_owned())
+                    }
+                } else if first.starts_with("GET /api/v2/app/version") {
+                    assert!(has_referer);
+                    assert!(req_str.contains("SID=dual-auth-sid"));
+                    ("200 OK", "", "v4.6.5".to_owned())
+                } else if first.starts_with("GET /api/v2/torrents/info") {
+                    assert!(req_str.contains("SID=dual-auth-sid"));
+                    ("200 OK", "Content-Type: application/json\r\n", "[]".to_owned())
+                } else {
+                    ("404 Not Found", "", "not found".to_owned())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = SeedboxConfig {
+            client: SeedboxClientKind::Qbittorrent,
+            url: format!("http://proxyuser:proxypass@{addr}"),
+            username: Some("qbituser".into()),
+            password: Some("qbitpass".into()),
+            tag: "raivo-archive".into(),
+            ..Default::default()
+        };
+
+        let view = cfg.to_view();
+        assert!(!view.url.contains("proxypass"));
+
+        let (snap, _) = fetch_seedbox_status(&cfg, None, Duration::from_secs(5)).unwrap();
+        assert!(snap.connected);
+        assert_eq!(snap.client_version, "v4.6.5");
+        assert!(!snap.url.contains("proxypass"));
+        assert!(!snap.url.contains("proxyuser"));
     }
 }

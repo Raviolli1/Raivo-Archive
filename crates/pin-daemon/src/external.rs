@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderValue, COOKIE, ORIGIN, REFERER};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, LOCATION, ORIGIN, REFERER};
 use serde::Deserialize;
 use tracing::{info, warn};
 
@@ -22,6 +22,10 @@ use crate::balancer::SwarmCandidate;
 use crate::bep33::{SwarmScrapeEstimate, SwarmScraper};
 use crate::daemon::PinnedShardRecord;
 use crate::error::PinDaemonError;
+use crate::http_auth::{
+    concise_error_snippet, extract_clean_origin, looks_like_html, same_host_https_upgrade_base,
+    split_url_credentials, HttpProxyAuthSession, ProxyChallengeOutcome,
+};
 
 pub const DEFAULT_QBIT_TAG: &str = "raivo-archive";
 const QBIT_STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -291,6 +295,10 @@ impl WatchDirDriver {
 pub struct QbittorrentDriver {
     cfg: QbittorrentBackendConfig,
     base_url: String,
+    login_username: String,
+    login_password: String,
+    proxy_auth: HttpProxyAuthSession,
+    send_origin_headers: bool,
     client: Client,
     cookie_header: Option<String>,
     client_version: String,
@@ -334,14 +342,60 @@ struct QbitTorrentInfoRaw {
     tags: String,
 }
 
+fn format_qbit_proxy_error(outcome: ProxyChallengeOutcome) -> Option<PinDaemonError> {
+    match outcome {
+        ProxyChallengeOutcome::NoProxyChallenge | ProxyChallengeOutcome::RetryWithAuth(_) => None,
+        ProxyChallengeOutcome::MissingCredentials(scheme) => Some(PinDaemonError::ExternalBackend(
+            format!(
+                "reverse proxy requires HTTP {scheme} authentication (HTTP 401): supply --qbittorrent-user and --qbittorrent-pass"
+            ),
+        )),
+        ProxyChallengeOutcome::CredentialsRejected(scheme) => Some(PinDaemonError::ExternalBackend(
+            format!(
+                "reverse proxy rejected HTTP {scheme} credentials (HTTP 401): verify seedbox credentials (or embed https://proxyuser:proxypass@host in --qbittorrent-url if proxy auth differs from qBittorrent)"
+            ),
+        )),
+        ProxyChallengeOutcome::UnsupportedScheme(scheme) => Some(PinDaemonError::ExternalBackend(
+            format!(
+                "reverse proxy requires unsupported HTTP authentication scheme '{scheme}' (HTTP 401)"
+            ),
+        )),
+    }
+}
+
 impl QbittorrentDriver {
     pub fn connect(cfg: QbittorrentBackendConfig) -> Result<Self, PinDaemonError> {
-        let base_url = cfg.normalized_url();
-        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+        let raw_url = cfg.normalized_url();
+        if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
             return Err(PinDaemonError::InvalidConfig(format!(
-                "invalid --qbittorrent-url '{base_url}' (must start with http:// or https://)"
+                "invalid --qbittorrent-url '{raw_url}' (must start with http:// or https://)"
             )));
         }
+
+        let split = split_url_credentials(&raw_url);
+        let base_url = split.clean_url;
+        let form_user = cfg.username.as_deref().unwrap_or("").trim();
+        let form_pass = cfg.password.as_deref().unwrap_or("");
+        let (proxy_auth, login_username, login_password) = match split.credentials {
+            Some((pu, pp)) => {
+                let lu = if form_user.is_empty() && form_pass.is_empty() {
+                    pu.clone()
+                } else {
+                    form_user.to_owned()
+                };
+                let lp = if form_user.is_empty() && form_pass.is_empty() {
+                    pp.clone()
+                } else {
+                    form_pass.to_owned()
+                };
+                (HttpProxyAuthSession::new(&pu, &pp, true), lu, lp)
+            }
+            None => (
+                HttpProxyAuthSession::new(form_user, form_pass, false),
+                form_user.to_owned(),
+                form_pass.to_owned(),
+            ),
+        };
 
         let mut builder = Client::builder()
             .timeout(cfg.timeout)
@@ -372,6 +426,10 @@ impl QbittorrentDriver {
         let mut driver = Self {
             cfg,
             base_url,
+            login_username,
+            login_password,
+            proxy_auth,
+            send_origin_headers: false,
             client,
             cookie_header: None,
             client_version: String::new(),
@@ -394,14 +452,21 @@ impl QbittorrentDriver {
         &self.client_version
     }
 
-    fn base_headers(&self) -> HeaderMap {
+    fn request_headers(&mut self, method: &str, full_url: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        if let Ok(val) = HeaderValue::from_str(&format!("{}/", self.base_url)) {
-            headers.insert(REFERER, val);
+        if self.send_origin_headers {
+            if let Ok(val) = HeaderValue::from_str(&format!("{}/", self.base_url)) {
+                headers.insert(REFERER, val);
+            }
+            if let Some(origin) = extract_clean_origin(&self.base_url) {
+                if let Ok(val) = HeaderValue::from_str(&origin) {
+                    headers.insert(ORIGIN, val);
+                }
+            }
         }
-        if let Some(origin) = extract_origin(&self.base_url) {
-            if let Ok(val) = HeaderValue::from_str(&origin) {
-                headers.insert(ORIGIN, val);
+        if let Some(auth) = self.proxy_auth.authorization_header(method, full_url) {
+            if let Ok(val) = HeaderValue::from_str(&auth) {
+                headers.insert(AUTHORIZATION, val);
             }
         }
         if let Some(ref cookie) = self.cookie_header {
@@ -412,84 +477,232 @@ impl QbittorrentDriver {
         headers
     }
 
+    fn probe_version(&mut self) -> Result<String, PinDaemonError> {
+        let mut upgraded_https = false;
+        for _ in 0..4 {
+            let ver_url = format!("{}/api/v2/app/version", self.base_url);
+            let headers = self.request_headers("GET", &ver_url);
+            let resp = self
+                .client
+                .get(&ver_url)
+                .headers(headers)
+                .send()
+                .map_err(|e| {
+                    PinDaemonError::ExternalBackend(format!(
+                        "qBittorrent version probe failed at {}: {e}",
+                        self.base_url
+                    ))
+                })?;
+            let status = resp.status();
+            let code = status.as_u16();
+            if (300..400).contains(&code) {
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if !upgraded_https {
+                    if let Some(next_base) =
+                        same_host_https_upgrade_base(&self.base_url, "/api/v2/app/version", &loc)
+                    {
+                        self.base_url = next_base;
+                        upgraded_https = true;
+                        continue;
+                    }
+                }
+                return Err(PinDaemonError::ExternalBackend(format!(
+                    "qBittorrent version probe redirected (HTTP {code} -> {loc})"
+                )));
+            }
+            if code == 401 {
+                let outcome = self.proxy_auth.handle_401(resp.headers());
+                if matches!(outcome, ProxyChallengeOutcome::RetryWithAuth(_)) {
+                    continue;
+                }
+                if let Some(err) = format_qbit_proxy_error(outcome) {
+                    return Err(err);
+                }
+            }
+            let text = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                let detail = concise_error_snippet(&text)
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                return Err(PinDaemonError::ExternalBackend(format!(
+                    "qBittorrent version probe rejected (HTTP {code}){detail}"
+                )));
+            }
+            if looks_like_html(&text) {
+                return Err(PinDaemonError::ExternalBackend(format!(
+                    "qBittorrent URL {} returned HTML instead of WebUI API (check subpath)",
+                    self.base_url
+                )));
+            }
+            return Ok(text.trim().to_owned());
+        }
+        Err(PinDaemonError::ExternalBackend(
+            "qBittorrent version probe failed after auth retries".into(),
+        ))
+    }
+
     fn login(&mut self) -> Result<(), PinDaemonError> {
-        let user = self.cfg.username.as_deref().unwrap_or("");
-        let pass = self.cfg.password.as_deref().unwrap_or("");
-        if user.is_empty() && pass.is_empty() {
+        if self.login_username.is_empty() && self.login_password.is_empty() {
             return Ok(());
         }
 
-        let login_url = format!("{}/api/v2/auth/login", self.base_url);
         let body = format!(
             "username={}&password={}",
-            url_encode(user),
-            url_encode(pass)
+            url_encode(&self.login_username),
+            url_encode(&self.login_password)
         );
-        let resp = self
-            .client
-            .post(&login_url)
-            .headers(self.base_headers())
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .map_err(|e| {
-                PinDaemonError::ExternalBackend(format!(
-                    "could not reach qBittorrent WebUI at {}: {e}",
+        let mut tried_origin_fallback = false;
+        let mut upgraded_https = false;
+
+        for _ in 0..6 {
+            let login_url = format!("{}/api/v2/auth/login", self.base_url);
+            let headers = self.request_headers("POST", &login_url);
+            let resp = self
+                .client
+                .post(&login_url)
+                .headers(headers)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(body.clone())
+                .send()
+                .map_err(|e| {
+                    PinDaemonError::ExternalBackend(format!(
+                        "could not reach qBittorrent WebUI at {}: {e}",
+                        self.base_url
+                    ))
+                })?;
+
+            let status = resp.status();
+            let code = status.as_u16();
+            if (300..400).contains(&code) {
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if !upgraded_https {
+                    if let Some(next_base) =
+                        same_host_https_upgrade_base(&self.base_url, "/api/v2/auth/login", &loc)
+                    {
+                        self.base_url = next_base;
+                        upgraded_https = true;
+                        continue;
+                    }
+                }
+                return Err(PinDaemonError::ExternalBackend(format!(
+                    "qBittorrent login redirected (HTTP {code} -> {loc})"
+                )));
+            }
+
+            if code == 401 {
+                let outcome = self.proxy_auth.handle_401(resp.headers());
+                if matches!(outcome, ProxyChallengeOutcome::RetryWithAuth(_)) {
+                    continue;
+                }
+                if let Some(err) = format_qbit_proxy_error(outcome) {
+                    return Err(err);
+                }
+
+                let text = resp.text().unwrap_or_default();
+                let low = text.trim().to_ascii_lowercase();
+                let looks_like_bad_creds = low.contains("fails")
+                    || low.contains("invalid")
+                    || low.contains("password")
+                    || low.contains("banned");
+                if !self.send_origin_headers && !tried_origin_fallback && !looks_like_bad_creds {
+                    self.send_origin_headers = true;
+                    tried_origin_fallback = true;
+                    continue;
+                }
+                if self.proxy_auth.is_active() && self.probe_version().is_ok() {
+                    return Ok(());
+                }
+                let detail = concise_error_snippet(&text)
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                return Err(PinDaemonError::ExternalBackend(format!(
+                    "qBittorrent login rejected at {} (HTTP 401){detail}",
                     self.base_url
-                ))
-            })?;
+                )));
+            }
 
-        let status = resp.status();
-        let cookies: Vec<String> = resp
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .filter_map(|raw| raw.split(';').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        let text = resp.text().unwrap_or_default();
+            if code == 403 {
+                let text = resp.text().unwrap_or_default();
+                if !text.to_ascii_lowercase().contains("banned")
+                    && !self.send_origin_headers
+                    && !tried_origin_fallback
+                {
+                    self.send_origin_headers = true;
+                    tried_origin_fallback = true;
+                    continue;
+                }
+                let detail = concise_error_snippet(&text)
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                return Err(PinDaemonError::ExternalBackend(format!(
+                    "qBittorrent login rejected at {} (HTTP 403){detail}",
+                    self.base_url
+                )));
+            }
 
-        if !status.is_success() || text.trim().eq_ignore_ascii_case("Fails.") {
-            return Err(PinDaemonError::ExternalBackend(format!(
-                "qBittorrent login rejected at {} (HTTP {}): {}",
-                self.base_url,
-                status.as_u16(),
-                text.trim()
-            )));
+            let cookies: Vec<String> = resp
+                .headers()
+                .get_all(reqwest::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .filter_map(|raw| raw.split(';').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            let text = resp.text().unwrap_or_default();
+
+            if !status.is_success() {
+                let detail = concise_error_snippet(&text)
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                return Err(PinDaemonError::ExternalBackend(format!(
+                    "qBittorrent login rejected at {} (HTTP {code}){detail}",
+                    self.base_url
+                )));
+            }
+            if text.trim().eq_ignore_ascii_case("Fails.") {
+                if self.proxy_auth.is_active() && self.probe_version().is_ok() {
+                    return Ok(());
+                }
+                return Err(PinDaemonError::ExternalBackend(format!(
+                    "qBittorrent login rejected at {} (HTTP {code}): Fails.",
+                    self.base_url
+                )));
+            }
+            if cookies.is_empty() && looks_like_html(&text) {
+                return Err(PinDaemonError::ExternalBackend(format!(
+                    "qBittorrent URL {} returned HTML instead of WebUI API (check subpath)",
+                    self.base_url
+                )));
+            }
+            if !cookies.is_empty() {
+                self.cookie_header = Some(cookies.join("; "));
+            }
+            return Ok(());
         }
-        if !cookies.is_empty() {
-            self.cookie_header = Some(cookies.join("; "));
-        }
-        Ok(())
+
+        Err(PinDaemonError::ExternalBackend(format!(
+            "qBittorrent login failed at {} after auth retries",
+            self.base_url
+        )))
     }
 
     pub fn login_and_probe(&mut self) -> Result<String, PinDaemonError> {
         self.login()?;
-        let ver_url = format!("{}/api/v2/app/version", self.base_url);
-        let resp = self
-            .client
-            .get(&ver_url)
-            .headers(self.base_headers())
-            .send()
-            .map_err(|e| {
-                PinDaemonError::ExternalBackend(format!(
-                    "qBittorrent version probe failed at {}: {e}",
-                    self.base_url
-                ))
-            })?;
-        let status = resp.status();
-        let text = resp.text().unwrap_or_default();
-        if !status.is_success() {
-            return Err(PinDaemonError::ExternalBackend(format!(
-                "qBittorrent version probe rejected (HTTP {}): {}",
-                status.as_u16(),
-                text.trim()
-            )));
-        }
-        self.client_version = text.trim().to_owned();
+        self.client_version = self.probe_version()?;
         Ok(self.client_version.clone())
     }
 
@@ -504,21 +717,42 @@ impl QbittorrentDriver {
         }
 
         let info_url = format!("{}/api/v2/torrents/info", self.base_url);
+        let headers = self.request_headers("GET", &info_url);
         let mut resp = self
             .client
             .get(&info_url)
-            .headers(self.base_headers())
+            .headers(headers)
             .send()
             .map_err(|e| {
                 PinDaemonError::ExternalBackend(format!("qBittorrent torrents/info failed: {e}"))
             })?;
 
+        if resp.status().as_u16() == 401 {
+            let outcome = self.proxy_auth.handle_401(resp.headers());
+            if matches!(outcome, ProxyChallengeOutcome::RetryWithAuth(_)) {
+                let retry_headers = self.request_headers("GET", &info_url);
+                resp = self
+                    .client
+                    .get(&info_url)
+                    .headers(retry_headers)
+                    .send()
+                    .map_err(|e| {
+                        PinDaemonError::ExternalBackend(format!(
+                            "qBittorrent torrents/info retry failed: {e}"
+                        ))
+                    })?;
+            } else if let Some(err) = format_qbit_proxy_error(outcome) {
+                return Err(err);
+            }
+        }
+
         if resp.status().as_u16() == 403 {
             self.login()?;
+            let retry_headers = self.request_headers("GET", &info_url);
             resp = self
                 .client
                 .get(&info_url)
-                .headers(self.base_headers())
+                .headers(retry_headers)
                 .send()
                 .map_err(|e| {
                     PinDaemonError::ExternalBackend(format!(
@@ -638,10 +872,11 @@ impl QbittorrentDriver {
         );
 
         let add_url = format!("{}/api/v2/torrents/add", self.base_url);
+        let headers = self.request_headers("POST", &add_url);
         let mut resp = self
             .client
             .post(&add_url)
-            .headers(self.base_headers())
+            .headers(headers)
             .header("Content-Type", &content_type)
             .body(body.clone())
             .send()
@@ -649,12 +884,34 @@ impl QbittorrentDriver {
                 PinDaemonError::ExternalBackend(format!("qBittorrent torrents/add failed: {e}"))
             })?;
 
+        if resp.status().as_u16() == 401 {
+            let outcome = self.proxy_auth.handle_401(resp.headers());
+            if matches!(outcome, ProxyChallengeOutcome::RetryWithAuth(_)) {
+                let retry_headers = self.request_headers("POST", &add_url);
+                resp = self
+                    .client
+                    .post(&add_url)
+                    .headers(retry_headers)
+                    .header("Content-Type", &content_type)
+                    .body(body.clone())
+                    .send()
+                    .map_err(|e| {
+                        PinDaemonError::ExternalBackend(format!(
+                            "qBittorrent torrents/add retry failed: {e}"
+                        ))
+                    })?;
+            } else if let Some(err) = format_qbit_proxy_error(outcome) {
+                return Err(err);
+            }
+        }
+
         if resp.status().as_u16() == 403 {
             self.login()?;
+            let retry_headers = self.request_headers("POST", &add_url);
             resp = self
                 .client
                 .post(&add_url)
-                .headers(self.base_headers())
+                .headers(retry_headers)
                 .header("Content-Type", &content_type)
                 .body(body)
                 .send()
@@ -702,10 +959,11 @@ impl QbittorrentDriver {
             }
         );
 
+        let headers = self.request_headers("POST", &del_url);
         let mut resp = self
             .client
             .post(&del_url)
-            .headers(self.base_headers())
+            .headers(headers)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(body.clone())
             .send()
@@ -713,12 +971,34 @@ impl QbittorrentDriver {
                 PinDaemonError::ExternalBackend(format!("qBittorrent torrents/delete failed: {e}"))
             })?;
 
+        if resp.status().as_u16() == 401 {
+            let outcome = self.proxy_auth.handle_401(resp.headers());
+            if matches!(outcome, ProxyChallengeOutcome::RetryWithAuth(_)) {
+                let retry_headers = self.request_headers("POST", &del_url);
+                resp = self
+                    .client
+                    .post(&del_url)
+                    .headers(retry_headers)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(body.clone())
+                    .send()
+                    .map_err(|e| {
+                        PinDaemonError::ExternalBackend(format!(
+                            "qBittorrent torrents/delete retry failed: {e}"
+                        ))
+                    })?;
+            } else if let Some(err) = format_qbit_proxy_error(outcome) {
+                return Err(err);
+            }
+        }
+
         if resp.status().as_u16() == 403 {
             self.login()?;
+            let retry_headers = self.request_headers("POST", &del_url);
             resp = self
                 .client
                 .post(&del_url)
-                .headers(self.base_headers())
+                .headers(retry_headers)
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .body(body)
                 .send()
@@ -816,15 +1096,6 @@ fn is_loopback_http_url(url: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
-fn extract_origin(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split('/').next()?;
-    if authority.is_empty() {
-        return None;
-    }
-    Some(format!("{scheme}://{authority}"))
-}
-
 fn url_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
@@ -899,3 +1170,80 @@ fn build_qbit_add_multipart(
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn qbittorrent_driver_negotiates_reverse_proxy_basic_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("user:rpass")
+        );
+        let expected_bg = expected.clone();
+
+        thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+                let authed = req
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case(&format!("authorization: {expected_bg}")));
+
+                let (status, extra_hdr, body) = if !authed {
+                    (
+                        "401 Unauthorized",
+                        "WWW-Authenticate: Basic realm=\"Seedbox\"\r\n",
+                        "Unauthorized".to_owned(),
+                    )
+                } else if first.starts_with("POST /api/v2/auth/login") {
+                    ("200 OK", "Set-Cookie: SID=pin-sid; Path=/\r\n", "Ok.".to_owned())
+                } else if first.starts_with("GET /api/v2/app/version") {
+                    assert!(req.contains("SID=pin-sid"));
+                    ("200 OK", "", "v5.1.0".to_owned())
+                } else if first.starts_with("GET /api/v2/torrents/info") {
+                    assert!(req.contains("SID=pin-sid"));
+                    ("200 OK", "Content-Type: application/json\r\n", "[]".to_owned())
+                } else {
+                    ("404 Not Found", "", "not found".to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut driver = QbittorrentDriver::connect(QbittorrentBackendConfig {
+            url: format!("http://{addr}"),
+            username: Some("user".into()),
+            password: Some("rpass".into()),
+            tag: DEFAULT_QBIT_TAG.into(),
+            category: None,
+            save_path: None,
+            paused: false,
+            delete_files_on_evict: false,
+            http_proxy: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        assert_eq!(driver.client_version(), "v5.1.0");
+        assert!(driver.list_torrents(true).unwrap().is_empty());
+    }
+}
+

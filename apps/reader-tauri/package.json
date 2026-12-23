@@ -1,7 +1,7 @@
 {
   "name": "raivo-archive-reader-ui",
   "private": true,
-  "version": "0.16.0",
+  "version": "0.16.1",
   "license": "SEE LICENSE IN ../../LICENSE",
   "type": "module",
   "scripts": {

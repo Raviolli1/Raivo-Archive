@@ -16,6 +16,7 @@ pub mod curator_source;
 pub mod daemon;
 pub mod error;
 pub mod external;
+pub mod http_auth;
 pub mod privacy;
 pub mod tracker_source;
 

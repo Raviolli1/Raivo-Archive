@@ -824,7 +824,7 @@
             <h2 style="margin: 0;">{t('version.panel_title')}</h2>
           </div>
           <div class="meta-line">
-            <span class="mono">v{status?.app_version ?? '0.16.0'}</span>
+            <span class="mono">v{status?.app_version ?? '0.16.1'}</span>
             {#if updateInfo?.update_available}
               <span class="tag tag-accent">{t('version.update_available', { tag: updateInfo.latest_tag })}</span>
             {:else if updateInfo}
