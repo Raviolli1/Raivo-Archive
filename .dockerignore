@@ -1,0 +1,14 @@
+.git
+target
+apps/reader-tauri/node_modules
+apps/reader-tauri/dist
+apps/reader-tauri/src-tauri/target
+pipeline/.venv
+pipeline/__pycache__
+**/__pycache__
+*.log
+*.msi
+*.dmg
+*.AppImage
+*.deb
+*.flatpak

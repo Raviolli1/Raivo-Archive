@@ -5,11 +5,11 @@
 //!    a BitTorrent v2/hybrid shard strictly within `--disk-budget`.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::process::Command;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libtorrent_bridge::{create_torrent, loopback_session_config, LibtorrentSession};
 use pin_daemon::{PinCatalogFile, ShardTier, SwarmCandidate};
@@ -238,4 +238,130 @@ fn library_pin_swarm_tracker_filters_and_schedules_endangered_swarms() {
         pinned[0]["infohash"],
         "1111111111111111111111111111111111111111"
     );
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn http_get(addr: &str, path: &str) -> std::io::Result<(String, String)> {
+    let mut s = TcpStream::connect(addr)?;
+    s.set_read_timeout(Some(Duration::from_secs(3)))?;
+    write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")?;
+    s.flush()?;
+    let mut raw = String::new();
+    s.read_to_string(&mut raw)?;
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed HTTP"))?;
+    Ok((head.to_owned(), body.to_owned()))
+}
+
+#[test]
+fn library_pin_web_ui_serves_live_dashboard_api_status_and_healthz() {
+    let tmp = tempdir().unwrap();
+    let origin_dir = tmp.path().join("origin");
+    let storage_dir = tmp.path().join("webui_storage");
+    fs::create_dir_all(&origin_dir).unwrap();
+
+    let payload: Vec<u8> = (0..40_960u32).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+    let shard_file = origin_dir.join("rare-webui-shard.bin");
+    fs::write(&shard_file, &payload).unwrap();
+
+    let created = create_torrent(&shard_file, 16_384, false, vec![], "rare-webui-shard").unwrap();
+    let torrent_path = tmp.path().join("rare-webui-shard.torrent");
+    fs::write(&torrent_path, &created.torrent_bytes).unwrap();
+
+    let origin = LibtorrentSession::new(&loopback_session_config()).unwrap();
+    let oh = origin
+        .add_torrent_bytes(&created.torrent_bytes, &origin_dir, true, false, false)
+        .unwrap();
+    origin.wait_for_seeding(oh, Duration::from_secs(5)).unwrap();
+
+    let catalog = PinCatalogFile {
+        schema_version: 1,
+        candidates: vec![SwarmCandidate {
+            shard_id: "rare-webui-shard".into(),
+            infohash: created.v2_infohash.clone(),
+            size_bytes: created.total_size,
+            tier: ShardTier::CoreLibrary,
+            torrent_path: Some(torrent_path),
+            magnet_uri: None,
+            web_seeds: vec![],
+            direct_peers: vec![format!("127.0.0.1:{}", origin.listen_port())],
+        }],
+    };
+    let catalog_path = tmp.path().join("catalog.json");
+    fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).unwrap()).unwrap();
+
+    // Reserve a free loopback port cleanly before launching the daemon.
+    let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web_addr = probe_listener.local_addr().unwrap().to_string();
+    drop(probe_listener);
+
+    let child = Command::new(library_pin_bin())
+        .args([
+            "--disk-budget",
+            "10MB",
+            "--transport",
+            "clearnet",
+            "--dht-loopback",
+            "--catalog",
+            catalog_path.to_str().unwrap(),
+            "--storage-dir",
+            storage_dir.to_str().unwrap(),
+            "--interval-secs",
+            "30",
+            "--web-ui",
+            &web_addr,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn library-pin --web-ui");
+    let _guard = ChildGuard(child);
+
+    // Poll `/api/status` until the first cycle finishes and the shard enters seeding state.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last_status: Option<Value> = None;
+    while Instant::now() < deadline {
+        if let Ok((head, body)) = http_get(&web_addr, "/api/status") {
+            if head.starts_with("HTTP/1.1 200 OK") {
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    let cycles = v["cycles_completed"].as_u64().unwrap_or(0);
+                    let seeding = v["seeding_count"].as_u64().unwrap_or(0);
+                    last_status = Some(v);
+                    if cycles >= 1 && seeding >= 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    let status = last_status.expect("web-ui /api/status never responded");
+    assert_eq!(status["healthy"], true);
+    assert_eq!(status["transport"], "clearnet");
+    assert_eq!(status["pinned_count"], 1);
+    assert_eq!(status["seeding_count"], 1);
+    assert_eq!(status["rare_swarm_count"], 1);
+    assert_eq!(status["shards"][0]["shard_id"], "rare-webui-shard");
+    assert_eq!(status["shards"][0]["is_seeding"], true);
+
+    let (html_head, html_body) = http_get(&web_addr, "/").unwrap();
+    assert!(html_head.starts_with("HTTP/1.1 200 OK"));
+    assert!(html_body.contains("Raivo Archive"));
+    assert!(html_body.contains("Rare Swarms Rescued"));
+
+    let (hz_head, hz_body) = http_get(&web_addr, "/healthz").unwrap();
+    assert!(hz_head.starts_with("HTTP/1.1 200 OK"));
+    let hz: Value = serde_json::from_str(&hz_body).unwrap();
+    assert_eq!(hz["ok"], true);
+    assert_eq!(hz["seeding"], 1);
 }

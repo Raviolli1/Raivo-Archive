@@ -1,7 +1,10 @@
 services:
+  # Optional I2P SAM v3.1 router sidecar — enable with `--profile i2p` and `LIBRARY_PIN_TRANSPORT=i2p`
+  # when seeding I2P-only swarms. Not started in default clearnet / SOCKS5 modes.
   i2pd:
     image: purplei2p/i2pd:latest
     container_name: library-home-i2pd
+    profiles: ["i2p"]
     restart: unless-stopped
     command:
       - "--sam.enabled=true"
@@ -13,7 +16,7 @@ services:
     volumes:
       - i2pd_data:/home/i2pd/data
     networks:
-      - library_i2p_net
+      - library_pin_net
 
   library-pin:
     build:
@@ -21,12 +24,27 @@ services:
       dockerfile: deploy/Dockerfile.library-pin
     container_name: library-home-pin
     restart: unless-stopped
-    depends_on:
-      - i2pd
+    ports:
+      - "${LIBRARY_PIN_LISTEN_PORT:-6881}:${LIBRARY_PIN_LISTEN_PORT:-6881}/tcp"
+      - "${LIBRARY_PIN_LISTEN_PORT:-6881}:${LIBRARY_PIN_LISTEN_PORT:-6881}/udp"
+      # Read-only status dashboard bound to localhost only (tunnel via `ssh -L 8787:127.0.0.1:8787 user@host`)
+      - "${LIBRARY_PIN_WEB_UI_BIND:-127.0.0.1:8787}:8787/tcp"
     environment:
       LIBRARY_PIN_DISK_BUDGET: "${LIBRARY_PIN_DISK_BUDGET:-500GB}"
-      LIBRARY_PIN_TRANSPORT: "i2p"
-      LIBRARY_PIN_I2P_SAM: "i2pd:7656"
+      # Defaults to clearnet so rented VPS / Docker hosts can connect to clearnet Mainline DHT & legacy book swarms.
+      # For I2P-only swarms, set LIBRARY_PIN_TRANSPORT=i2p and start with `--profile i2p`.
+      # For a VPN SOCKS5 proxy, set LIBRARY_PIN_TRANSPORT=socks5 and LIBRARY_PIN_SOCKS5_PROXY=host:port.
+      LIBRARY_PIN_TRANSPORT: "${LIBRARY_PIN_TRANSPORT:-clearnet}"
+      LIBRARY_PIN_I2P_SAM: "${LIBRARY_PIN_I2P_SAM:-i2pd:7656}"
+      LIBRARY_PIN_SOCKS5_PROXY: "${LIBRARY_PIN_SOCKS5_PROXY:-}"
+      LIBRARY_PIN_SOCKS5_USER: "${LIBRARY_PIN_SOCKS5_USER:-}"
+      LIBRARY_PIN_SOCKS5_PASS: "${LIBRARY_PIN_SOCKS5_PASS:-}"
+      LIBRARY_PIN_WG_INTERFACE: "${LIBRARY_PIN_WG_INTERFACE:-wg0}"
+      LIBRARY_PIN_LISTEN_PORT: "${LIBRARY_PIN_LISTEN_PORT:-6881}"
+      LIBRARY_PIN_UPLOAD_LIMIT_KBPS: "${LIBRARY_PIN_UPLOAD_LIMIT_KBPS:-0}"
+      LIBRARY_PIN_DOWNLOAD_LIMIT_KBPS: "${LIBRARY_PIN_DOWNLOAD_LIMIT_KBPS:-0}"
+      # Optional built-in read-only Web UI (`/` + `/api/status` + `/healthz`). Set to "" to disable.
+      LIBRARY_PIN_WEB_UI: "${LIBRARY_PIN_WEB_UI:-0.0.0.0:8787}"
       LIBRARY_PIN_STORAGE_DIR: "/data"
       LIBRARY_PIN_CURATOR: "${LIBRARY_PIN_CURATOR:-}"
       LIBRARY_PIN_SWARM_TRACKER: "${LIBRARY_PIN_SWARM_TRACKER:-}"
@@ -44,12 +62,12 @@ services:
       - library_pin_data:/data
       - ./config:/config:ro
     networks:
-      - library_i2p_net
+      - library_pin_net
 
 volumes:
   i2pd_data:
   library_pin_data:
 
 networks:
-  library_i2p_net:
+  library_pin_net:
     driver: bridge

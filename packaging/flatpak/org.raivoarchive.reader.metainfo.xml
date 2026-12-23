@@ -31,6 +31,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.15.3" date="2026-12-23">
+      <description>
+        <p>Add an optional built-in read-only Web UI status dashboard (--web-ui 127.0.0.1:8787 / LIBRARY_PIN_WEB_UI) with live /api/status JSON telemetry and /healthz kill-switch probes for library-pin; default Docker Compose transport to clearnet with an optional --profile i2p sidecar; fix Dockerfile.library-pin workspace copy and env-clobbering CMD plus directory-URL /root_manifest.json resolution in TorOnionHttpTransport; and overhaul README hoster/seedbox guidance with real copy-paste starting points.</p>
+      </description>
+    </release>
     <release version="0.15.2" date="2026-12-23">
       <description>
         <p>Prevent poisoned BEP 19 WebSeeds on .rbk-transcoded and .rpk-sliced Hot v2 torrents; auto-pin personal local/Calibre imports so large library migrations never self-evict under the rolling cache budget; and optimize bulk folder/Calibre imports with single-read/single-hash processing, streaming SHA-256 for large files, periodic index checkpoints, and a single Wi-Fi catalog refresh.</p>

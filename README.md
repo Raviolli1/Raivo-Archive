@@ -8,11 +8,25 @@ It is engineered from the ground up with **zero central servers, zero DNS depend
 
 ---
 
+### Wait — Can't I Just Drop `.torrent` Files into qBittorrent or rTorrent?
+
+**Yes.** Raivo Archive uses standard **BitTorrent (`BEP 3` v1, `BEP 52` v2/hybrid, and Mainline DHT)**—not a closed network. The ecosystem splits into **two independent layers**:
+
+| Layer | What It Does | How You Participate |
+| :--- | :--- | :--- |
+| **1. Seeding Bytes** *(Storage)* | Keeps book and archive pieces alive on BitTorrent so Raivo readers (including surgical piece slicers) can download them. | Drop `.torrent` files or magnets into **your existing seedbox** (`qBittorrent`, `rTorrent`, `Transmission`, `Deluge`) with **DHT enabled**, use the **Raivo desktop app** (automatic 10 GiB cache), *or* run the optional **`library-pin`** daemon for hands-free rarity balancing and a built-in I2P/VPN kill-switch. |
+| **2. Indexing / Curating** *(Discovery)* | Makes the books inside those torrents **searchable** in Raivo Archive by mapping titles, authors, ISBNs, infohashes, and inner `.tar`/`.zip`/`.rpk` file tables. | Publish a signed **Curator Shard** (5-minute in-app studio, `curator-cli`, or `$0/mo` GitHub Pages template), announce torrents over **Nostr `NIP-35`**, or share a **Swarm Tracker** feed. |
+
+> **The key distinction:** Seeding an already-indexed `.torrent` in qBittorrent/rTorrent with DHT enabled **already feeds bytes directly to Raivo Archive peers** with zero extra software. Conversely, seeding a `.torrent` that *no* Raivo curator shard, Nostr `NIP-35` feed, or imported tracker feed indexes keeps the swarm alive on BitTorrent, **but stays invisible in Raivo search** until someone indexes it. You can seed without curating, or curate without hosting payload bytes yourself.
+
+---
+
 **Pick your path:**
 - [For Everyday Readers (No Technical Experience Needed)](#for-everyday-readers-no-technical-experience-needed) — install in 30 seconds, search, read offline, send to your eReader, and help keep books alive automatically.
-- [For Volunteer Hosters & Seeders (`Library@Home`)](#for-volunteer-hosters--seeders-libraryhome) — donate spare disk space safely over I2P, WireGuard VPN, or SOCKS5 with automatic rarity balancing.
+- [For Volunteer Hosters & Seeders (`Library@Home`)](#for-volunteer-hosters--seeders-libraryhome) — seed today in **qBittorrent / rTorrent / Transmission**, or run the optional **`library-pin`** daemon for automated rarity balancing over I2P, WireGuard VPN, or SOCKS5.
+- [Publish Your Own Curator Shard in 5 Minutes ($0/month)](#publish-your-own-curator-shard-in-5-minutes-0month) — make existing `.torrent` folders, Calibre libraries, CSV/Parquet dumps, or swarm trackers searchable inside Raivo Archive.
 - [Core Features](#core-features) & [System Architecture](#system-architecture) — how zero-chokepoint search, storage, and governance work under the hood.
-- [Building from Source](#building-from-source) & [Operator & Curator CLI Workflows](#operator--curator-cli-workflows) — compile locally or publish your own signed community catalog.
+- [Building from Source](#building-from-source) & [Operator & Curator CLI Workflows](#operator--curator-cli-workflows) — compile locally or run offline curation, remote harvesting, and VLM-OCR pipelines.
 
 ---
 
@@ -46,7 +60,7 @@ Open [GitHub Releases](https://github.com/Raviolli1/Raivo-Archive/releases) and 
     ```bash
     sudo apt install ./Raivo.Archive_<version>_amd64.deb
     ```
-- **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.15.2`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—on Windows and macOS Raivo Archive downloads your architecture-matched installer, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the `.msi` or mounts the `.dmg` automatically (on Linux it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
+- **Stay Up to Date In-App**: Hover or click the **version badge** (`v0.15.3`) next to the Raivo Archive title (or open **Settings → App Version & Updates**) to check the latest GitHub Release. When a newer version is available, click **Download & Install**—on Windows and macOS Raivo Archive downloads your architecture-matched installer, verifies its SHA-256 hash against `SHA256SUMS.txt`, and launches the `.msi` or mounts the `.dmg` automatically (on Linux it opens the GitHub Release page directly; in **I2P SAM** mode clearnet update checks are blocked fail-closed).
 
 ### 2. Try It Right Away (Expanded Multi-Source Public-Domain & Open-Access Catalog)
 When you open Raivo Archive for the first time, click **Connect Public-Domain Starter Catalog** in the **Discover** tab:
@@ -119,83 +133,187 @@ Simply keeping Raivo Archive open helps keep popular books fast and available fo
 
 Everyday readers keep popular books alive; **volunteer hosters protect the rare, long-tail, and endangered books** so no part of the archive ever goes extinct.
 
-The headless **`library-pin`** daemon is designed to be **zero-file, set-and-forget, and privacy-first**:
-- **Zero-file curator onboarding (`--curator`)**: Pass any `raivo://subscribe?...` invite link, `pk:...` key, or Curator Pack URL once—`library-pin` automatically resolves cryptographically signed manifest updates over Mainline DHT (`BEP 44`), Nostr relays, and mirrors, caches verified manifests locally, and rejects rollbacks automatically.
-- **Direct Swarm Tracker Rescuing (`--swarm-tracker`)**: Point `library-pin` at any external swarm tracker feed (JSON, NDJSON, CSV/TSV, or plain magnet/infohash list—local file or HTTP/HTTPS/Tor `.onion` URL) with `--tracker-max-seeders 3 --tracker-max-shard-size 50GB` to automatically rescue endangered legacy swarms within your disk budget while honoring fail-closed `I2P`/`SOCKS5h` privacy isolation.
+> **Seeding bytes vs. making books searchable:**
+> - **Seeding bytes (any BitTorrent client):** Keeps book and archive pieces alive on BitTorrent (`BEP 3` v1, `BEP 52` v2/hybrid, Mainline DHT) so Raivo readers can download or slice them. **You do not need Docker, I2P, or `library-pin`**—your existing seedbox already works.
+> - **Indexing / curating (making books discoverable):** Seeding a torrent keeps its bytes alive, **but if no Raivo Curator shard, Nostr `NIP-35` feed, or imported tracker feed indexes that torrent's infohash (and inner `.tar`/`.zip`/`.rpk` file table), Raivo users won't see it in search.** To make unindexed torrents searchable, see [Publish Your Own Curator Shard in 5 Minutes](#publish-your-own-curator-shard-in-5-minutes-0month).
+
+| Your Environment | Recommended Path | Current Requirements |
+| :--- | :--- | :--- |
+| **Any seedbox already running `qBittorrent` / `rTorrent` / `Transmission` / `Deluge`** *(shared or dedicated)* | **[Option A](#option-a-zero-new-software-seed-with-your-existing-seedbox-qbittorrent--rtorrent--transmission--deluge)** | Zero extra software or root access—reuses your existing open incoming ports, web UI, disk quotas, and already-downloaded files. *(Do **not** run `library-pin` alongside an existing seedbox client.)* |
+| **Desktop / laptop** *(Windows, macOS, Linux)* | **[Raivo Archive desktop app](#for-everyday-readers-no-technical-experience-needed)** or **Option A** | Prebuilt installers on [GitHub Releases](https://github.com/Raviolli1/Raivo-Archive/releases); seeds cached books automatically. |
+| **Dedicated Linux VPS / server *(without an existing BitTorrent client)*** | **[Option B](#option-b-root-access-linux-vps--dedicated-server--builds-from-source-library-pin-on-clearnet-wireguard-or-socks5)** (`library-pin --transport clearnet`, or `wireguard` on a home server) | `sudo` (`libtorrent-rasterbar-dev`) + Rust toolchain. *GitHub Releases currently ship desktop installers only—no prebuilt `library-pin` binary yet.* |
+| **Docker host / VPS / NAS *(without an existing BitTorrent client, ≥ 4 GB RAM)*** | **[Option C](#option-c-docker-compose--builds-from-source-library-pin-with-clearnet-socks5-or-optional-i2p)** (`library-pin`, optional `--profile i2p`) | Docker Compose. Defaults to `LIBRARY_PIN_TRANSPORT=clearnet` (reaches clearnet swarms; add `--profile i2p` for I2P-only). *Currently compiles Rust from source on first start (no prebuilt `ghcr.io` image yet).* |
+
+### Option A (Zero New Software): Seed with Your Existing Seedbox (`qBittorrent` / `rTorrent` / `Transmission` / `Deluge`)
+Already run a seedbox or BitTorrent client with pre-configured open incoming ports, disk quotas, a web UI, and/or existing book torrents? **Keep using it**—you can supply bytes to Raivo Archive readers immediately with zero extra software, no second BitTorrent daemon, and no root/Docker/Rust required:
+
+1. **Enable Mainline DHT** (and PEX if allowed). Raivo Archive discovers peers over Mainline DHT (plus any public trackers present in the `.torrent` or magnet URI).
+2. **Drop in indexed `.torrent` files or magnets**:
+   - **Already-indexed community & archival swarms**: Any `.torrent` whose infohash is listed in a Raivo Curator shard (such as the Starter Catalog's Internet Archive swarms, `shard.torrent`, or `catalog/packs/*.torrent`), a Nostr `NIP-35` feed, or a Swarm Tracker export (e.g., ATor) immediately serves Raivo readers—including multi-GB legacy `.tar`/`.zip` v1 containers (Raivo's surgical piece slicer pulls just the 1–2 pieces of a single book straight from your seedbox).
+   - **Individual books from the Raivo app**: Click **Details** on any book in Raivo Archive to copy its `BT v2` / `BT v1` infohash or synthesized **BitTorrent Magnet URI** and paste it straight into your seedbox.
+3. **Check BitTorrent version & transport matching**:
+   - **BitTorrent v1 (`BEP 3`)** swarms (legacy book torrents and `.tar`/`.zip` containers) work in **any** standard client (`qBittorrent`, `rTorrent`, `Transmission`, `Deluge`).
+   - **BitTorrent v2 / hybrid (`BEP 52`)** swarms (Raivo Hot v2 books, `.rpk` solid packs, and `shard.torrent` search shards) require a `BEP 52`-capable client—such as **qBittorrent 4.4+ (`libtorrent 2.0`)** or **Transmission 4+**.
+   - **Network matching**: Clearnet and VPN-backed seedboxes serve clearnet, WireGuard, and SOCKS5 Raivo peers; **I2P-only** Raivo peers (`--transport i2p`) exchange pieces strictly with other I2P peers (e.g., **qBittorrent 4.6+ with I2P SAM enabled**, or `library-pin --transport i2p`).
+4. **Already seeding book torrents that aren't indexed by any Raivo curator yet?** Keep them right where they are—point **Sources → Publish a Shard**, `curator-cli publish-shard --torrents-dir ./torrents`, or `container-indexer index` / `harvest` (for multi-file `.tar`/`.zip` archives) at your `.torrent` directory to make your existing seedbox searchable in Raivo without moving a single payload byte.
+
+---
+
+### When to Use `library-pin` Instead (Optional Standalone Daemon)
+
+> **Standalone engine — does not control qBittorrent / rTorrent:** `library-pin` runs its own embedded `libtorrent` session writing into `<storage_dir>/shards/<id>` on its own port. It does **not** talk to a seedbox's qBittorrent WebUI / rTorrent RPC and cannot adopt files already downloaded by another client. **If your seedbox already runs qBittorrent, rTorrent, Flood, Transmission, or Deluge with open ports and existing downloads, use [Option A](#option-a-zero-new-software-seed-with-your-existing-seedbox-qbittorrent--rtorrent--transmission--deluge) instead.**
+
+Use `library-pin` on a **dedicated VPS, home server, or NAS that does not already run a seedbox BitTorrent client** when you want **set-and-forget automated stewardship**:
+- **Zero-file curator onboarding (`--curator`)**: Pass any `raivo://subscribe?...` invite link, `pk:...` key, or Curator Pack URL once—`library-pin` automatically tracks cryptographically signed manifest updates over Mainline DHT (`BEP 44`), Nostr relays, and mirrors, caches verified manifests locally, and rejects rollbacks automatically.
+- **Direct Swarm Tracker Rescuing (`--swarm-tracker`)**: Point `library-pin` at any external swarm tracker feed (JSON, NDJSON, CSV/TSV, or plain magnet/infohash list—local file or HTTP/HTTPS/Tor `.onion` URL) with `--tracker-max-seeders 3 --tracker-max-shard-size 50GB` to automatically rescue endangered legacy swarms within your disk budget *(use `--transport clearnet` on a rented VPS/seedbox or `--transport wireguard` on a home VPN—clearnet tracker swarms are unreachable in `i2p` mode)*.
 - **Hard disk cap**: Give it `100GB`, `500GB`, or `4TB`—it never exceeds your budget.
 - **Automatic rarity balancing**: Periodically inspects swarm health via BitTorrent Mainline DHT scrapes (`BEP 33`), automatically downloads and seeds under-replicated shards (`< 10` seeders by default) using randomized weighting (preventing volunteers from all dogpiling the same file), and can evict well-replicated surplus shards (`> 25` seeders) to rescue endangered ones.
 - **Fail-closed kill-switch**: In `i2p`, `socks5`, and `wireguard` modes, `library-pin` refuses to start if the anonymous transport is down and immediately pauses `libtorrent` if the tunnel drops while running—never falling back to your home IP.
+- **Optional read-only Web UI (`--web-ui 127.0.0.1:8787`)**: Lightweight zero-CDN status dashboard (`/`) + JSON API (`/api/status`) + health probe (`/healthz`) displaying a live transport health badge, rare swarms rescued, disk budget bar, connected peers, live speeds, and per-shard upload ratios.
 
-### Option A (Recommended): 1-Command Docker + I2P Node
-Best for a home server, NAS (Unraid / TrueNAS / Synology), Raspberry Pi, or spare Linux PC. Runs `library-pin` paired with an isolated `i2pd` SAM v3.1 sidecar container—clearnet DHT, LSD, UPnP, and mixed peers are hard-disabled.
+#### Important: Choosing `--transport` (Why the Bare CLI `i2p` Default Won't Reach Legacy Clearnet Swarms)
+The bare `library-pin` CLI defaults to **`--transport i2p`** as a fail-closed safety default—which **hard-disables clearnet Mainline DHT and mixed peers** (`allow_i2p_mixed = false`). Because almost all existing legacy book archive swarms (ATor / community trackers, Internet Archive swarms, standard BitTorrent v1/v2 swarms) live on **clearnet BitTorrent**, an I2P-only node **cannot connect to clearnet peers at all**. (`deploy/docker-compose.library-pin.yml` defaults `LIBRARY_PIN_TRANSPORT` to `clearnet` so Docker VPS/seedbox deployments connect to clearnet swarms out of the box.) Pick the transport that matches both your host and the swarms you want to seed:
 
-**Prerequisites:** Docker and Docker Compose, spare storage, and either a `raivo://` invite link / Curator Pack (`LIBRARY_PIN_CURATOR`), a swarm tracker export (`LIBRARY_PIN_SWARM_TRACKER`), or a local manifest/torrent directory (`LIBRARY_PIN_CATALOG`).
+| `--transport` Flag | Connects to Clearnet BitTorrent Swarms & Mainline DHT? | Best For |
+| :--- | :--- | :--- |
+| **`clearnet`** *(Docker Compose default)* | **Yes** (direct Mainline DHT + public trackers) | **Rented VPS / dedicated seedbox** (where your home IP isn't involved, so you don't need `wg0` or `i2pd`), or public-domain / institutional mirrors. |
+| **`wireguard`** | **Yes** (bound to your VPN interface `wg0`, fail-closed kill-switch) | **Home server / NAS / self-managed VPS** behind a WireGuard VPN that wants to seed or rescue **clearnet** legacy swarms safely. |
+| **`socks5`** | **Via VPN SOCKS5 proxy** (fail-closed) | Hosts using a **VPN provider's SOCKS5 proxy** *(note: Tor SOCKS5 `127.0.0.1:9050` does not carry UDP Mainline DHT and discourages bulk BitTorrent traffic—use Tor via `--manifest-proxy` for `.onion`/HTTP feed fetches, not bulk seeding)*. |
+| **`i2p`** *(bare CLI default)* | **No** (strictly I2P-only; clearnet DHT & mixed peers hard-disabled) | **I2P-only swarms** where both seeders and readers run I2P SAM. **Will NOT connect to clearnet legacy book swarms.** |
+
+#### Where Do I Get a Real Starting Point? (3 Concrete Inputs)
+You don't need to hunt down a mysterious `pk:...` key to start seeding—pick whichever of these three real inputs fits what you already have:
+
+1. **Start immediately with the live Public-Domain Starter Pack (`--curator` / `LIBRARY_PIN_CURATOR`)**:
+   - Copy-paste this real, cryptographically signed Curator Pack URL (verified against `pk:u1cpjn9r74oij38hfxq4jgqq8t6uumfmnp1qunrcormpax7imw5o`):
+     ```text
+     https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json
+     ```
+   - Want more community curators later? Open the Raivo desktop app → **Sources → Nostr Community Directory (`Browse Community Directory`)** or **Recommended by Your Curators**, then click **Copy Invite Link** on any curator to get its `raivo://subscribe?...` URI (or grab it from any curator's landing page, such as [`https://raviolli1.github.io/Raivo-Archive/`](https://raviolli1.github.io/Raivo-Archive/)).
+2. **Seed `.torrent` files you already have on disk (`--catalog` / `LIBRARY_PIN_CATALOG`)**:
+   - **On a shared seedbox (Option A)**: Just drop your `.torrent` files into qBittorrent / rTorrent with DHT enabled. *(If no Raivo shard indexes them yet, run **Sources → Publish a Shard** or `curator-cli publish-shard --torrents-dir /path/to/torrents` to make them searchable.)*
+   - **With `library-pin` (Options B / C)**: Point `--catalog /path/to/your_torrents/` (or in Docker, copy `*.torrent` files into `deploy/config/torrents/` and set `LIBRARY_PIN_CATALOG=/config/torrents`)—`library-pin` scans every `.torrent` file in the directory automatically and balances them inside your `--disk-budget`.
+3. **Rescue endangered swarms from a Swarm Tracker or magnet list (`--swarm-tracker` / `LIBRARY_PIN_SWARM_TRACKER`)**:
+   - Pass a community swarm tracker URL or downloaded JSON/NDJSON/CSV export (for example, exports from community trackers such as [ATor](https://project-elyx.github.io/ATor/)), **or** any plain-text file containing one `magnet:?xt=...` URI or 40/64-char infohash per line.
+   - Prefer a visual filter? In the Raivo desktop app, open **Sources → Import Swarm Tracker / Magnet Feed**, filter by `Max Seeders` / keyword / size, and click **Export `library-pin` Catalog (.json)**—then pass that exported `.json` directly to `--catalog` (`LIBRARY_PIN_CATALOG`).
+
+### Option B (Root-Access Linux VPS / Dedicated Server — Builds from Source): `library-pin` on Clearnet, WireGuard, or SOCKS5
+For a Linux VPS, dedicated seedbox, or home server where you have `sudo` and a Rust toolchain, and want to seed or rescue **clearnet BitTorrent swarms** automatically.
+
+> **Not for non-root shared seedboxes:** GitHub Releases currently ship desktop app installers only—there is no standalone prebuilt `library-pin` Linux binary yet, so this option compiles from source and requires `libtorrent-rasterbar-dev`. If you are on a shared seedbox without `sudo`, Docker, or Rust, use **[Option A](#option-a-zero-new-software-seed-with-your-existing-seedbox-qbittorrent--rtorrent--transmission--deluge)** instead.
+
+```bash
+# 0. Install minimal headless build dependencies (Ubuntu 24.04 / Debian — no GUI/WebKit packages needed)
+sudo apt-get update && sudo apt-get install -y \
+  build-essential pkg-config libssl-dev libtorrent-rasterbar-dev
+
+# 1. Build the release binary (requires Rust via https://rustup.rs and >= 4 GB RAM)
+cargo build --release -p library-pin
+
+# 2a. Rented VPS / Dedicated Seedbox — works out of the box with the live Public-Domain Starter Pack
+#     (home IP not involved — NO WireGuard or I2P setup required; drop --once to run continuously):
+./target/release/library-pin \
+  --disk-budget 500GB \
+  --transport clearnet \
+  --curator "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \
+  --storage-dir /var/lib/library-pin \
+  --upload-limit-kbps 2048 \
+  --once
+
+# 2b. Already have a folder of .torrent files OR a magnet list / tracker export?
+#     Point --catalog at a .torrent folder (or an exported library-pin catalog JSON),
+#     and/or --swarm-tracker at a tracker JSON/CSV or plain-text magnets.txt file:
+./target/release/library-pin \
+  --disk-budget 500GB \
+  --transport clearnet \
+  --catalog /path/to/my_torrents/ \
+  --swarm-tracker /path/to/magnets_or_tracker.json \
+  --tracker-max-seeders 3 \
+  --tracker-max-shard-size 50GB \
+  --storage-dir /var/lib/library-pin
+
+# 2c. Home Server / Self-Hosted Linux Box behind WireGuard VPN (`wg0`):
+#     Verify the fail-closed kill-switch BEFORE seeding anything (--probe-only):
+./target/release/library-pin --transport wireguard --wg-interface wg0 --probe-only
+
+./target/release/library-pin \
+  --disk-budget 500GB \
+  --transport wireguard --wg-interface wg0 \
+  --curator "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \
+  --storage-dir /var/lib/library-pin \
+  --upload-limit-kbps 2048 \
+  --download-limit-kbps 5120
+```
+
+Using a **VPN provider's SOCKS5 proxy** instead of WireGuard? Swap `--transport wireguard --wg-interface wg0` for `--transport socks5 --socks5-proxy <vpn-socks5-host>:<port>` (add `--socks5-user` / `--socks5-pass` if required). To keep manifest/tracker HTTP or `.onion` lookups anonymous separately from BitTorrent traffic, pass `--manifest-proxy 127.0.0.1:9050` (Tor `SOCKS5h`).
+
+### Option C (Docker Compose — Builds from Source): `library-pin` with Clearnet, SOCKS5, or Optional I2P
+For a VPS, home server, or NAS (Unraid / TrueNAS / Synology) with Docker. `deploy/docker-compose.library-pin.yml` defaults `LIBRARY_PIN_TRANSPORT` to **`clearnet`** (so rented VPS/Docker hosts connect immediately to clearnet Mainline DHT and legacy book swarms without spinning up `i2pd`), and lets you opt into **VPN SOCKS5** or **isolated I2P-only (`--profile i2p`)** via environment variables.
+
+> **Current limitation (source build inside Docker):** `deploy/docker-compose.library-pin.yml` currently **compiles `library-pin` from source** inside `deploy/Dockerfile.library-pin` rather than pulling a prebuilt `ghcr.io` image. Plan for **≥ 4 GB RAM** and several minutes on the first build; low-RAM VPS/NAS/Raspberry Pi hosts may OOM (build the image on another machine and `docker save`/`load` it, or use **Option A** until prebuilt images ship).
+
+**Prerequisites:** Docker and Docker Compose (with ≥ 4 GB RAM for initial build), spare storage, and any of the three inputs above (`LIBRARY_PIN_CURATOR`, `LIBRARY_PIN_CATALOG`, or `LIBRARY_PIN_SWARM_TRACKER`).
 
 ```bash
 # 1. Clone the repository
 git clone https://github.com/Raviolli1/Raivo-Archive.git
 cd Raivo-Archive
 
-# 2. Start the isolated I2P router + Library@Home auto-pinner
-#    (Zero-file mode: pass a raivo:// invite link, pk: key, or Curator Pack URL + optional anonymous proxy)
+# 2a. Clearnet mode (default — works out of the box with the live Public-Domain Starter Pack):
 LIBRARY_PIN_DISK_BUDGET=500GB \
-LIBRARY_PIN_CURATOR="raivo://subscribe?alias=Example&pk=pk:..." \
+LIBRARY_PIN_CURATOR="https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \
 docker compose -f deploy/docker-compose.library-pin.yml up -d
 
-#    Or rescue endangered swarms from a local tracker export in deploy/config/:
-#    LIBRARY_PIN_DISK_BUDGET=500GB LIBRARY_PIN_SWARM_TRACKER=/config/tracker.json \
-#      LIBRARY_PIN_TRACKER_MAX_SEEDERS=3 LIBRARY_PIN_TRACKER_MAX_SHARD_SIZE=50GB \
-#      docker compose -f deploy/docker-compose.library-pin.yml up -d
+#     Or drop existing *.torrent files into deploy/config/torrents/ and pin them directly:
+#     LIBRARY_PIN_DISK_BUDGET=500GB LIBRARY_PIN_CATALOG=/config/torrents \
+#       docker compose -f deploy/docker-compose.library-pin.yml up -d
 
-# 3. Watch live logs to confirm I2P SAM handshake & shard pinning
+#     Or rescue endangered clearnet swarms from a tracker export / magnets.txt in deploy/config/:
+#     LIBRARY_PIN_DISK_BUDGET=500GB LIBRARY_PIN_SWARM_TRACKER=/config/tracker.json \
+#       LIBRARY_PIN_TRACKER_MAX_SEEDERS=3 LIBRARY_PIN_TRACKER_MAX_SHARD_SIZE=50GB \
+#       docker compose -f deploy/docker-compose.library-pin.yml up -d
+
+# 2b. VPN SOCKS5 mode (for a home server using a VPN provider's SOCKS5 proxy):
+#     LIBRARY_PIN_TRANSPORT=socks5 LIBRARY_PIN_SOCKS5_PROXY=vpn-socks5.example:1080 \
+#       LIBRARY_PIN_DISK_BUDGET=500GB \
+#       LIBRARY_PIN_CURATOR="https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \
+#       docker compose -f deploy/docker-compose.library-pin.yml up -d
+
+# 2c. Isolated I2P-only mode (starts optional i2pd SAM v3.1 sidecar — I2P-only swarms, no clearnet peers):
+#     LIBRARY_PIN_TRANSPORT=i2p LIBRARY_PIN_DISK_BUDGET=500GB \
+#       LIBRARY_PIN_CATALOG=/config/i2p_torrents \
+#       docker compose -f deploy/docker-compose.library-pin.yml --profile i2p up -d
+
+# 3. Watch live logs to confirm startup & shard pinning
 docker compose -f deploy/docker-compose.library-pin.yml logs -f library-pin
 ```
 
-To change your disk budget later, update `LIBRARY_PIN_DISK_BUDGET` (e.g. `2TB`) and re-run `docker compose -f deploy/docker-compose.library-pin.yml up -d`. Pinned shards, verified manifests, and anti-rollback watermarks persist safely in the `library_pin_data` Docker volume.
+To change your disk budget or bandwidth caps later, update `LIBRARY_PIN_DISK_BUDGET` (e.g. `2TB`) or `LIBRARY_PIN_UPLOAD_LIMIT_KBPS` and re-run `docker compose -f deploy/docker-compose.library-pin.yml up -d`. Pinned shards, verified manifests, and anti-rollback watermarks persist safely in the `library_pin_data` Docker volume.
 
-### Option B: Bare-Metal Linux / Seedbox with WireGuard VPN or SOCKS5
-If you already run a WireGuard VPN interface (`wg0`) or a SOCKS5 proxy on a Linux host or VPS, build `library-pin` (see [Linux build prerequisites](#linux-ubuntu-2404--debian)) and point `--curator` and/or `--swarm-tracker` directly at your chosen feeds:
+#### Live Web Status Dashboard (`--web-ui`), JSON API & `pin_state.json`
+Pass `--web-ui 127.0.0.1:8787` (enabled by default in Docker Compose and bound strictly to `127.0.0.1:8787` on the host; set `LIBRARY_PIN_WEB_UI=""` to disable) to launch `library-pin`'s lightweight, read-only status dashboard:
+- **`http://127.0.0.1:8787/`**: Zero-CDN live dashboard auto-refreshing every 3 seconds with a green/red transport health badge, count of endangered/rare swarms you are keeping alive, overall upload ratio, live up/down transfer speed, disk budget bar, and filterable per-shard table.
+- **`http://127.0.0.1:8787/api/status`**: Live JSON telemetry (for Homepage, Glance, Grafana, or scripts).
+- **`http://127.0.0.1:8787/healthz`**: Returns `200 OK` when healthy or `503 Service Unavailable` if the privacy kill-switch trips.
+- **Viewing remotely over SSH (without exposing any port publicly)**:
+  ```bash
+  ssh -L 8787:127.0.0.1:8787 user@your-vps
+  # Then open http://127.0.0.1:8787/ in your local browser
+  ```
+- **Terminal-only inspection (`pin_state.json`)**: Even with `--web-ui` off, `library-pin` writes live per-shard state atomically to `<storage_dir>/pin_state.json`:
+  ```bash
+  jq '{
+    pinned: (.pinned | length),
+    seeding: ([.pinned[] | select(.is_seeding)] | length),
+    rare_under_10_seeds: ([.pinned[] | select(.last_estimated_seeds < 10)] | length),
+    uploaded_gib: ((([.pinned[].bytes_uploaded] | add // 0) / 1073741824) * 100 | round / 100),
+    downloaded_gib: ((([.pinned[].bytes_downloaded] | add // 0) / 1073741824) * 100 | round / 100)
+  }' /var/lib/library-pin/pin_state.json
+  ```
 
-```bash
-# 1. Build the release binary
-cargo build --release -p library-pin
-
-# 2. Verify your VPN / proxy kill-switch BEFORE seeding anything (--probe-only)
-./target/release/library-pin --transport wireguard --wg-interface wg0 --probe-only
-
-# 3. Run a single test resolve + rebalance cycle and inspect the JSON report (--once)
-./target/release/library-pin \
-  --disk-budget 500GB \
-  --transport wireguard --wg-interface wg0 \
-  --curator "raivo://subscribe?alias=Example&pk=pk:..." \
-  --swarm-tracker /path/to/swarm_tracker.json \
-  --tracker-max-seeders 3 \
-  --tracker-max-shard-size 50GB \
-  --storage-dir /var/lib/library-pin \
-  --once
-
-# 4. Run continuously with automatic manifest refresh and bandwidth caps (e.g. 2 MiB/s up, 5 MiB/s down)
-./target/release/library-pin \
-  --disk-budget 500GB \
-  --transport wireguard --wg-interface wg0 \
-  --curator "raivo://subscribe?alias=Example&pk=pk:..." \
-  --storage-dir /var/lib/library-pin \
-  --upload-limit-kbps 2048 \
-  --download-limit-kbps 5120
-```
-
-For a **SOCKS5 proxy** (e.g., Tor `127.0.0.1:9050` or a private VPN SOCKS5 endpoint), swap the transport flags—all Nostr, HTTPS, swarm tracker URL, and `.onion` fetches automatically route through `SOCKS5h` with zero clearnet DNS leaks:
-```bash
-./target/release/library-pin \
-  --disk-budget 250GB \
-  --transport socks5 --socks5-proxy 127.0.0.1:9050 \
-  --curator "raivo://subscribe?alias=Example&pk=pk:..." \
-  --storage-dir /var/lib/library-pin
-```
-
-### Option C: Institutional Mirrors, WebSeeds & Curators
+### Option D: Institutional Mirrors, WebSeeds & Curators
 Universities, libraries, and high-bandwidth public-domain mirrors can contribute even further:
-- **High-Bandwidth Clearnet Pinning**: Run `library-pin --transport clearnet --curator <pk:...>` for public-domain and open-access collections.
+- **High-Bandwidth Clearnet Pinning**: Seed public-domain/open-access torrents in any clearnet BitTorrent client or run `library-pin --transport clearnet --curator "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json"`.
 - **Static HTTP Mirrors (`BEP 19` WebSeeds & Search Shards)**: Host static `128 KiB` Tantivy search chunks or open-access book files on any cheap object storage, CDN, or Tor `.onion` static server—zero backend code or database required.
 - **Publish a Community Catalog**: Form an independent single-key or `M-of-N` quorum curator collective, publish signed root manifests over Mainline DHT (`BEP 44`), Nostr relays, and static mirrors, and generate clickable `raivo://subscribe?...` invite links using `curator-cli invite` in the [Operator & Curator CLI Workflows](#operator--curator-cli-workflows).
 
@@ -204,7 +322,8 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 | Flag / Environment Variable | Default | What It Controls |
 | :--- | :--- | :--- |
 | `--disk-budget` / `LIBRARY_PIN_DISK_BUDGET` | `500GB` | Hard disk cap for auto-pinned shards (supports `GB`, `GiB`, `TB`, `TiB`, `MB`). |
-| `--transport` / `LIBRARY_PIN_TRANSPORT` | `i2p` | Privacy transport: `i2p` (default, fail-closed), `socks5`, `wireguard`, or `clearnet`. |
+| `--transport` / `LIBRARY_PIN_TRANSPORT` | `i2p` *(CLI)* / `clearnet` *(Docker)* | Transport mode: `clearnet` *(rented VPS/seedbox & clearnet legacy swarms)*, `wireguard` *(home VPN + clearnet swarms)*, `socks5` *(VPN SOCKS5 proxy)*, or `i2p` *(fail-closed I2P-only — **cannot** reach clearnet swarms)*. |
+| `--web-ui` / `LIBRARY_PIN_WEB_UI` | *(off CLI)* / `0.0.0.0:8787` *(Docker, host `127.0.0.1:8787`)* | Optional read-only HTTP status dashboard (`/`), JSON API (`/api/status`), and health probe (`/healthz`). Example: `--web-ui 127.0.0.1:8787`. |
 | `--curator` / `LIBRARY_PIN_CURATOR` | *(optional)* | Zero-file auto-resolving curator target: `pk:...`, `raivo://subscribe?...`, `raivo://pack?...`, Curator Pack URL, or `CuratorPack`/`GovernancePolicy` JSON path. |
 | `--swarm-tracker` / `LIBRARY_PIN_SWARM_TRACKER` | *(optional)* | Repeatable swarm tracker feed URL or local file (JSON, NDJSON, CSV/TSV, magnets/infohashes). |
 | `--tracker-max-seeders` / `--tracker-min-seeders` | *(none)* | Filter imported tracker swarms by seeder count (e.g. `--tracker-max-seeders 3 --tracker-min-seeders 1` to rescue endangered live swarms). |
@@ -213,10 +332,12 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 | `--nostr-relay` / `LIBRARY_PIN_NOSTR_RELAYS` | *(none)* | Extra Nostr WebSocket relays (`wss://...`) for `--curator` manifest resolution. |
 | `--mirror-url` / `LIBRARY_PIN_MIRROR_URLS` | *(none)* | Extra HTTP/HTTPS/Tor `.onion` manifest mirrors for `--curator` resolution. |
 | `--manifest-proxy` / `LIBRARY_PIN_MANIFEST_PROXY` | *(none)* | Optional `SOCKS5h` proxy (`host:port`) for anonymous manifest/pack/tracker resolution (auto-set in `--transport socks5`). |
+| `--listen-port` / `LIBRARY_PIN_LISTEN_PORT` | `0` *(CLI)* / `6881` *(Docker)* | BitTorrent listen port (TCP + UDP) in `clearnet` and `wireguard` modes. |
 | `--storage-dir` / `LIBRARY_PIN_STORAGE_DIR` | `./library_pin_data` | Directory for downloaded shards, cached verified manifests, anti-rollback watermarks, and `pin_state.json`. |
 | `--target-redundancy` | `10` | Minimum desired seeders per shard; shards below this count are prioritized. |
 | `--eviction-surplus` | `25` | Seeder count above which a shard may be evicted to rescue an endangered shard. |
-| `--upload-limit-kbps` / `--download-limit-kbps` | `0` *(unlimited)* | Optional bandwidth caps in KiB/s to keep host connections responsive. |
+| `--upload-limit-kbps` / `LIBRARY_PIN_UPLOAD_LIMIT_KBPS` | `0` *(unlimited)* | Optional upload bandwidth cap in KiB/s to keep host connections responsive. |
+| `--download-limit-kbps` / `LIBRARY_PIN_DOWNLOAD_LIMIT_KBPS` | `0` *(unlimited)* | Optional download bandwidth cap in KiB/s. |
 | `--interval-secs` | `300` | Seconds between manifest refreshes, health scrapes, rebalancing, and kill-switch checks. |
 | `--probe-only` / `--once` | `false` | Test the privacy kill-switch only (`--probe-only`) or run one rebalance cycle (`--once`). |
 
@@ -224,7 +345,7 @@ Universities, libraries, and high-bandwidth public-domain mirrors can contribute
 
 ## Publish Your Own Curator Shard in 5 Minutes ($0/month)
 
-You do **not** need a server, database, Python toolchain, or manual manifest scripts to become an independent Raivo Archive curator. Anyone with a Calibre library, a folder of public-domain or open-access books, a CSV/JSON/Parquet list, or a folder of `.torrent` files can publish a cryptographically signed, censorship-resistant shard in three ways:
+This is the **indexing / discovery layer**: if you already seed `.torrent` files on a seedbox—or have a Calibre library, a folder of public-domain/open-access books, or a CSV/JSON/Parquet metadata dump—publishing a Curator Shard is what makes those books **searchable inside Raivo Archive** (without needing a backend server, database, or moving your seeded payload files). Anyone can publish a cryptographically signed, censorship-resistant shard in three ways:
 
 ### 1. Inside the Raivo Archive App (No CLI Needed)
 1. Open **Sources → Publish a Shard** (or **Library → Publish Shelf as Shard** to share your own local shelf).
@@ -232,7 +353,7 @@ You do **not** need a server, database, Python toolchain, or manual manifest scr
 3. Mix and match any sources:
    - **Calibre Library or Local Books Folder** (automatically reads Calibre's `metadata.db` for authors, languages, ISBN-13, DOI, and publication years, or extracts EPUB/FB2 metadata and hashes files on disk).
    - **Catalog Files or Pasted Text** (`.csv`, `.tsv`, `.json`, `.ndjson`, `.parquet`, or magnet/swarm tracker feeds).
-   - **Existing `.torrent` Folders** (extracts v1/v2 infohashes, trackers, and `BEP 19` WebSeeds).
+   - **Existing `.torrent` Folders** (extracts v1/v2 infohashes, trackers, and `BEP 19` WebSeeds; for multi-file legacy `.tar`/`.zip` archive torrents, run [`container-indexer index` or `harvest`](#1-harvest-remote-swarms-bep-9--zip-tail-or-index-local-containers) so Raivo can surgically slice individual books inside them).
    - **Your Local Raivo Library** (all cached books or pinned favorites only).
 4. Click **Preview Sources** to verify format/language counts and deduplication, then click **Build & Sign Curator Shard**.
 5. Raivo generates and persists your Ed25519 keypair, optionally promotes local folder books into live Hot BitTorrent v2 swarms, compiles a `128 KiB` `multilingual_v1` Tantivy shard + `shard.torrent`, signs & verifies `root_manifest.json` (auto-incrementing `sequence` on every update), subscribes locally in Discover, and assembles a zero-CDN static site (`index.html`, `.nojekyll`, `catalog/*`, `curator-pack.json`, and a 1-click `raivo://subscribe?...` invite). Enable the opt-in **Distill local books into `.rpk` Solid Pack** toggle to also emit piece-aligned `catalog/packs/*.rpk`, deduplicate Tier 2 assets into `catalog/tier2_assets/`, and train/pin Stage A `raivo-dict-*.zdict` dictionaries in `root_manifest.json`. Drop the output folder onto **GitHub Pages**, **Cloudflare Pages**, **Netlify Drop**, **IPFS**, or a **Tor Onion** mirror!
@@ -419,7 +540,7 @@ Raivo-Archive/
 │   └── library-pin/                       # Headless volunteer auto-pinning CLI (`library-pin --disk-budget 500GB --transport i2p --curator ... --swarm-tracker ...`)
 ├── deploy/
 │   ├── Dockerfile.library-pin             # Multi-stage non-root container image for `library-pin`
-│   └── docker-compose.library-pin.yml     # Volunteer stack pairing `i2pd` SAM v3.1 sidecar with `library-pin`
+│   └── docker-compose.library-pin.yml     # Volunteer stack (`clearnet` default, optional `--profile i2p` `i2pd` sidecar)
 └── pipeline/
     ├── config/default_curation.toml       # Tunable scoring weights, collection filters, and Core Library byte budget
     ├── sql/                               # Pure DuckDB SQL macros, normalization, work clustering, prose/STEM ranking
@@ -446,7 +567,7 @@ $env:VCPKG_DEFAULT_TRIPLET = "x64-windows-static-md-rel"
 cd apps\reader-tauri
 npm ci
 npx @tauri-apps/cli@2 build --bundles msi
-# Output: target\release\bundle\msi\Raivo Archive_0.15.2_x64_en-US.msi
+# Output: target\release\bundle\msi\Raivo Archive_0.15.3_x64_en-US.msi
 ```
 
 ### macOS (Apple Silicon & Intel `.dmg` via Homebrew)
@@ -460,7 +581,7 @@ npm --prefix apps/reader-tauri ci
 # Bundle Homebrew dylibs into Contents/Frameworks, ad-hoc sign, and build a self-contained .dmg
 scripts/package-macos-dmg.sh \
   "target/release/bundle/macos/Raivo Archive.app" \
-  "Raivo.Archive_0.15.2_$(uname -m).dmg"
+  "Raivo.Archive_0.15.3_$(uname -m).dmg"
 ```
 
 ### Linux (Ubuntu 24.04 / Debian — `.deb`, `.AppImage` & `.flatpak`)
@@ -479,7 +600,7 @@ make test
 (cd apps/reader-tauri && APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true npx @tauri-apps/cli@2 build --bundles deb,appimage)
 
 # Build a sandboxed single-file .flatpak (requires Flathub org.gnome.Platform//49 & org.gnome.Sdk//49)
-scripts/build-linux-flatpak.sh target/release/reader-tauri Raivo.Archive_0.15.2_x86_64.flatpak
+scripts/build-linux-flatpak.sh target/release/reader-tauri Raivo.Archive_0.15.3_x86_64.flatpak
 
 # Or launch directly without packaging
 cargo run --release -p reader-tauri
@@ -606,13 +727,19 @@ cargo run --release -p curator-cli -- export-pack \
 
 ### 4. Run a `Library@Home` Volunteer Auto-Pinning Node
 ```bash
-# Zero-file mode over WireGuard VPN (auto-resolves & updates verified manifests)
+# Rented VPS / dedicated seedbox (clearnet BitTorrent swarms & Mainline DHT — no wg0/i2pd needed)
 cargo run --release -p library-pin -- \
-  --disk-budget 500GB --transport wireguard --wg-interface wg0 \
-  --curator "raivo://subscribe?alias=My+Community+Catalog&pk=pk:..." \
+  --disk-budget 500GB --transport clearnet \
+  --curator "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \
   --storage-dir /var/lib/library-pin
 
-# Fail-closed I2P SAM v3.1 (default) with local manifest or anonymous proxy
+# Home server behind WireGuard VPN (clearnet BitTorrent swarms with fail-closed kill-switch)
+cargo run --release -p library-pin -- \
+  --disk-budget 500GB --transport wireguard --wg-interface wg0 \
+  --curator "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json" \
+  --storage-dir /var/lib/library-pin
+
+# Fail-closed I2P SAM v3.1 (CLI default — I2P-only swarms; cannot connect to clearnet peers)
 cargo run --release -p library-pin -- \
   --disk-budget 500GB --transport i2p --i2p-sam 127.0.0.1:7656 \
   --catalog /data/root_manifest_v1.json --storage-dir /var/lib/library-pin

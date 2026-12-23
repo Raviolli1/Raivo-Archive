@@ -444,13 +444,46 @@ impl TorOnionHttpTransport {
         policy: &GovernancePolicy,
         min_sequence: Option<u64>,
     ) -> Result<(SignedRootManifest, VerifiedManifestReport), ManifestError> {
-        let body = fetch_http_bytes(
-            &self.url,
-            self.socks5_proxy.as_deref(),
-            self.timeout,
-            MAX_MANIFEST_DOWNLOAD_BYTES,
-        )?;
-        let manifest: SignedRootManifest = serde_json::from_slice(&body)?;
+        let trimmed = self.url.trim();
+        let path_part = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let already_json = path_part.to_ascii_lowercase().ends_with(".json");
+
+        let manifest: SignedRootManifest = if already_json {
+            let body = fetch_http_bytes(
+                trimmed,
+                self.socks5_proxy.as_deref(),
+                self.timeout,
+                MAX_MANIFEST_DOWNLOAD_BYTES,
+            )?;
+            serde_json::from_slice(&body)?
+        } else {
+            let base = path_part.trim_end_matches('/');
+            let suffix = &trimmed[path_part.len()..];
+            let candidate = format!("{base}/root_manifest.json{suffix}");
+            match fetch_http_bytes(
+                &candidate,
+                self.socks5_proxy.as_deref(),
+                self.timeout,
+                MAX_MANIFEST_DOWNLOAD_BYTES,
+            )
+            .and_then(|body| Ok(serde_json::from_slice::<SignedRootManifest>(&body)?))
+            {
+                Ok(m) => m,
+                Err(primary_err) => {
+                    match fetch_http_bytes(
+                        trimmed,
+                        self.socks5_proxy.as_deref(),
+                        self.timeout,
+                        MAX_MANIFEST_DOWNLOAD_BYTES,
+                    )
+                    .and_then(|body| Ok(serde_json::from_slice::<SignedRootManifest>(&body)?))
+                    {
+                        Ok(m) => m,
+                        Err(_) => return Err(primary_err),
+                    }
+                }
+            }
+        };
         let report = manifest.verify(policy, min_sequence)?;
         Ok((manifest, report))
     }
@@ -2263,5 +2296,54 @@ mod tests {
             stale_only.resolve(&policy, None),
             Err(ManifestError::Unresolvable)
         ));
+    }
+
+    #[test]
+    fn direct_http_directory_mirror_resolves_root_manifest_json() {
+        let curator = CuratorKeypair::generate().unwrap();
+        let policy = GovernancePolicy::single_key(&curator.public_key_bytes());
+        let manifest = make_manifest(curator.ed25519_uri(), 7, 0x33, &[&curator]);
+        let body = serde_json::to_vec(&manifest).unwrap();
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let requested_path = Arc::new(Mutex::new(String::new()));
+        let requested_path_bg = Arc::clone(&requested_path);
+
+        thread::spawn(move || {
+            if let Ok((mut s, _)) = http_listener.accept() {
+                let mut req_buf = [0u8; 2048];
+                let n = s.read(&mut req_buf).unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&req_buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                *requested_path_bg.lock().unwrap() = first_line;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(&body);
+                let _ = s.flush();
+            }
+        });
+
+        let tr = TorOnionHttpTransport::direct_http(
+            format!("http://{http_addr}/catalog"),
+            Duration::from_secs(5),
+        );
+        let (resolved, report) = tr.fetch_verified(&policy, Some(7)).unwrap();
+        assert_eq!(report.sequence, 7);
+        assert_eq!(resolved, manifest);
+        assert!(
+            requested_path
+                .lock()
+                .unwrap()
+                .starts_with("GET /catalog/root_manifest.json "),
+            "expected directory mirror to fetch /catalog/root_manifest.json, got: {}",
+            requested_path.lock().unwrap()
+        );
     }
 }

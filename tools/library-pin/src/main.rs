@@ -5,18 +5,22 @@
 //! library-pin --disk-budget 500GB --transport i2p
 //! ```
 
+mod web_ui;
+
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, ValueEnum};
 use manifest::{parse_human_size_bytes, SwarmTrackerFilter, BEP44_DEFAULT_SALT};
 use pin_daemon::{
     load_candidates_from_path, parse_byte_budget, parse_curator_specs, BalancerConfig,
-    CuratorCatalogResolver, KillSwitchSupervisor, PinDaemon, PinDaemonConfig, PrivacyTransport,
-    SwarmCandidate, SwarmTrackerCatalogResolver,
+    CuratorCatalogResolver, KillSwitchSupervisor, PinDaemon, PinDaemonConfig, PinDaemonError,
+    PrivacyTransport, SwarmCandidate, SwarmTrackerCatalogResolver,
 };
 use tracing::{error, info, warn};
+use web_ui::{DashboardSnapshot, SharedDashboardState, WebUiServer};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum TransportMode {
@@ -68,7 +72,7 @@ struct Cli {
     wg_interface: String,
 
     /// Local listen port (`0` = ephemeral; used for `wireguard` and `clearnet` modes).
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, env = "LIBRARY_PIN_LISTEN_PORT")]
     listen_port: u16,
 
     /// Persistent storage directory for pinned shards and atomic `pin_state.json`.
@@ -138,11 +142,11 @@ struct Cli {
     eviction_surplus: u32,
 
     /// Optional upload bandwidth cap in KiB/s (`0` = unlimited).
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, env = "LIBRARY_PIN_UPLOAD_LIMIT_KBPS")]
     upload_limit_kbps: u32,
 
     /// Optional download bandwidth cap in KiB/s (`0` = unlimited).
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, env = "LIBRARY_PIN_DOWNLOAD_LIMIT_KBPS")]
     download_limit_kbps: u32,
 
     /// Repeatable DHT bootstrap endpoints (`host:port`).
@@ -172,6 +176,11 @@ struct Cli {
     /// Optional seconds to wait for newly pinned shards to complete & enter seeding state (with `--once`).
     #[arg(long)]
     wait_for_seed_secs: Option<u64>,
+
+    /// Optional bind address (`host:port`, e.g. `127.0.0.1:8787`) for the built-in read-only
+    /// HTML status dashboard (`/`), JSON telemetry (`/api/status`), and health probe (`/healthz`).
+    #[arg(long, value_name = "HOST:PORT", env = "LIBRARY_PIN_WEB_UI")]
+    web_ui: Option<String>,
 }
 
 fn parse_host_port(spec: &str, flag: &str) -> Result<(String, u16)> {
@@ -201,13 +210,26 @@ fn build_transport(cli: &Cli) -> Result<PrivacyTransport> {
             let spec = cli
                 .socks5_proxy
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("--socks5-proxy <host:port> is required for --transport socks5"))?;
             let (host, port) = parse_host_port(spec, "--socks5-proxy")?;
+            let username = cli
+                .socks5_user
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let password = cli
+                .socks5_pass
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             Ok(PrivacyTransport::Socks5 {
                 host,
                 port,
-                username: cli.socks5_user.clone(),
-                password: cli.socks5_pass.clone(),
+                username,
+                password,
                 enable_dht: false,
             })
         }
@@ -474,6 +496,13 @@ fn main() -> Result<()> {
         "Library@Home pin-daemon started"
     );
 
+    let web_ui_bind = cli
+        .web_ui
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     if cli.once {
         let candidates = collect_cycle_candidates(
             catalog_path.as_ref(),
@@ -495,7 +524,26 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Continuous headless daemon loop
+    let (dashboard_state, _web_ui_server): (Option<SharedDashboardState>, Option<WebUiServer>) =
+        if let Some(bind_addr) = web_ui_bind {
+            let initial = DashboardSnapshot::from_daemon_startup(
+                &mut daemon,
+                cli.upload_limit_kbps,
+                cli.download_limit_kbps,
+            );
+            let shared = Arc::new(RwLock::new(initial));
+            let server = WebUiServer::start(&bind_addr, Arc::clone(&shared))?;
+            info!(
+                web_ui_url = %format!("http://{}/", server.local_addr()),
+                "read-only Web UI status dashboard listening"
+            );
+            (Some(shared), Some(server))
+        } else {
+            (None, None)
+        };
+
+    // Continuous daemon loop (with 3s live telemetry refresh when `--web-ui` is enabled)
+    let cycle_interval = Duration::from_secs(cli.interval_secs.max(1));
     loop {
         match collect_cycle_candidates(
             catalog_path.as_ref(),
@@ -514,19 +562,63 @@ fn main() -> Result<()> {
                             used_bytes = rep.total_pinned_bytes,
                             "completed rebalance cycle"
                         );
+                        if let Some(ref state) = dashboard_state {
+                            let live = daemon.live_shard_statuses();
+                            if let Ok(mut guard) = state.write() {
+                                guard.record_cycle_success(&rep, live);
+                            }
+                        }
                     }
                     Err(err) => {
+                        let kill_tripped = matches!(err, PinDaemonError::KillSwitchTripped(_));
                         error!(%err, "rebalance cycle halted (kill-switch or transport error)");
+                        if let Some(ref state) = dashboard_state {
+                            if let Ok(mut guard) = state.write() {
+                                guard.record_cycle_error(&err.to_string(), kill_tripped);
+                            }
+                        }
                     }
                 }
             }
             Ok(_) => {
                 warn!("no shard candidates resolved in this cycle; retrying after interval");
+                if let Some(ref state) = dashboard_state {
+                    let live = daemon.live_shard_statuses();
+                    if let Ok(mut guard) = state.write() {
+                        guard.apply_live_shards(live);
+                        guard.record_cycle_error(
+                            "no shard candidates resolved in latest cycle",
+                            false,
+                        );
+                    }
+                }
             }
             Err(err) => {
                 error!(%err, "failed to resolve pin candidates");
+                if let Some(ref state) = dashboard_state {
+                    if let Ok(mut guard) = state.write() {
+                        guard.record_cycle_error(&err.to_string(), false);
+                    }
+                }
             }
         }
-        std::thread::sleep(Duration::from_secs(cli.interval_secs.max(1)));
+
+        if let Some(ref state) = dashboard_state {
+            let next_cycle = Instant::now() + cycle_interval;
+            let tick = Duration::from_secs(3);
+            loop {
+                let now = Instant::now();
+                if now >= next_cycle {
+                    break;
+                }
+                std::thread::sleep(tick.min(next_cycle - now));
+                let live = daemon.live_shard_statuses();
+                if let Ok(mut guard) = state.write() {
+                    guard.apply_live_shards(live);
+                }
+            }
+        } else {
+            std::thread::sleep(cycle_interval);
+        }
     }
 }

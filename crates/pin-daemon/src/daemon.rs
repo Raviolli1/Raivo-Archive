@@ -244,6 +244,30 @@ pub struct PinDaemonConfig {
     pub auto_resume_on_recovery: bool,
 }
 
+/// Live per-shard telemetry snapshot combining persisted `pin_state.json` metadata
+/// with real-time `libtorrent-rasterbar` rates, peer counts, and progress.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveShardStatus {
+    pub shard_id: String,
+    pub infohash: String,
+    pub tier: ShardTier,
+    pub size_bytes: u64,
+    pub pinned_at: u64,
+    pub last_estimated_seeds: f64,
+    pub bytes_downloaded: u64,
+    pub bytes_uploaded: u64,
+    pub upload_ratio: f64,
+    pub download_rate_bps: i32,
+    pub upload_rate_bps: i32,
+    pub progress_pct: f64,
+    pub num_peers: i32,
+    pub num_seeds: i32,
+    pub is_seeding: bool,
+    pub is_paused: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_message: String,
+}
+
 /// Structured report emitted after each rebalance cycle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RebalanceCycleReport {
@@ -335,6 +359,107 @@ impl PinDaemon {
 
     pub fn state(&self) -> &PinStateStore {
         &self.state
+    }
+
+    pub fn balancer_config(&self) -> &BalancerConfig {
+        self.balancer.config()
+    }
+
+    pub fn transport_name(&self) -> &'static str {
+        self.supervisor.transport().name()
+    }
+
+    /// Refreshes live `libtorrent-rasterbar` counters for every pinned shard without touching disk
+    /// and returns structured per-shard telemetry for status dashboards / APIs.
+    pub fn live_shard_statuses(&mut self) -> Vec<LiveShardStatus> {
+        let mut out = Vec::with_capacity(self.state.pinned.len());
+        for rec in &mut self.state.pinned {
+            let live = self
+                .active_handles
+                .get(&rec.infohash.to_ascii_lowercase())
+                .and_then(|&hid| self.session.status(hid).ok());
+
+            let (
+                download_rate_bps,
+                upload_rate_bps,
+                progress_pct,
+                num_peers,
+                num_seeds,
+                is_paused,
+                error_message,
+            ) = if let Some(st) = live {
+                rec.bytes_downloaded = st.total_payload_download;
+                rec.bytes_uploaded = st.total_payload_upload;
+                rec.is_seeding = st.is_seeding;
+                if st.total_size > 0 && rec.size_bytes == 0 {
+                    rec.size_bytes = st.total_size;
+                }
+                let progress = if st.is_seeding || st.is_finished {
+                    100.0
+                } else if st.total_wanted > 0 {
+                    ((st.total_wanted_done as f64 / st.total_wanted as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                } else if rec.size_bytes > 0 {
+                    ((rec.bytes_downloaded as f64 / rec.size_bytes as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                (
+                    st.download_payload_rate.max(0),
+                    st.upload_payload_rate.max(0),
+                    progress,
+                    st.num_peers.max(0),
+                    st.num_seeds.max(0),
+                    st.is_paused,
+                    st.error_message,
+                )
+            } else {
+                let progress = if rec.is_seeding {
+                    100.0
+                } else if rec.size_bytes > 0 {
+                    ((rec.bytes_downloaded as f64 / rec.size_bytes as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                (0, 0, progress, 0, 0, false, String::new())
+            };
+
+            let ratio_denom = if rec.bytes_downloaded > 0 {
+                rec.bytes_downloaded
+            } else if rec.is_seeding && rec.size_bytes > 0 {
+                rec.size_bytes
+            } else {
+                0
+            };
+            let upload_ratio = if ratio_denom > 0 {
+                rec.bytes_uploaded as f64 / ratio_denom as f64
+            } else {
+                0.0
+            };
+
+            out.push(LiveShardStatus {
+                shard_id: rec.shard_id.clone(),
+                infohash: rec.infohash.clone(),
+                tier: rec.tier,
+                size_bytes: rec.size_bytes,
+                pinned_at: rec.pinned_at,
+                last_estimated_seeds: rec.last_estimated_seeds,
+                bytes_downloaded: rec.bytes_downloaded,
+                bytes_uploaded: rec.bytes_uploaded,
+                upload_ratio,
+                download_rate_bps,
+                upload_rate_bps,
+                progress_pct,
+                num_peers,
+                num_seeds,
+                is_seeding: rec.is_seeding,
+                is_paused,
+                error_message,
+            });
+        }
+        out
     }
 
     /// Creates a live [`LibtorrentBep33Scraper`] wired to this daemon's session and DHT bootstrap nodes.

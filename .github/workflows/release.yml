@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to create or update (e.g. v0.15.2)"
+        description: "Release tag to create or update (e.g. v0.15.3)"
         required: true
-        default: "v0.15.2"
+        default: "v0.15.3"
         type: string
       publish_release:
         description: "Publish all platform installers and unified SHA256SUMS.txt to GitHub Releases"
@@ -548,6 +548,11 @@ jobs:
             \`\`\`
 
           ### Highlights
+          - **Built-In \`library-pin\` Web UI Status Dashboard, Clearnet-First Docker Stack, Directory Mirror Fix & Seedbox Onboarding Overhaul (\`v0.15.3\`)**:
+            - **Optional Read-Only \`library-pin\` Web UI (\`--web-ui 127.0.0.1:8787\` / \`LIBRARY_PIN_WEB_UI\`)**: Zero-CDN live seedbox-style dashboard (\`/\`) auto-refreshing every 3s with a green/red transport & kill-switch badge, rare/endangered swarms rescued, overall upload ratio, live up/down transfer speed, disk budget bar, filterable per-shard table, \`/api/status\` JSON telemetry, and \`/healthz\` (\`200\`/\`503\`) health probe—strictly read-only and bound to \`127.0.0.1:8787\` in Docker Compose.
+            - **Clearnet-First Docker Compose & Fixed \`Dockerfile.library-pin\`**: Switched \`LIBRARY_PIN_TRANSPORT\` in \`deploy/docker-compose.library-pin.yml\` from hardcoded \`i2p\` to \`\${LIBRARY_PIN_TRANSPORT:-clearnet}\` (gating optional \`i2pd\` behind \`--profile i2p\`), removed the hardcoded \`CMD\` in \`deploy/Dockerfile.library-pin\` that previously clobbered \`LIBRARY_PIN_*\` env vars, fixed workspace member copying (\`LICENSE\` + \`apps/reader-tauri/src-tauri\`), added \`.dockerignore\`, and wired \`LIBRARY_PIN_LISTEN_PORT\` / bandwidth limit env bindings.
+            - **Directory-URL Mirror Resolution Fix (\`TorOnionHttpTransport\`)**: Automatically appends \`/root_manifest.json\` when resolving catalog directory base URLs (such as \`starter-pack.json\`'s \`mirror_urls\`), so \`library-pin --curator "https://raviolli1.github.io/Raivo-Archive/catalog/starter-pack.json"\` and \`curator-cli resolve\` work out of the box.
+            - **Seedbox-First \`README.md\` Overhaul**: Leads with standard BitTorrent (\`qBittorrent\` / \`rTorrent\` / \`Transmission\` / \`Deluge\`) compatibility, clarifies seeding bytes vs. indexing/curating, honestly documents hardware/transport boundaries, and replaces \`pk:...\` placeholders with live copy-paste starting points.
           - **Clean BEP 19 WebSeeds on \`.rbk\`/\`.rpk\` Promotion & Lossless, Batched Personal/Calibre Bulk Imports (\`v0.15.2\`)**:
             - **Poisoned BEP 19 WebSeed Prevention**: Automatically clears stale \`.epub\`/\`.fb2\`/\`.txt\` \`oa_pdf_url\` WebSeeds whenever \`canonicalize_on_promote\` transcodes a downloaded book into canonical \`.rbk\` before minting its Hot BitTorrent v2 swarm, and excludes \`.rpk\` container URLs from standalone book \`web_seeds\` in both \`execute_download_job\` and Tier 3b \`fetch_req\` so peers never receive mismatched payload bytes that fail SHA-256 piece verification.
             - **Lossless, Fast Personal Library & Calibre Bulk Imports**: Personal local/Calibre/RPK imports (\`local-import\`, \`calibre-import\`, \`folder-import\`, \`rpk-import\`, \`rpk-extracted\`) now auto-pin (\`pinned_by_user: true\`) so large library migrations exceeding the rolling cache budget never silently evict their own earlier books mid-import (with an explicit warning when total library size exceeds the configured budget). Also optimizes \`bulk_import_folder\` to read and SHA-256 hash normal ebooks (≤32 MiB) once, stream-hash >32 MiB files in 64 KiB chunks before reading, checkpoint \`library_cache.json\` every 100 books, and run \`enforce_rolling_budget\`, \`flush_index\`, and Wi-Fi sync catalog refresh once at the end.

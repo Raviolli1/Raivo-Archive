@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Multi-stage production container for `library-pin` (Library@Home Auto-Pinning Daemon)
-# Default transport is fail-closed I2P SAM v3 (`--transport i2p`).
+# Configured via `LIBRARY_PIN_*` environment variables (or CLI args appended to ENTRYPOINT).
 
 FROM ubuntu:24.04 AS builder
 
@@ -17,9 +17,10 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --pr
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock LICENSE ./
 COPY crates ./crates
 COPY tools ./tools
+COPY apps/reader-tauri/src-tauri ./apps/reader-tauri/src-tauri
 
 RUN cargo build --release --bin library-pin
 
@@ -40,5 +41,5 @@ USER library
 WORKDIR /data
 VOLUME ["/data", "/config"]
 
+ENV LIBRARY_PIN_STORAGE_DIR="/data"
 ENTRYPOINT ["/usr/local/bin/library-pin"]
-CMD ["--disk-budget", "500GB", "--transport", "i2p", "--i2p-sam", "i2pd:7656", "--storage-dir", "/data", "--catalog", "/config/catalog.json"]

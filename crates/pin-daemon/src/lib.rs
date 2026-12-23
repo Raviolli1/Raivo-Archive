@@ -31,8 +31,8 @@ pub use curator_source::{
     ResolvedCuratorStatus,
 };
 pub use daemon::{
-    candidates_from_signed_manifest, load_candidates_from_path, PinCatalogFile, PinDaemon,
-    PinDaemonConfig, PinStateStore, PinnedShardRecord, RebalanceCycleReport,
+    candidates_from_signed_manifest, load_candidates_from_path, LiveShardStatus, PinCatalogFile,
+    PinDaemon, PinDaemonConfig, PinStateStore, PinnedShardRecord, RebalanceCycleReport,
 };
 pub use error::PinDaemonError;
 pub use privacy::{
