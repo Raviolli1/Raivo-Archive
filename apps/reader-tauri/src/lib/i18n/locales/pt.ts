@@ -311,6 +311,9 @@ export const pt: Messages = {
   'modal.reader.external_body':
     'Este arquivo {format} local verificado está em cache e semeando no seu dispositivo. Abra-o no visor do sistema (SumatraPDF, Calibre, Okular, Evince, Pré-Visualização) ou envie para o KOReader via Wi-Fi Sync.',
   'modal.reader.external_launched': 'Aberto no leitor padrão do sistema.',
+  'modal.reader.unsupported_title': 'Formato de arquivo não suportado ({format})',
+  'modal.reader.unsupported_body':
+    'Por segurança, arquivos .{format} não reconhecidos ou que não são e-books ficam em quarentena e não podem ser abertos no leitor do sistema.',
   'modal.reader.zoom_fit': 'Ajustar',
   'publish.card_title': 'Publique seu próprio shard (5 minutos)',
   'publish.card_sub':

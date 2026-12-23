@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use reader_core::{
@@ -74,11 +74,14 @@ pub(crate) async fn import_local_book(
     state: State<'_, AppState>,
     req: ImportBookRequest,
 ) -> Result<CachedBookEntry, String> {
+    let verified_path = state
+        .lock_fs_grants()
+        .verify_read_file(Path::new(req.path.trim()))?;
     let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .import_local_book(
-                Path::new(&req.path),
+                &verified_path,
                 req.title,
                 req.author,
                 req.language,
@@ -126,11 +129,20 @@ pub(crate) async fn export_book_epub3(
     file_sha256: String,
     output_path: Option<String>,
 ) -> Result<ExportedBookFile, String> {
-    let engine = Arc::clone(&state.engine);
-    let out = output_path
-        .map(|s| s.trim().to_owned())
+    let exports_dir = state.engine.data_dir().join("exports");
+    let out = match output_path
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    {
+        Some(raw) => Some(state.lock_fs_grants().verify_export_write_path(
+            Path::new(raw),
+            &exports_dir,
+            &["epub"],
+        )?),
+        None => None,
+    };
+    let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .export_book_as_epub3(&file_sha256, out.as_deref())
@@ -146,11 +158,20 @@ pub(crate) async fn export_book_html(
     file_sha256: String,
     output_path: Option<String>,
 ) -> Result<ExportedBookFile, String> {
-    let engine = Arc::clone(&state.engine);
-    let out = output_path
-        .map(|s| s.trim().to_owned())
+    let exports_dir = state.engine.data_dir().join("exports");
+    let out = match output_path
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    {
+        Some(raw) => Some(state.lock_fs_grants().verify_export_write_path(
+            Path::new(raw),
+            &exports_dir,
+            &["html", "htm"],
+        )?),
+        None => None,
+    };
+    let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .export_book_as_html(&file_sha256, out.as_deref())
@@ -165,8 +186,10 @@ pub(crate) async fn inspect_rpk_pack(
     state: State<'_, AppState>,
     rpk_path: String,
 ) -> Result<RpkPackOverview, String> {
+    let path = state
+        .lock_fs_grants()
+        .verify_read_file(Path::new(rpk_path.trim()))?;
     let engine = Arc::clone(&state.engine);
-    let path = PathBuf::from(rpk_path.trim());
     tauri::async_runtime::spawn_blocking(move || {
         engine.inspect_local_rpk(&path).map_err(|e| e.to_string())
     })
@@ -180,8 +203,10 @@ pub(crate) async fn open_rpk_book(
     rpk_path: String,
     edition_id_or_index: String,
 ) -> Result<ParsedEpubBook, String> {
+    let path = state
+        .lock_fs_grants()
+        .verify_read_file(Path::new(rpk_path.trim()))?;
     let engine = Arc::clone(&state.engine);
-    let path = PathBuf::from(rpk_path.trim());
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .open_book_from_rpk(&path, &edition_id_or_index)
@@ -199,12 +224,35 @@ pub(crate) async fn export_rpk_book(
     format: String,
     output_path: Option<String>,
 ) -> Result<ExportedBookFile, String> {
+    let allowed_exts: &[&str] = match format.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "epub" | "epub3" => &["epub"],
+        "html" | "htm" => &["html", "htm"],
+        "rbk" | "rbook" => &["rbk", "rbook"],
+        other => {
+            return Err(format!(
+                "unsupported export format '{other}'; expected 'epub', 'html', or 'rbk'"
+            ));
+        }
+    };
+    let exports_dir = state.engine.data_dir().join("exports");
+    let (path, out) = {
+        let grants = state.lock_fs_grants();
+        let verified_rpk = grants.verify_read_file(Path::new(rpk_path.trim()))?;
+        let verified_out = match output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(grants.verify_export_write_path(
+                Path::new(raw),
+                &exports_dir,
+                allowed_exts,
+            )?),
+            None => None,
+        };
+        (verified_rpk, verified_out)
+    };
     let engine = Arc::clone(&state.engine);
-    let path = PathBuf::from(rpk_path.trim());
-    let out = output_path
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .export_book_from_rpk(&path, &edition_id_or_index, &format, out.as_deref())
@@ -220,8 +268,10 @@ pub(crate) async fn import_rpk_book(
     rpk_path: String,
     edition_id_or_index: String,
 ) -> Result<CachedBookEntry, String> {
+    let path = state
+        .lock_fs_grants()
+        .verify_read_file(Path::new(rpk_path.trim()))?;
     let engine = Arc::clone(&state.engine);
-    let path = PathBuf::from(rpk_path.trim());
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .import_book_from_rpk(&path, &edition_id_or_index)
@@ -237,11 +287,13 @@ pub(crate) async fn install_codec_artifact(
     path: String,
     expected_sha256: Option<String>,
 ) -> Result<InstalledCodecInfo, String> {
+    let verified = state
+        .lock_fs_grants()
+        .verify_read_file(Path::new(path.trim()))?;
     let engine = Arc::clone(&state.engine);
-    let p = PathBuf::from(path.trim());
     tauri::async_runtime::spawn_blocking(move || {
         engine
-            .install_codec_artifact(&p, expected_sha256.as_deref())
+            .install_codec_artifact(&verified, expected_sha256.as_deref())
             .map_err(|e| e.to_string())
     })
     .await
@@ -290,11 +342,15 @@ pub(crate) async fn fetch_tier2_asset(
     rpk_path: Option<String>,
     edition_id: Option<String>,
 ) -> Result<FetchedTier2Asset, String> {
-    let engine = Arc::clone(&state.engine);
-    let rpk = rpk_path
-        .map(|s| s.trim().to_owned())
+    let rpk = match rpk_path
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    {
+        Some(raw) => Some(state.lock_fs_grants().verify_read_file(Path::new(raw))?),
+        None => None,
+    };
+    let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .fetch_tier2_asset(
@@ -319,11 +375,15 @@ pub(crate) async fn fetch_tier3_facsimile_page(
     edition_id: Option<String>,
     facsimile_page: u32,
 ) -> Result<FetchedFacsimilePage, String> {
-    let engine = Arc::clone(&state.engine);
-    let rpk = rpk_path
-        .map(|s| s.trim().to_owned())
+    let rpk = match rpk_path
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    {
+        Some(raw) => Some(state.lock_fs_grants().verify_read_file(Path::new(raw))?),
+        None => None,
+    };
+    let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .fetch_tier3_facsimile_page(
@@ -467,11 +527,28 @@ pub(crate) fn export_book_annotations(
     title_override: Option<String>,
     author_override: Option<String>,
 ) -> Result<ExportedAnnotationsResult, String> {
-    let out = output_path
+    let allowed_exts: &[&str] = match format.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "json" => &["json"],
+        "md" | "markdown" => &["md", "markdown"],
+        other => {
+            return Err(format!(
+                "unsupported annotations export format '{other}'; expected 'md' or 'json'"
+            ));
+        }
+    };
+    let exports_dir = state.engine.data_dir().join("exports");
+    let out = match output_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    {
+        Some(raw) => Some(state.lock_fs_grants().verify_export_write_path(
+            Path::new(raw),
+            &exports_dir,
+            allowed_exts,
+        )?),
+        None => None,
+    };
     state
         .engine
         .export_book_annotations(
@@ -545,8 +622,12 @@ pub(crate) fn batch_assign_shelf(
 #[tauri::command]
 pub(crate) async fn bulk_import_folder(
     state: State<'_, AppState>,
-    request: BulkImportRequest,
+    mut request: BulkImportRequest,
 ) -> Result<BulkImportReport, String> {
+    let verified_dir = state
+        .lock_fs_grants()
+        .verify_read_dir(&request.folder_path, &[])?;
+    request.folder_path = verified_dir;
     let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine

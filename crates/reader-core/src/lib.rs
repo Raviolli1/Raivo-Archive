@@ -56,10 +56,13 @@ pub use epub::{
 };
 pub use error::ReaderCoreError;
 pub use formats::{
-    inspect_cbz_bytes, inspect_cbz_file, normalize_format_hint, parse_fb2_bytes, parse_fb2_file,
-    parse_readable_book_file, parse_readable_book_file_with_assets, parse_txt_bytes,
-    parse_txt_file, read_cbz_page_bytes, read_cbz_page_file, ComicPageInfo, ComicPagePayload,
-    ParsedComicBook,
+    inspect_cbz_bytes, inspect_cbz_file, is_safe_external_book_format, normalize_format_hint,
+    normalize_safe_book_extension, parse_fb2_bytes, parse_fb2_file, parse_readable_book_file,
+    parse_readable_book_file_with_assets, parse_txt_bytes, parse_txt_file, read_cbz_page_bytes,
+    read_cbz_page_file, sanitize_cached_book_extension, validate_external_book_file,
+    validate_external_book_path, validate_imported_book_magic, validate_local_directory_for_os,
+    ComicPageInfo, ComicPagePayload, ParsedComicBook, SAFE_BOOK_EXTENSIONS,
+    SAFE_EXTERNAL_BOOK_EXTENSIONS,
 };
 pub use library_import::{BulkImportCandidate, BulkImportReport, BulkImportRequest};
 pub use manifest::WorkMirrorSource;
@@ -103,7 +106,8 @@ pub use sync_backup::{
 pub use tantivy_p2p_vfs::{FacetBucket, SearchSort};
 pub use updater::{
     check_latest_github_release, download_and_verify_update, is_newer_version, parse_semver,
-    parse_sha256sums, DownloadedUpdate, UpdateCheckResult, DEFAULT_RELEASES_API_URL,
-    DEFAULT_RELEASES_PAGE_URL,
+    parse_sha256sums, validate_installer_filename_for_os, validate_staged_installer_for_os,
+    validate_trusted_release_asset_url, validate_trusted_release_page_url, DownloadedUpdate,
+    UpdateCheckResult, DEFAULT_RELEASES_API_URL, DEFAULT_RELEASES_PAGE_URL,
 };
 pub use wifi_sync::{WifiSyncServer, WifiSyncStatus};

@@ -7,6 +7,7 @@
 
 
 mod commands;
+mod fs_grants;
 mod platform;
 mod sample_library;
 
@@ -27,6 +28,7 @@ pub use commands::{
     build_starter_catalog_invite, CuratorImportPreview, StarterCatalogInfo, STARTER_CATALOG_ALIAS,
     STARTER_CATALOG_MIRROR_URL, STARTER_CATALOG_PACK_URL, STARTER_CATALOG_PUBKEY,
 };
+pub use fs_grants::{canonicalize_regular_local_file, normalize_save_target_path, FsPathGrants};
 pub use platform::{
     collect_launch_items_from_args, extract_openable_file_path, is_supported_open_file_path,
 };
@@ -40,6 +42,7 @@ pub struct AppState {
     pub engine: Arc<ReaderEngine>,
     pub pending_deep_links: Mutex<Vec<String>>,
     pub pending_open_files: Mutex<Vec<String>>,
+    pub fs_grants: Mutex<FsPathGrants>,
 }
 
 impl AppState {
@@ -51,6 +54,12 @@ impl AppState {
 
     pub(crate) fn lock_pending_open_files(&self) -> MutexGuard<'_, Vec<String>> {
         self.pending_open_files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn lock_fs_grants(&self) -> MutexGuard<'_, FsPathGrants> {
+        self.fs_grants
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -89,6 +98,18 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                if let Some(state) = window.try_state::<AppState>() {
+                    let mut grants = state.lock_fs_grants();
+                    for path in paths {
+                        if is_supported_open_file_path(path) {
+                            let _ = grants.grant_read_file(path);
+                        }
+                    }
+                }
+            }
+        })
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -119,10 +140,16 @@ pub fn run() {
             push_unique_paths(&mut initial_links, &arg_links);
             push_unique_paths(&mut initial_open_files, &arg_files);
 
+            let mut initial_grants = FsPathGrants::default();
+            for fp in &initial_open_files {
+                let _ = initial_grants.grant_read_file(Path::new(fp));
+            }
+
             app.manage(AppState {
                 engine: Arc::new(engine),
                 pending_deep_links: Mutex::new(initial_links),
                 pending_open_files: Mutex::new(initial_open_files),
+                fs_grants: Mutex::new(initial_grants),
             });
 
             let app_handle = app.handle().clone();
@@ -247,6 +274,7 @@ pub fn run() {
             commands::sources::list_published_shards,
             commands::sources::preview_publish_shard,
             commands::sources::publish_curator_shard,
+            commands::sources::pick_book_file,
             commands::sources::pick_folder_path,
             commands::sources::pick_catalog_file,
             commands::sources::pick_rpk_file,
@@ -396,6 +424,77 @@ mod tests {
         assert!(is_supported_open_file_path(Path::new("model.RNLM")));
         assert!(is_supported_open_file_path(Path::new("manga.cbz")));
         assert!(!is_supported_open_file_path(Path::new("archive.tar.gz")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_local_file_blocks_executables_scripts_quarantined_bins_and_bundles() {
+        let dir = std::env::temp_dir().join(format!(
+            "raivo-open-local-file-sec-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for ext in ["exe", "bat", "cmd", "msi", "command", "scpt", "sh", "bin", "html", "lnk"] {
+            let p = dir.join(format!("payload.{ext}"));
+            fs::write(&p, b"echo pwned").unwrap();
+            assert!(
+                platform::open_local_file(&p).is_err(),
+                "open_local_file must reject .{ext}"
+            );
+        }
+
+        let app_dir = dir.join("Evil.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        assert!(platform::open_local_file(&app_dir).is_err());
+
+        let disguised = dir.join("fake.djvu");
+        fs::write(&disguised, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        assert!(platform::open_local_file(&disguised).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_local_directory_blocks_macos_bundles_unc_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "raivo-open-local-dir-sec-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let app_bundle = dir.join("Trojan.app");
+        fs::create_dir_all(&app_bundle).unwrap();
+        assert!(platform::open_local_directory(&app_bundle).is_err());
+
+        let workflow = dir.join("Payload.workflow");
+        fs::create_dir_all(&workflow).unwrap();
+        assert!(platform::open_local_directory(&workflow).is_err());
+
+        let stealth = dir.join("looks_normal");
+        fs::create_dir_all(stealth.join("Contents")).unwrap();
+        fs::write(stealth.join("Contents").join("Info.plist"), b"<plist/>").unwrap();
+        assert!(platform::open_local_directory(&stealth).is_err());
+
+        assert!(platform::open_local_directory(Path::new(r"\\attacker.example\share")).is_err());
+        assert!(platform::open_local_directory(Path::new("//attacker.example/share")).is_err());
+
+        let regular = dir.join("not_a_dir.txt");
+        fs::write(&regular, b"hi").unwrap();
+        assert!(platform::open_local_directory(&regular).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_sub = dir.join("real_sub");
+            fs::create_dir_all(&real_sub).unwrap();
+            let link_sub = dir.join("link_sub");
+            symlink(&real_sub, &link_sub).unwrap();
+            assert!(platform::open_local_directory(&link_sub).is_err());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

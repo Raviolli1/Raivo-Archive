@@ -1,7 +1,52 @@
 export type ReaderTheme = 'paper' | 'sepia' | 'night';
 export type FontPreset = 'serif' | 'sans' | 'dyslexic' | 'cjk' | 'mono';
 export type ColumnWidth = 'narrow' | 'medium' | 'wide';
-export type ReaderMode = 'reflowable' | 'pdf' | 'cbz' | 'external';
+export type ReaderMode = 'reflowable' | 'pdf' | 'cbz' | 'external' | 'unsupported';
+
+/**
+ * Exact non-executable ebook format allowlist permitted for OS system-reader launch.
+ * Mirrors `reader_core::SAFE_EXTERNAL_BOOK_EXTENSIONS` (plus known ebook aliases).
+ */
+const SAFE_REFLOWABLE_FORMATS = new Set([
+  'rbk',
+  'rbook',
+  'epub',
+  'fb2',
+  'fb2.zip',
+  'txt',
+  'text',
+  'md',
+  'markdown',
+]);
+
+const SAFE_EXTERNAL_ONLY_FORMATS = new Set([
+  'djvu',
+  'djv',
+  'mobi',
+  'prc',
+  'azw3',
+  'azw',
+  'cbr',
+]);
+
+function normalizeFormatToken(fmtRaw: string): string {
+  const clean = fmtRaw.trim().replace(/^\.+/, '').toLowerCase();
+  if (!clean || clean.includes('..') || /[\\/\0\s]/.test(clean)) {
+    return '';
+  }
+  return clean;
+}
+
+/** Returns `true` only for verified non-executable ebook formats safe to open in a system viewer. */
+export function isSafeExternalBookFormat(fmtRaw: string): boolean {
+  const fmt = normalizeFormatToken(fmtRaw);
+  return (
+    fmt === 'pdf' ||
+    fmt === 'cbz' ||
+    SAFE_REFLOWABLE_FORMATS.has(fmt) ||
+    SAFE_EXTERNAL_ONLY_FORMATS.has(fmt)
+  );
+}
 
 export const PREFS_STORAGE_KEY = 'raivo.reader.prefs.v1';
 
@@ -84,21 +129,18 @@ export function saveReaderPrefs(
   }
 }
 
-/** Classifies a book file extension/format into the appropriate reader rendering mode. */
+/**
+ * Classifies a book file extension/format into the appropriate reader rendering mode.
+ *
+ * Unrecognized or non-book formats (including `.bin`, `.exe`, `.bat`, `.command`, `.scpt`, `.sh`,
+ * `.html`, etc.) resolve to `'unsupported'` rather than `'external'` so they are never offered
+ * for OS system-reader execution.
+ */
 export function detectReaderMode(fmtRaw: string): ReaderMode {
-  const fmt = fmtRaw.trim().toLowerCase();
+  const fmt = normalizeFormatToken(fmtRaw);
   if (fmt === 'pdf') return 'pdf';
   if (fmt === 'cbz') return 'cbz';
-  if (
-    fmt === 'rbk' ||
-    fmt === 'rbook' ||
-    fmt === 'epub' ||
-    fmt === 'fb2' ||
-    fmt === 'fb2.zip' ||
-    fmt === 'txt' ||
-    fmt === 'md'
-  ) {
-    return 'reflowable';
-  }
-  return 'external';
+  if (SAFE_REFLOWABLE_FORMATS.has(fmt)) return 'reflowable';
+  if (SAFE_EXTERNAL_ONLY_FORMATS.has(fmt)) return 'external';
+  return 'unsupported';
 }

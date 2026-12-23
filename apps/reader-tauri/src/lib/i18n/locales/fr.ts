@@ -311,6 +311,9 @@ export const fr: Messages = {
   'modal.reader.external_body':
     'Ce fichier {format} local vérifié est enregistré et partagé sur votre appareil. Ouvrez-le dans votre visionneuse système (SumatraPDF, Calibre, Okular, Evince, Aperçu) ou envoyez-le vers KOReader par Wi-Fi Sync.',
   'modal.reader.external_launched': 'Ouvert dans votre lecteur système par défaut.',
+  'modal.reader.unsupported_title': 'Format de fichier non pris en charge ({format})',
+  'modal.reader.unsupported_body':
+    'Par sécurité, les fichiers .{format} non reconnus ou non-ebook sont mis en quarantaine et ne peuvent pas être ouverts dans le lecteur système.',
   'modal.reader.zoom_fit': 'Ajuster',
   'publish.card_title': 'Publiez votre propre shard (5 minutes)',
   'publish.card_sub':

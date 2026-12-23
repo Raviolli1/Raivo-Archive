@@ -7,6 +7,7 @@
     shortCatalogLanguageName,
     type UiLocaleCode,
   } from '../i18n';
+  import { isSafeExternalBookFormat } from '../readerPrefs';
   import type {
     CachedBookEntry,
     CatalogDocument,
@@ -283,9 +284,11 @@
               <button class="btn btn-primary" onclick={() => onread(cached)}>
                 {t('discover.read_format', { format: cached.format.toUpperCase() })}
               </button>
-              <button class="btn btn-secondary" onclick={() => onopenexternal(cached)}>
-                {t('detail.open_system_reader')}
-              </button>
+              {#if isSafeExternalBookFormat(cached.format)}
+                <button class="btn btn-secondary" onclick={() => onopenexternal(cached)}>
+                  {t('detail.open_system_reader')}
+                </button>
+              {/if}
               <button class="btn btn-secondary" onclick={onopenwifi}>
                 {t('discover.ereader_btn')}
               </button>

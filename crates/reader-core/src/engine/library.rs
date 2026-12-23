@@ -11,11 +11,51 @@ impl ReaderEngine {
         language: Option<String>,
         year: Option<i64>,
     ) -> Result<CachedBookEntry, ReaderCoreError> {
+        let raw_str = source_path.to_string_lossy();
+        if raw_str.trim().is_empty()
+            || raw_str.starts_with(r"\\")
+            || raw_str.starts_with("//")
+            || raw_str.contains('\0')
+        {
+            return Err(ReaderCoreError::InvalidRequest(
+                "refusing to import empty or UNC/network file path".into(),
+            ));
+        }
+
+        let meta = fs::symlink_metadata(source_path).map_err(|_| {
+            ReaderCoreError::InvalidRequest(format!(
+                "source book file '{}' does not exist",
+                source_path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "refusing to import symlink or non-regular file '{}'",
+                source_path.display()
+            )));
+        }
+        if !crate::library_import::is_supported_import_path(source_path) {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "unsupported file type for '{}'; only verified ebook formats ({}) can be imported",
+                source_path.display(),
+                crate::formats::SAFE_BOOK_EXTENSIONS.join(", ")
+            )));
+        }
+        const MAX_IMPORT_BOOK_BYTES: u64 = 1024 * 1024 * 1024;
+        if meta.len() > MAX_IMPORT_BOOK_BYTES {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "book file '{}' exceeds maximum import size ({} bytes)",
+                source_path.display(),
+                MAX_IMPORT_BOOK_BYTES
+            )));
+        }
+
         let bytes = fs::read(source_path)?;
         let mut ext = normalize_format_hint("", source_path);
         if is_rbk_bytes(&bytes) {
             ext = "rbk".to_owned();
         }
+        crate::formats::validate_imported_book_magic(&bytes, &ext)?;
 
         let (resolved_title, resolved_author, resolved_lang, resolved_year, work_cluster_id) =
             resolve_local_book_metadata(&bytes, &ext, source_path, title, author, language, year);
@@ -1359,24 +1399,65 @@ impl ReaderEngine {
         read_cbz_page_file(&entry.file_path, page_index)
     }
 
-    /// Touches and returns the verified local filesystem path of a cached book so the desktop
-    /// shell can launch external binary formats (`.djvu`, `.mobi`, `.azw3`, `.cbr`, etc.)
-    /// in the user's preferred native system viewer.
+    /// Validates, touches, and returns the canonical local filesystem path of a cached book so the
+    /// desktop shell can safely launch allowed non-executable book formats (`.djvu`, `.mobi`,
+    /// `.azw3`, `.cbr`, `.pdf`, `.epub`, etc.) in the user's preferred native system viewer.
     pub fn book_file_path(&self, file_sha256: &str) -> Result<PathBuf, ReaderCoreError> {
-        let entry = lock_unpoisoned(&self.cache).touch(file_sha256)?;
-        if !entry.file_path.is_file() {
-            return Err(ReaderCoreError::InvalidRequest(format!(
-                "local book file '{}' is missing from disk",
-                entry.file_path.display()
-            )));
-        }
-        Ok(entry.file_path)
+        let mut cache = lock_unpoisoned(&self.cache);
+        let books_dir = cache.books_dir().to_path_buf();
+        let entry = cache
+            .get(file_sha256)
+            .ok_or_else(|| ReaderCoreError::BookNotFound(file_sha256.to_owned()))?
+            .clone();
+        let canonical =
+            crate::formats::validate_external_book_file(&entry.file_path, &books_dir, &entry.format)?;
+        cache.touch(file_sha256)?;
+        Ok(canonical)
     }
 
     /// Returns Base64-encoded bytes of a locally cached `.pdf` for the built-in PDF.js canvas reader.
+    ///
+    /// Strictly verifies that the entry is a cached PDF inside `books_dir`, is a regular
+    /// non-symlink file, fits within the safe IPC read bound, and starts with a `%PDF-` header so
+    /// this endpoint can never be abused to exfiltrate arbitrary non-PDF files.
     pub fn read_pdf_base64(&self, file_sha256: &str) -> Result<String, ReaderCoreError> {
-        let entry = lock_unpoisoned(&self.cache).touch(file_sha256)?;
-        let bytes = fs::read(&entry.file_path)?;
+        let (canonical_path, entry_sha) = {
+            let cache = lock_unpoisoned(&self.cache);
+            let books_dir = cache.books_dir().to_path_buf();
+            let entry = cache
+                .get(file_sha256)
+                .ok_or_else(|| ReaderCoreError::BookNotFound(file_sha256.to_owned()))?;
+            if !entry.format.eq_ignore_ascii_case("pdf") {
+                return Err(ReaderCoreError::InvalidRequest(format!(
+                    "book '{}' has format '{}', not 'pdf'",
+                    file_sha256, entry.format
+                )));
+            }
+            let canonical = crate::formats::validate_external_book_file(
+                &entry.file_path,
+                &books_dir,
+                "pdf",
+            )?;
+            (canonical, entry.file_sha256.clone())
+        };
+
+        const MAX_PDF_BASE64_BYTES: u64 = 256 * 1024 * 1024;
+        let meta = fs::metadata(&canonical_path)?;
+        if meta.len() > MAX_PDF_BASE64_BYTES {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "PDF exceeds maximum in-app IPC size ({MAX_PDF_BASE64_BYTES} bytes)"
+            )));
+        }
+
+        let bytes = fs::read(&canonical_path)?;
+        if !bytes.starts_with(b"%PDF-") {
+            return Err(ReaderCoreError::InvalidRequest(
+                "refusing to read cached book as PDF: file does not start with a valid %PDF- header"
+                    .into(),
+            ));
+        }
+
+        let _ = lock_unpoisoned(&self.cache).touch(&entry_sha);
         Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
@@ -1607,6 +1688,14 @@ impl ReaderEngine {
             let mut ext = normalize_format_hint("", &candidate.file_path);
             if is_rbk_bytes(&bytes) {
                 ext = "rbk".to_owned();
+            }
+            if let Err(err) = crate::formats::validate_imported_book_magic(&bytes, &ext) {
+                failed += 1;
+                warnings.push(format!(
+                    "Skipped '{}': {err}",
+                    candidate.file_path.display()
+                ));
+                continue;
             }
             let (resolved_title, resolved_author, resolved_lang, resolved_year, work_cluster_id) =
                 resolve_local_book_metadata(

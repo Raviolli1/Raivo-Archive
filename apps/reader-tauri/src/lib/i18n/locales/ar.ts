@@ -306,6 +306,9 @@ export const ar: Messages = {
   'modal.reader.external_body':
     'ملف {format} المحلي المتحقَّق منه محفوظ ويُشارَك على جهازك. افتحه في عارض النظام الافتراضي (SumatraPDF أو Calibre أو Okular أو Evince) أو أرسله إلى KOReader عبر مزامنة Wi-Fi.',
   'modal.reader.external_launched': 'تم الفتح في عارض النظام الافتراضي.',
+  'modal.reader.unsupported_title': 'صيغة ملف غير مدعومة ({format})',
+  'modal.reader.unsupported_body':
+    'لدواعي الأمان، يتم عزل ملفات .{format} غير المعروفة أو غير المخصصة للكتب الإلكترونية ولا يمكن فتحها في عارض النظام.',
   'modal.reader.zoom_fit': 'ملاءمة',
   'publish.card_title': 'انشر شريحتك الخاصة (في 5 دقائق)',
   'publish.card_sub':

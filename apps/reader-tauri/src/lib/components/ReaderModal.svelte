@@ -28,6 +28,7 @@
   import { renderMathInChapterHtml } from '../math';
   import {
     detectReaderMode,
+    isSafeExternalBookFormat,
     loadReaderPrefs,
     saveReaderPrefs,
     type ColumnWidth,
@@ -95,6 +96,7 @@
 
   const initialPrefs = loadReaderPrefs();
   const mode = $derived<ReaderMode>(rpkSource ? 'reflowable' : detectReaderMode(book.format));
+  const canOpenExternal = $derived<boolean>(!rpkSource && isSafeExternalBookFormat(book.format));
 
   let theme = $state<ReaderTheme>(initialPrefs.theme);
   let fontSize = $state<number>(initialPrefs.fontSize);
@@ -1189,6 +1191,12 @@
   }
 
   async function handleOpenExternal() {
+    if (!canOpenExternal) {
+      error = t('modal.reader.unsupported_body', {
+        format: (book.format || 'BIN').toUpperCase(),
+      });
+      return;
+    }
     launchingExternal = true;
     externalFeedback = null;
     error = null;
@@ -1631,7 +1639,7 @@
         ?
       </button>
 
-      {#if !rpkSource}
+      {#if canOpenExternal}
         <button
           class="btn btn-ghost btn-sm"
           disabled={launchingExternal}
@@ -2107,10 +2115,23 @@
         <div class="notice notice-error" style="max-width: 600px; margin: 0 auto 16px;">
           <span>{t('modal.reader.render_error', { error })}</span>
         </div>
-        <div style="text-align: center;">
-          <button class="btn btn-primary" disabled={launchingExternal} onclick={() => void handleOpenExternal()}>
-            {t('modal.reader.open_system')}
-          </button>
+        {#if canOpenExternal}
+          <div style="text-align: center;">
+            <button class="btn btn-primary" disabled={launchingExternal} onclick={() => void handleOpenExternal()}>
+              {t('modal.reader.open_system')}
+            </button>
+          </div>
+        {/if}
+      {:else if mode === 'unsupported'}
+        <div class="external-format-card">
+          <span class="tag tag-format" style="font-size: 0.9rem; margin-bottom: 10px;">
+            {(book.format || 'BIN').toUpperCase()}
+          </span>
+          <h2>{t('modal.reader.unsupported_title', { format: (book.format || 'BIN').toUpperCase() })}</h2>
+          <p>{t('modal.reader.unsupported_body', { format: (book.format || 'BIN').toUpperCase() })}</p>
+          <p class="mono" style="opacity: 0.75; margin-bottom: 18px;">
+            {formatBytes(book.size_bytes)} · sha256:{book.file_sha256.slice(0, 12)}…
+          </p>
         </div>
       {:else if mode === 'external'}
         <div class="external-format-card">

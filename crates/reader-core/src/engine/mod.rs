@@ -393,6 +393,7 @@ pub struct ReaderEngine {
     seedbox_config: Mutex<crate::seedbox::SeedboxConfig>,
     shard_cache: Mutex<HashMap<String, CachedCuratorSearcher>>,
     wifi_sync: Mutex<Option<WifiSyncServer>>,
+    last_verified_update: Mutex<Option<crate::updater::UpdateCheckResult>>,
     downloads: Arc<Mutex<HashMap<String, DownloadJob>>>,
     download_controls: Arc<Mutex<HashMap<String, Arc<DownloadControl>>>>,
     loopback_mode: bool,
@@ -454,6 +455,7 @@ impl ReaderEngine {
             seedbox_config: Mutex::new(seedbox_config),
             shard_cache: Mutex::new(HashMap::new()),
             wifi_sync: Mutex::new(None),
+            last_verified_update: Mutex::new(None),
             downloads: Arc::new(Mutex::new(HashMap::new())),
             download_controls: Arc::new(Mutex::new(HashMap::new())),
             loopback_mode,
@@ -666,12 +668,36 @@ impl ReaderEngine {
     ) -> Result<crate::updater::UpdateCheckResult, ReaderCoreError> {
         let socks5_proxy = self.resolve_http_proxy_policy()?;
         let api_url = api_url_override.unwrap_or(crate::updater::DEFAULT_RELEASES_API_URL);
-        crate::updater::check_latest_github_release(
+        let result = crate::updater::check_latest_github_release(
             env!("CARGO_PKG_VERSION"),
             api_url,
             socks5_proxy.as_deref(),
             Duration::from_secs(15),
-        )
+        )?;
+        if api_url_override.is_none() {
+            *lock_unpoisoned(&self.last_verified_update) = Some(result.clone());
+        }
+        Ok(result)
+    }
+
+    /// Returns the most recently verified official GitHub Release check (if checked within the
+    /// last hour), or fetches a fresh verified check directly from GitHub Releases.
+    ///
+    /// Used by native update installation so the installer URL, asset name, and checksums URL
+    /// are never accepted from untrusted WebView IPC inputs.
+    pub fn latest_verified_update_or_refresh(
+        &self,
+    ) -> Result<crate::updater::UpdateCheckResult, ReaderCoreError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(cached) = lock_unpoisoned(&self.last_verified_update).clone() {
+            if now.saturating_sub(cached.checked_at) <= 3600 {
+                return Ok(cached);
+            }
+        }
+        self.check_for_updates(None)
     }
 
     /// Downloads and strictly SHA-256-verifies the platform installer for `check` into

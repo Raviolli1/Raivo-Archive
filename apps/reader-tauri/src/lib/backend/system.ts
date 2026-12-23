@@ -167,14 +167,15 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
 }
 
 export async function installLatestUpdate(
-  update: UpdateCheckResult
+  update?: UpdateCheckResult
 ): Promise<UpdateInstallOutcome> {
   if (isTauriRuntime()) {
-    return invoke<UpdateInstallOutcome>('install_latest_update', { update });
+    return invoke<UpdateInstallOutcome>('install_latest_update');
   }
+  const tag = update?.latest_tag ?? 'latest';
   return {
     mode: 'opened_release_page',
-    message: `Opened GitHub Release ${update.latest_tag}.`,
+    message: `Opened GitHub Release ${tag}.`,
     installer_path: null,
     sha256_hex: null,
   };
@@ -187,6 +188,13 @@ export async function openReleasePage(url: string): Promise<void> {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
+
+export async function pickBookFile(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_book_file');
+  }
+  return null;
+}
 
 export async function pickFolderPath(title?: string): Promise<string | null> {
   if (isTauriRuntime()) {

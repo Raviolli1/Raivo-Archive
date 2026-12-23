@@ -40,8 +40,25 @@ pub(crate) fn get_wifi_sync_status(state: State<'_, AppState>) -> Result<Option<
 #[tauri::command]
 pub(crate) async fn update_settings(
     state: State<'_, AppState>,
-    settings: ReaderSettings,
+    mut settings: ReaderSettings,
 ) -> Result<AppStatusSnapshot, String> {
+    let current_storage = state.engine.status_snapshot().settings.books_storage_dir;
+    let cleaned_new = settings
+        .books_storage_dir
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .cloned();
+    if cleaned_new != current_storage {
+        if let Some(ref target_dir) = cleaned_new {
+            let current_effective = state.engine.effective_books_dir();
+            let verified = state
+                .lock_fs_grants()
+                .verify_storage_dir(target_dir, &current_effective)?;
+            settings.books_storage_dir = Some(verified);
+        } else {
+            settings.books_storage_dir = None;
+        }
+    }
     let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine
@@ -75,11 +92,21 @@ pub(crate) async fn set_books_storage_dir(
     new_dir: Option<String>,
     migrate_existing: bool,
 ) -> Result<StorageLocationUpdate, String> {
-    let engine = Arc::clone(&state.engine);
-    let parsed = new_dir
-        .map(|s| s.trim().to_owned())
+    let parsed = match new_dir
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    {
+        Some(raw) => {
+            let current_effective = state.engine.effective_books_dir();
+            let verified = state
+                .lock_fs_grants()
+                .verify_storage_dir(Path::new(raw), &current_effective)?;
+            Some(verified)
+        }
+        None => None,
+    };
+    let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .set_books_storage_dir(parsed, migrate_existing)
@@ -97,7 +124,7 @@ pub(crate) async fn pick_books_storage_folder(
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let current = state.engine.effective_books_dir();
-        tauri::async_runtime::spawn_blocking(move || {
+        let picked_path = tauri::async_runtime::spawn_blocking(move || {
             let mut builder = app
                 .dialog()
                 .file()
@@ -105,15 +132,18 @@ pub(crate) async fn pick_books_storage_folder(
             if current.is_dir() {
                 builder = builder.set_directory(&current);
             }
-            let picked = builder.blocking_pick_folder();
-            Ok(picked.and_then(|fp| {
-                fp.into_path()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-            }))
+            builder
+                .blocking_pick_folder()
+                .and_then(|fp| fp.into_path().ok())
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if let Some(p) = picked_path {
+            let canonical = state.lock_fs_grants().grant_storage_dir(&p)?;
+            Ok(Some(canonical.to_string_lossy().into_owned()))
+        } else {
+            Ok(None)
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -137,11 +167,20 @@ pub(crate) async fn export_reading_state_backup(
     passphrase: Option<String>,
     device_label: Option<String>,
 ) -> Result<BackupExportResult, String> {
-    let engine = Arc::clone(&state.engine);
-    let out = output_path
-        .map(|s| s.trim().to_owned())
+    let backups_dir = state.engine.data_dir().join("backups");
+    let out = match output_path
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    {
+        Some(raw) => Some(state.lock_fs_grants().verify_export_write_path(
+            Path::new(raw),
+            &backups_dir,
+            &["json"],
+        )?),
+        None => None,
+    };
+    let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .export_reading_state_backup(out.as_deref(), passphrase.as_deref(), device_label)
@@ -158,11 +197,15 @@ pub(crate) async fn import_reading_state_backup(
     raw_json: Option<String>,
     passphrase: Option<String>,
 ) -> Result<BackupImportReport, String> {
+    let verified_path = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => Some(state.lock_fs_grants().verify_read_file(Path::new(p))?),
+        None => None,
+    };
     let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(p) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = verified_path {
             engine
-                .import_reading_state_backup_file(Path::new(p), passphrase.as_deref())
+                .import_reading_state_backup_file(&p, passphrase.as_deref())
                 .map_err(|e| e.to_string())
         } else if let Some(raw) = raw_json.as_deref().filter(|s| !s.trim().is_empty()) {
             engine
@@ -177,28 +220,32 @@ pub(crate) async fn import_reading_state_backup(
 }
 
 #[tauri::command]
-pub(crate) async fn pick_backup_import_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+pub(crate) async fn pick_backup_import_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        tauri::async_runtime::spawn_blocking(move || {
-            let picked = app
-                .dialog()
+        let picked_path = tauri::async_runtime::spawn_blocking(move || {
+            app.dialog()
                 .file()
                 .set_title("Choose Raivo Reading State Backup (.json)")
                 .add_filter("Raivo Backup JSON", &["json"])
-                .blocking_pick_file();
-            Ok(picked.and_then(|fp| {
-                fp.into_path()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-            }))
+                .blocking_pick_file()
+                .and_then(|fp| fp.into_path().ok())
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        if let Some(p) = picked_path {
+            let canonical = state.lock_fs_grants().grant_read_file(&p)?;
+            Ok(Some(canonical.to_string_lossy().into_owned()))
+        } else {
+            Ok(None)
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = app;
+        let _ = (app, state);
         Err("File picker is only available on desktop platforms.".into())
     }
 }
@@ -254,12 +301,26 @@ pub(crate) fn import_nostr_sync_secret(
 }
 
 #[tauri::command]
-pub(crate) fn open_local_folder(path: String) -> Result<(), String> {
-    let dir = PathBuf::from(path.trim());
-    if !dir.is_dir() {
-        return Err(format!("Folder '{}' does not exist.", dir.display()));
+pub(crate) fn open_local_folder(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let data_dir = state.engine.data_dir();
+    let managed_roots = vec![
+        data_dir.join("published_shards"),
+        data_dir.join("exports"),
+        data_dir.join("backups"),
+    ];
+    let mut exact_allowed = vec![state.engine.effective_books_dir()];
+    for prof in state.engine.list_published_shards() {
+        if !prof.output_dir.as_os_str().is_empty() {
+            exact_allowed.push(prof.output_dir.clone());
+            exact_allowed.push(prof.output_dir.join("site"));
+        }
     }
-    open_local_directory(&dir)
+    let verified_dir = state.lock_fs_grants().verify_openable_folder(
+        Path::new(path.trim()),
+        &managed_roots,
+        &exact_allowed,
+    )?;
+    open_local_directory(&verified_dir)
 }
 
 #[tauri::command]
@@ -276,23 +337,40 @@ pub(crate) async fn check_for_updates(state: State<'_, AppState>) -> Result<Upda
 pub(crate) async fn install_latest_update(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    update: UpdateCheckResult,
 ) -> Result<UpdateInstallOutcome, String> {
+    let engine = Arc::clone(&state.engine);
+    let verified_update = tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .latest_verified_update_or_refresh()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     #[cfg(target_os = "windows")]
-    if update.direct_install_supported {
+    if verified_update.direct_install_supported {
         let engine = Arc::clone(&state.engine);
-        let check_clone = update.clone();
-        let downloaded = tauri::async_runtime::spawn_blocking(move || {
-            engine
+        let check_clone = verified_update.clone();
+        let (downloaded, verified_path) = tauri::async_runtime::spawn_blocking(move || {
+            let dl = engine
                 .download_update(&check_clone)
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            let updates_dir = engine.data_dir().join("updates");
+            let staged = reader_core::validate_staged_installer_for_os(
+                &dl.installer_path,
+                &updates_dir,
+                dl.checksum_verified,
+                "windows",
+            )
+            .map_err(|e| e.to_string())?;
+            Ok::<_, String>((dl, staged))
         })
         .await
         .map_err(|e| e.to_string())??;
 
         std::process::Command::new("msiexec.exe")
             .arg("/i")
-            .arg(&downloaded.installer_path)
+            .arg(&verified_path)
             .spawn()
             .map_err(|e| format!("failed to launch Windows MSI installer: {e}"))?;
 
@@ -302,63 +380,63 @@ pub(crate) async fn install_latest_update(
             app_handle.exit(0);
         });
 
-        let verified_note = if downloaded.checksum_verified {
-            "SHA-256 verified against SHA256SUMS.txt"
-        } else {
-            "downloaded from GitHub Releases"
-        };
         return Ok(UpdateInstallOutcome {
             mode: "windows_msi_launched".to_owned(),
             message: format!(
-                "Launched Raivo Archive v{} installer ({verified_note}). Closing app so Windows Installer can upgrade in place…",
+                "Launched Raivo Archive v{} installer (SHA-256 verified against SHA256SUMS.txt). Closing app so Windows Installer can upgrade in place…",
                 downloaded.version
             ),
-            installer_path: Some(downloaded.installer_path),
+            installer_path: Some(verified_path),
             sha256_hex: Some(downloaded.sha256_hex),
         });
     }
 
     #[cfg(target_os = "macos")]
-    if update.direct_install_supported {
+    if verified_update.direct_install_supported {
         let engine = Arc::clone(&state.engine);
-        let check_clone = update.clone();
-        let downloaded = tauri::async_runtime::spawn_blocking(move || {
-            engine
+        let check_clone = verified_update.clone();
+        let (downloaded, verified_path) = tauri::async_runtime::spawn_blocking(move || {
+            let dl = engine
                 .download_update(&check_clone)
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            let updates_dir = engine.data_dir().join("updates");
+            let staged = reader_core::validate_staged_installer_for_os(
+                &dl.installer_path,
+                &updates_dir,
+                dl.checksum_verified,
+                "macos",
+            )
+            .map_err(|e| e.to_string())?;
+            Ok::<_, String>((dl, staged))
         })
         .await
         .map_err(|e| e.to_string())??;
 
         std::process::Command::new("open")
-            .arg(&downloaded.installer_path)
+            .arg("--")
+            .arg(&verified_path)
             .spawn()
             .map_err(|e| format!("failed to open macOS DMG installer: {e}"))?;
 
-        let verified_note = if downloaded.checksum_verified {
-            "SHA-256 verified against SHA256SUMS.txt"
-        } else {
-            "downloaded from GitHub Releases"
-        };
         let _ = app;
         return Ok(UpdateInstallOutcome {
             mode: "macos_dmg_opened".to_owned(),
             message: format!(
-                "Opened Raivo Archive v{} disk image ({verified_note}). Drag Raivo Archive into Applications to finish updating.",
+                "Opened Raivo Archive v{} disk image (SHA-256 verified against SHA256SUMS.txt). Drag Raivo Archive into Applications to finish updating.",
                 downloaded.version
             ),
-            installer_path: Some(downloaded.installer_path),
+            installer_path: Some(verified_path),
             sha256_hex: Some(downloaded.sha256_hex),
         });
     }
 
-    let _ = (app, state);
-    open_allowed_release_url(&update.release_url)?;
+    let _ = app;
+    open_allowed_release_url(&verified_update.release_url)?;
     Ok(UpdateInstallOutcome {
         mode: "opened_release_page".to_owned(),
         message: format!(
             "Opened GitHub Release {} in your browser.",
-            update.latest_tag
+            verified_update.latest_tag
         ),
         installer_path: None,
         sha256_hex: None,

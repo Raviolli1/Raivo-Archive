@@ -11,6 +11,7 @@
     importSwarmTrackerCatalog,
     isTauriRuntime,
     pickExportSavePath,
+    pickFolderPath,
     previewSwarmTracker,
     publishCuratorToNostr,
     removeCuratorSubscription,
@@ -349,6 +350,15 @@
       newCuratorRelay = '';
       await onrefresh(true);
       onnotice({ kind: 'info', text: 'Curator subscription verified and saved.' });
+    } catch (err) {
+      onnotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  async function handlePickCuratorShardDir() {
+    try {
+      const picked = await pickFolderPath('Choose Local Search Shard Directory');
+      if (picked) newCuratorShardDir = picked;
     } catch (err) {
       onnotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     }
@@ -1289,7 +1299,16 @@
               </div>
               <div class="field">
                 <label for="cur-shard">Local Search Shard Dir</label>
-                <input id="cur-shard" dir="ltr" placeholder="/data/search_base_shard" bind:value={newCuratorShardDir} />
+                <div class="path-input-row">
+                  <input id="cur-shard" dir="ltr" placeholder="/data/search_base_shard" bind:value={newCuratorShardDir} />
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    onclick={() => void handlePickCuratorShardDir()}
+                  >
+                    {t('settings.browse')}
+                  </button>
+                </div>
               </div>
               <div class="field">
                 <label for="cur-relay">Nostr Relay</label>

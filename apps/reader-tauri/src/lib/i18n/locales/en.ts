@@ -307,6 +307,9 @@ export const en = {
   'modal.reader.external_body':
     'This verified local {format} file is cached and seeding on your device. Launch it in your OS viewer (SumatraPDF, Calibre, Okular, Evince, Preview) or send it directly to KOReader over Wi-Fi Sync.',
   'modal.reader.external_launched': 'Opened in your default system viewer.',
+  'modal.reader.unsupported_title': 'Unsupported File Format ({format})',
+  'modal.reader.unsupported_body':
+    'For security, unrecognized or non-ebook .{format} files are quarantined and cannot be launched in your operating system viewer.',
   'modal.reader.zoom_fit': 'Fit',
   'publish.card_title': 'Publish Your Own Shard (5 Minutes)',
   'publish.card_sub':

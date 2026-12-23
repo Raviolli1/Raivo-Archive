@@ -1,7 +1,6 @@
 //! Tauri v2 IPC commands for Zero-SSH Seedbox Mode (qBittorrent WebUI v2, Transmission RPC,
 //! rarest-first budget planning, direct tagged pushing, and 1-click `.zip` torrent pack export).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use reader_core::{
@@ -80,12 +79,20 @@ pub(crate) async fn export_seedbox_pack_zip(
     req: SeedboxPlanRequest,
     output_path: Option<String>,
 ) -> Result<SeedboxZipExportResult, String> {
-    let engine = Arc::clone(&state.engine);
-    let out = output_path
+    let exports_dir = state.engine.data_dir().join("exports");
+    let out = match output_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    {
+        Some(raw) => Some(state.lock_fs_grants().verify_export_write_path(
+            std::path::Path::new(raw),
+            &exports_dir,
+            &["zip"],
+        )?),
+        None => None,
+    };
+    let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .export_seedbox_pack_zip(&req, out)

@@ -311,6 +311,9 @@ export const ru: Messages = {
   'modal.reader.external_body':
     'Этот проверенный локальный файл {format} сохранён и раздаётся на вашем устройстве. Откройте его в системной программе (SumatraPDF, Calibre, Okular, Evince) или отправьте на KOReader через Wi-Fi Sync.',
   'modal.reader.external_launched': 'Открыто в системном приложении по умолчанию.',
+  'modal.reader.unsupported_title': 'Неподдерживаемый формат файла ({format})',
+  'modal.reader.unsupported_body':
+    'В целях безопасности неизвестные или не книжные файлы .{format} изолированы и не могут быть открыты в системном приложении.',
   'modal.reader.zoom_fit': 'По экрану',
   'publish.card_title': 'Опубликуйте свой шард (за 5 минут)',
   'publish.card_sub':

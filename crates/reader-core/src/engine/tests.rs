@@ -2058,3 +2058,80 @@
         assert!(pull.import_report.is_some());
         assert!(dst.list_shelves().contains(&"Baltic Classics".to_owned()));
     }
+
+    #[test]
+    fn import_local_book_and_read_pdf_base64_block_arbitrary_file_exfiltration() {
+        use base64::Engine as _;
+
+        let tmp = tempdir().unwrap();
+        let engine = ReaderEngine::open(tmp.path().join("app_data").as_path(), true).unwrap();
+
+        // 1. Arbitrary non-book files (e.g., SSH keys, .env) cannot be imported.
+        let secret_key = tmp.path().join("id_rsa");
+        fs::write(&secret_key, b"-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n").unwrap();
+        assert!(engine
+            .import_local_book(&secret_key, None, None, None, None)
+            .is_err());
+
+        let env_file = tmp.path().join(".env");
+        fs::write(&env_file, b"AWS_SECRET_ACCESS_KEY=hunter2\n").unwrap();
+        assert!(engine
+            .import_local_book(&env_file, None, None, None, None)
+            .is_err());
+
+        // 2. Secret file renamed with `.pdf` extension is rejected by %PDF- magic check.
+        let fake_pdf = tmp.path().join("secret.pdf");
+        fs::write(&fake_pdf, b"-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n").unwrap();
+        assert!(engine
+            .import_local_book(&fake_pdf, None, None, None, None)
+            .is_err());
+
+        // 3. UNC paths are rejected.
+        assert!(engine
+            .import_local_book(
+                Path::new(r"\\attacker.example\share\book.pdf"),
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err());
+
+        // 4. Symlinks are rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_txt = tmp.path().join("real.txt");
+            fs::write(&real_txt, b"Chapter 1\n\nValid text.").unwrap();
+            let link_txt = tmp.path().join("link.txt");
+            symlink(&real_txt, &link_txt).unwrap();
+            assert!(engine
+                .import_local_book(&link_txt, None, None, None, None)
+                .is_err());
+        }
+
+        // 5. Importing a valid TXT book works, and read_pdf_base64 refuses to read it as PDF.
+        let valid_txt = tmp.path().join("notes.txt");
+        fs::write(&valid_txt, b"Chapter 1\n\nA legitimate public-domain text.").unwrap();
+        let txt_entry = engine
+            .import_local_book(&valid_txt, None, None, None, None)
+            .unwrap();
+        assert!(engine.read_pdf_base64(&txt_entry.file_sha256).is_err());
+
+        // 6. Importing a valid %PDF- file succeeds and read_pdf_base64 returns its Base64 bytes,
+        //    but if the cached file is replaced with non-PDF bytes on disk, read_pdf_base64 rejects it.
+        let valid_pdf = tmp.path().join("paper.pdf");
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        fs::write(&valid_pdf, pdf_bytes).unwrap();
+        let pdf_entry = engine
+            .import_local_book(&valid_pdf, None, None, None, None)
+            .unwrap();
+        let b64 = engine.read_pdf_base64(&pdf_entry.file_sha256).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .unwrap();
+        assert_eq!(decoded, pdf_bytes);
+
+        fs::write(&pdf_entry.file_path, b"NOT-A-PDF-SECRET-CONTENT").unwrap();
+        assert!(engine.read_pdf_base64(&pdf_entry.file_sha256).is_err());
+    }

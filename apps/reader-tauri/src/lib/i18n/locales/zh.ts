@@ -296,6 +296,9 @@ export const zh: Messages = {
   'modal.reader.external_body':
     '该经过校验的本地 {format} 文件已缓存并在本机做种。可使用系统默认阅读器（SumatraPDF、Calibre、Okular、预览等）打开，或通过本地 Wi-Fi Sync 发送到 KOReader。',
   'modal.reader.external_launched': '已在系统默认阅读器中打开。',
+  'modal.reader.unsupported_title': '不支持的文件格式 ({format})',
+  'modal.reader.unsupported_body':
+    '出于安全考虑，无法识别或非电子书格式的 .{format} 文件已被隔离，不能在系统默认应用中打开。',
   'modal.reader.zoom_fit': '适应窗口',
   'publish.card_title': '发布你自己的书目分片（5 分钟上手）',
   'publish.card_sub':

@@ -3,6 +3,7 @@ import {
   DEFAULT_READER_PREFS,
   PREFS_STORAGE_KEY,
   detectReaderMode,
+  isSafeExternalBookFormat,
   loadReaderPrefs,
   saveReaderPrefs,
   type PersistedReaderPrefs,
@@ -69,14 +70,42 @@ describe('readerPrefs', () => {
     expect(loadReaderPrefs(store)).toEqual(prefs);
   });
 
-  it('classifies book formats into the expected reader mode', () => {
+  it('classifies book formats into the expected reader mode and blocks unsafe formats', () => {
     expect(detectReaderMode('PDF')).toBe('pdf');
     expect(detectReaderMode(' cbz ')).toBe('cbz');
-    for (const fmt of ['rbk', 'rbook', 'EPUB', 'fb2', 'fb2.zip', 'txt', 'md']) {
+    for (const fmt of ['rbk', 'rbook', 'EPUB', 'fb2', 'fb2.zip', 'txt', 'text', 'md', 'markdown']) {
       expect(detectReaderMode(fmt)).toBe('reflowable');
+      expect(isSafeExternalBookFormat(fmt)).toBe(true);
     }
-    for (const fmt of ['djvu', 'mobi', 'azw3', 'cbr', '']) {
+    for (const fmt of ['djvu', 'djv', 'mobi', 'prc', 'azw3', 'azw', 'cbr']) {
       expect(detectReaderMode(fmt)).toBe('external');
+      expect(isSafeExternalBookFormat(fmt)).toBe(true);
+    }
+    for (const unsafe of [
+      '',
+      'bin',
+      'exe',
+      '.EXE',
+      'bat',
+      'cmd',
+      'msi',
+      'ps1',
+      'vbs',
+      'js',
+      'hta',
+      'lnk',
+      'command',
+      'scpt',
+      'app',
+      'dmg',
+      'sh',
+      'desktop',
+      'html',
+      'svg',
+      '../evil.bat',
+    ]) {
+      expect(detectReaderMode(unsafe)).toBe('unsupported');
+      expect(isSafeExternalBookFormat(unsafe)).toBe(false);
     }
   });
 });

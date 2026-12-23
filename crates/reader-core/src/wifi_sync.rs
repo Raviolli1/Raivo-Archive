@@ -620,11 +620,11 @@ fn safe_download_filename(title: &str, ext: &str) -> String {
         .take(64)
         .collect();
     let stem = if slug.is_empty() { "book" } else { &slug };
-    let clean_ext: String = ext
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect();
-    let clean_ext = if clean_ext.is_empty() { "bin" } else { &clean_ext };
+    let clean_ext = if ext.trim().eq_ignore_ascii_case("html") {
+        "html"
+    } else {
+        crate::formats::sanitize_cached_book_extension(ext)
+    };
     format!("{stem}.{clean_ext}")
 }
 

@@ -4,6 +4,7 @@
     createLibraryShelf,
     deleteLibraryShelf,
     importLocalBook,
+    pickBookFile,
     pickFolderPath,
     renameLibraryShelf,
   } from '../backend';
@@ -21,6 +22,7 @@
     groupLibraryBooksBySeries,
     type LibrarySortMode,
   } from '../libraryTools';
+  import { isSafeExternalBookFormat } from '../readerPrefs';
   import { computeReadingPercent } from '../readerTools';
   import type {
     AppStatusSnapshot,
@@ -214,6 +216,15 @@
     }
   }
 
+  async function handlePickImportBook() {
+    try {
+      const picked = await pickBookFile();
+      if (picked) importPath = picked;
+    } catch (err) {
+      onnotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
   async function handlePickBulkFolder() {
     try {
       const picked = await pickFolderPath(t('library.bulk_pick_title'));
@@ -355,12 +366,22 @@
         <form class="form-grid" style="margin-top: 12px;" onsubmit={handleImportBook}>
           <div class="field">
             <label for="import-path">{t('library.import_path_label')}</label>
-            <input
-              id="import-path"
-              type="text"
-              placeholder="/path/to/book.rbk (.rpk, .epub, .pdf, .fb2, .cbz, .zdict, .rnlm)"
-              bind:value={importPath}
-            />
+            <div class="path-input-row">
+              <input
+                id="import-path"
+                type="text"
+                dir="ltr"
+                placeholder="/path/to/book.rbk (.rpk, .epub, .pdf, .fb2, .cbz, .zdict, .rnlm)"
+                bind:value={importPath}
+              />
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onclick={() => void handlePickImportBook()}
+              >
+                {t('settings.browse')}
+              </button>
+            </div>
           </div>
           <div class="field">
             <label for="import-title">{t('library.import_title_label')}</label>
@@ -690,13 +711,15 @@
                     {t('modal.reader.export_html')}
                   </button>
                 {/if}
-                <button
-                  type="button"
-                  class="btn btn-secondary"
-                  onclick={() => void onopenexternal(book)}
-                >
-                  {t('library.open_system')}
-                </button>
+                {#if isSafeExternalBookFormat(book.format)}
+                  <button
+                    type="button"
+                    class="btn btn-secondary"
+                    onclick={() => void onopenexternal(book)}
+                  >
+                    {t('library.open_system')}
+                  </button>
+                {/if}
                 {#if book.v2_infohash && enabledNostrNip35Count > 0}
                   <button
                     type="button"

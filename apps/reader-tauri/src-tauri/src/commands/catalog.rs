@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use manifest::{
@@ -126,10 +125,26 @@ pub(crate) fn add_curator_subscription(
         let pk = parse_ed25519_pubkey(trimmed).map_err(|e| e.to_string())?;
         GovernancePolicy::single_key(&pk)
     };
-    let shard_dir = req
+    let shard_dir = match req
         .local_shard_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let data_dir = state.engine.data_dir();
+            let managed = vec![
+                data_dir.join("published_shards"),
+                data_dir.join("imported_trackers"),
+            ];
+            Some(
+                state
+                    .lock_fs_grants()
+                    .verify_read_dir(std::path::Path::new(raw), &managed)?,
+            )
+        }
+        None => None,
+    };
     state
         .engine
         .upsert_curator(
@@ -180,21 +195,30 @@ pub(crate) async fn preview_curator_input(
         }
         if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("raivo://") {
             match parse_raivo_uri(trimmed).map_err(|e| e.to_string())? {
-                RaivoLink::Subscribe(invite) => {
+                RaivoLink::Subscribe(mut invite) => {
+                    invite.local_shard_dir = None;
                     let canonical_id = invite.canonical_id().map_err(|e| e.to_string())?;
                     Ok(CuratorImportPreview::SingleInvite {
                         canonical_id,
                         invite,
                     })
                 }
-                RaivoLink::PackInline(pack) => Ok(CuratorImportPreview::Pack {
-                    source_url: None,
-                    pack,
-                }),
+                RaivoLink::PackInline(mut pack) => {
+                    for c in &mut pack.curators {
+                        c.local_shard_dir = None;
+                    }
+                    Ok(CuratorImportPreview::Pack {
+                        source_url: None,
+                        pack,
+                    })
+                }
                 RaivoLink::PackUrl { url, .. } => {
-                    let pack = engine
+                    let mut pack = engine
                         .fetch_curator_pack_url(&url)
                         .map_err(|e| e.to_string())?;
+                    for c in &mut pack.curators {
+                        c.local_shard_dir = None;
+                    }
                     Ok(CuratorImportPreview::Pack {
                         source_url: Some(url),
                         pack,
@@ -202,15 +226,21 @@ pub(crate) async fn preview_curator_input(
                 }
             }
         } else if trimmed.starts_with('{') {
-            let pack = CuratorPack::from_json_str(trimmed).map_err(|e| e.to_string())?;
+            let mut pack = CuratorPack::from_json_str(trimmed).map_err(|e| e.to_string())?;
+            for c in &mut pack.curators {
+                c.local_shard_dir = None;
+            }
             Ok(CuratorImportPreview::Pack {
                 source_url: None,
                 pack,
             })
         } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            let pack = engine
+            let mut pack = engine
                 .fetch_curator_pack_url(trimmed)
                 .map_err(|e| e.to_string())?;
+            for c in &mut pack.curators {
+                c.local_shard_dir = None;
+            }
             Ok(CuratorImportPreview::Pack {
                 source_url: Some(trimmed.to_owned()),
                 pack,
@@ -226,8 +256,9 @@ pub(crate) async fn preview_curator_input(
 #[tauri::command]
 pub(crate) fn confirm_subscribe_invite(
     state: State<'_, AppState>,
-    invite: CuratorInvite,
+    mut invite: CuratorInvite,
 ) -> Result<Vec<CuratorSubscription>, String> {
+    invite.local_shard_dir = None;
     state
         .engine
         .subscribe_invite(invite)
@@ -237,9 +268,12 @@ pub(crate) fn confirm_subscribe_invite(
 #[tauri::command]
 pub(crate) fn confirm_import_curator_pack(
     state: State<'_, AppState>,
-    pack: CuratorPack,
+    mut pack: CuratorPack,
     selected_canonical_ids: Option<Vec<String>>,
 ) -> Result<PackImportReport, String> {
+    for c in &mut pack.curators {
+        c.local_shard_dir = None;
+    }
     state
         .engine
         .import_curator_pack(pack, selected_canonical_ids.as_deref())

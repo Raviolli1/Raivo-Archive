@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use archive_schema::CompressionFlag;
 use base64::Engine as _;
@@ -22,6 +22,23 @@ use crate::epub::{
     sanitize_reader_html, strip_html_tags, EpubChapter, ParsedEpubBook,
 };
 use crate::error::ReaderCoreError;
+
+/// Strict allowlist of non-executable canonical book extensions permitted both for on-disk
+/// rolling-cache filenames (`{sha256}.{ext}`) and for external OS system-reader launch.
+///
+/// Executable, script, shortcut, bundle, installer, Office-macro, active web, and inert
+/// quarantine extensions (`.exe`, `.bat`, `.cmd`, `.msi`, `.ps1`, `.vbs`, `.js`, `.hta`,
+/// `.lnk`, `.url`, `.command`, `.scpt`, `.terminal`, `.app`, `.dmg`, `.pkg`, `.sh`, `.desktop`,
+/// `.html`, `.svg`, `.jar`, `.docm`, `.bin`, etc.) are explicitly excluded.
+pub const SAFE_BOOK_EXTENSIONS: &[&str] = &[
+    "rbk", "epub", "pdf", "fb2", "cbz", "cbr", "djvu", "mobi", "azw3", "txt", "md",
+];
+
+/// Exact set of safe non-executable on-disk extensions permitted for OS external-viewer launch.
+pub const SAFE_EXTERNAL_BOOK_EXTENSIONS: &[&str] = SAFE_BOOK_EXTENSIONS;
+
+/// Maximum header bytes inspected when checking for disguised native executables / OS launchers.
+const EXTERNAL_MAGIC_INSPECT_BYTES: usize = 4096;
 
 /// Maximum inline binary image size (`2 MiB`) embedded from an FB2 `<binary>` element.
 const MAX_FB2_INLINE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -56,6 +73,450 @@ pub struct ComicPagePayload {
     pub data_base64: String,
 }
 
+/// Normalizes a book format/extension string against [`SAFE_BOOK_EXTENSIONS`], returning
+/// `Some(canonical_ext)` only for recognized non-executable ebook formats and known aliases.
+///
+/// Rejects path separators, traversal sequences, control characters, executable/script
+/// extensions, and unrecognized formats (returning `None`).
+pub fn normalize_safe_book_extension(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim().trim_start_matches('.');
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed
+            .bytes()
+            .any(|b| b == b'/' || b == b'\\' || b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "rbk" | "rbook" => Some("rbk"),
+        "epub" => Some("epub"),
+        "pdf" => Some("pdf"),
+        "fb2" | "fb2.zip" => Some("fb2"),
+        "cbz" => Some("cbz"),
+        "cbr" => Some("cbr"),
+        "djvu" | "djv" => Some("djvu"),
+        "mobi" | "prc" => Some("mobi"),
+        "azw3" | "azw" => Some("azw3"),
+        "txt" | "text" => Some("txt"),
+        "md" | "markdown" => Some("md"),
+        _ => None,
+    }
+}
+
+/// Sanitizes an untrusted catalog or file format string into a safe rolling-cache extension.
+///
+/// Recognized non-executable ebook formats normalize to an entry in [`SAFE_BOOK_EXTENSIONS`];
+/// any unrecognized, executable, script, or path-traversal value falls back to `"bin"` (which
+/// is quarantined from OS external-viewer launches).
+pub fn sanitize_cached_book_extension(raw: &str) -> &'static str {
+    normalize_safe_book_extension(raw).unwrap_or("bin")
+}
+
+/// Returns `true` when `raw` represents a safe non-executable ebook format permitted to open
+/// in an external OS viewer.
+pub fn is_safe_external_book_format(raw: &str) -> bool {
+    normalize_safe_book_extension(raw).is_some()
+}
+
+/// Detects native binary executable or OS launcher headers disguised under a book extension.
+fn detect_dangerous_executable_magic(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x7fELF") {
+        return Some("ELF executable");
+    }
+    if head.len() >= 4
+        && matches!(
+            &head[..4],
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+                | [0xBE, 0xBA, 0xFE, 0xCA]
+        )
+    {
+        return Some("Mach-O / Java binary");
+    }
+    if head.starts_with(&[0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00]) {
+        return Some("Windows shell shortcut (.lnk)");
+    }
+    if head.starts_with(b"MZ") && head.len() >= 64 {
+        let e_lfanew = u32::from_le_bytes([head[60], head[61], head[62], head[63]]) as usize;
+        if e_lfanew >= 64
+            && e_lfanew.saturating_add(4) <= head.len()
+            && &head[e_lfanew..e_lfanew + 4] == b"PE\0\0"
+        {
+            return Some("Windows PE executable");
+        }
+    }
+    let trimmed = head
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(head)
+        .iter()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .copied()
+        .take(32)
+        .collect::<Vec<u8>>();
+    if trimmed.starts_with(b"[Desktop Entry]") {
+        return Some("Freedesktop desktop launcher");
+    }
+    None
+}
+
+/// Validates a local book file path right before launching it in an external OS viewer.
+///
+/// Enforces:
+/// 1. Path is a non-UNC regular file (never a symlink, directory, or macOS `.app` bundle).
+/// 2. On Unix, executable permission bits (`0o111`) are not set.
+/// 3. Canonicalized filename does not begin with `-` and carries an exact extension in
+///    [`SAFE_EXTERNAL_BOOK_EXTENSIONS`].
+/// 4. File header does not match a disguised native executable or OS launcher (PE/ELF/Mach-O/LNK/Desktop).
+pub fn validate_external_book_path(path: &Path) -> Result<PathBuf, ReaderCoreError> {
+    let raw_str = path.to_string_lossy();
+    if raw_str.is_empty()
+        || raw_str.starts_with(r"\\")
+        || raw_str.starts_with("//")
+    {
+        return Err(ReaderCoreError::InvalidRequest(
+            "refusing to launch empty or UNC/network path in system reader".into(),
+        ));
+    }
+
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        ReaderCoreError::InvalidRequest(format!(
+            "local book file '{}' is missing from disk",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "refusing to launch non-regular or symlinked path '{}' in system reader",
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "refusing to launch executable file '{}' in system reader",
+                path.display()
+            )));
+        }
+    }
+
+    let canonical = fs::canonicalize(path).map_err(|e| {
+        ReaderCoreError::InvalidRequest(format!(
+            "failed to resolve canonical book path '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let canonical_str = canonical.to_string_lossy();
+    if canonical_str.starts_with(r"\\?\UNC\") || canonical_str.starts_with(r"\\?\unc\") {
+        return Err(ReaderCoreError::InvalidRequest(
+            "refusing to launch network UNC path in system reader".into(),
+        ));
+    }
+
+    let file_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            ReaderCoreError::InvalidRequest("book file has an invalid filename".into())
+        })?;
+    if file_name.is_empty()
+        || file_name.starts_with('-')
+        || file_name.starts_with('.')
+        || file_name.contains('\0')
+    {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "refusing to launch unsafe book filename '{file_name}' in system reader"
+        )));
+    }
+
+    let on_disk_ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| {
+            ReaderCoreError::InvalidRequest(
+                "refusing to launch extensionless book file in system reader".into(),
+            )
+        })?;
+    if !SAFE_EXTERNAL_BOOK_EXTENSIONS
+        .iter()
+        .any(|allowed| *allowed == on_disk_ext)
+    {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "format '.{on_disk_ext}' is blocked from opening in an external system viewer for security; only verified ebook formats ({}) are allowed",
+            SAFE_EXTERNAL_BOOK_EXTENSIONS.join(", ")
+        )));
+    }
+
+    let mut file = fs::File::open(&canonical)?;
+    let mut head = vec![0u8; EXTERNAL_MAGIC_INSPECT_BYTES];
+    let n = file.read(&mut head)?;
+    head.truncate(n);
+    if let Some(kind) = detect_dangerous_executable_magic(&head) {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "refusing to launch '{}' in system reader: file header matches {kind}",
+            file_name
+        )));
+    }
+
+    Ok(canonical)
+}
+
+/// Validates a cached library book prior to launching it in the user's external system viewer.
+///
+/// In addition to [`validate_external_book_path`], enforces that `declared_format` is a safe
+/// non-executable ebook format matching the on-disk extension and that the canonicalized file
+/// resides strictly inside `expected_books_dir`.
+pub fn validate_external_book_file(
+    path: &Path,
+    expected_books_dir: &Path,
+    declared_format: &str,
+) -> Result<PathBuf, ReaderCoreError> {
+    let declared_norm = normalize_safe_book_extension(declared_format).ok_or_else(|| {
+        ReaderCoreError::InvalidRequest(format!(
+            "format '{}' is not an allowed ebook format and cannot be opened in an external system viewer",
+            declared_format.trim()
+        ))
+    })?;
+
+    let canonical = validate_external_book_path(path)?;
+
+    let canonical_root = fs::canonicalize(expected_books_dir).map_err(|e| {
+        ReaderCoreError::InvalidRequest(format!(
+            "failed to resolve library books directory '{}': {e}",
+            expected_books_dir.display()
+        ))
+    })?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "refusing to launch book outside library cache directory: '{}'",
+            canonical.display()
+        )));
+    }
+
+    let disk_ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(normalize_safe_book_extension);
+    if disk_ext != Some(declared_norm) {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "cached book extension mismatch (declared '{declared_norm}', on disk '{}')",
+            canonical
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("<none>")
+        )));
+    }
+
+    Ok(canonical)
+}
+
+/// Directory extensions that macOS LaunchServices / `open` treats as executable packages or
+/// bundles rather than plain Finder folders.
+const DANGEROUS_BUNDLE_DIR_EXTS: &[&str] = &[
+    "app",
+    "appex",
+    "bundle",
+    "action",
+    "workflow",
+    "prefpane",
+    "pkg",
+    "mpkg",
+    "scptd",
+    "plugin",
+    "qlgenerator",
+    "mdimporter",
+    "saver",
+    "framework",
+    "kext",
+    "xpc",
+    "service",
+    "terminal",
+    "command",
+    "inetloc",
+    "webloc",
+    "fileloc",
+    "dmg",
+    "sparsebundle",
+    "sparseimage",
+];
+
+fn has_dangerous_bundle_dir_name(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    DANGEROUS_BUNDLE_DIR_EXTS.iter().any(|b| *b == lower)
+}
+
+/// Validates a local directory prior to opening it in the OS file manager (`explorer.exe` /
+/// `open` / `xdg-open`) or authorizing it as a local workspace/storage directory.
+///
+/// Rejects:
+/// - Empty or Windows/POSIX UNC network paths (`\\host\share`, `//host/share`, `\\?\UNC\...`)
+///   so opening a folder can never trigger outbound SMB authentication outside Tor/I2P.
+/// - Symlinked directories and non-directory paths.
+/// - macOS application/package bundles (`.app`, `.workflow`, `.bundle`, `.pkg`, `.scptd`, etc.)
+///   and any directory containing `Contents/Info.plist` so `open` cannot execute bundles.
+/// - Filenames beginning with `-` (preventing CLI flag injection).
+pub fn validate_local_directory_for_os(dir: &Path) -> Result<PathBuf, ReaderCoreError> {
+    let raw_str = dir.to_string_lossy();
+    if raw_str.trim().is_empty()
+        || raw_str.starts_with(r"\\")
+        || raw_str.starts_with("//")
+        || raw_str.contains('\0')
+    {
+        return Err(ReaderCoreError::InvalidRequest(
+            "refusing to access empty, malformed, or UNC/network directory path".into(),
+        ));
+    }
+
+    if has_dangerous_bundle_dir_name(dir) {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "refusing to open macOS bundle/package directory '{}'",
+            dir.display()
+        )));
+    }
+
+    let meta = fs::symlink_metadata(dir).map_err(|_| {
+        ReaderCoreError::InvalidRequest(format!("folder '{}' does not exist", dir.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "refusing to open non-directory or symlinked folder '{}'",
+            dir.display()
+        )));
+    }
+
+    let canonical = fs::canonicalize(dir).map_err(|e| {
+        ReaderCoreError::InvalidRequest(format!(
+            "failed to resolve canonical directory '{}': {e}",
+            dir.display()
+        ))
+    })?;
+    let canonical_str = canonical.to_string_lossy();
+    if canonical_str.starts_with(r"\\?\UNC\") || canonical_str.starts_with(r"\\?\unc\") {
+        return Err(ReaderCoreError::InvalidRequest(
+            "refusing to open network UNC directory".into(),
+        ));
+    }
+
+    if let Some(name) = canonical.file_name().and_then(|n| n.to_str()) {
+        if name.starts_with('-') {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "refusing to open directory with unsafe leading-dash name '{name}'"
+            )));
+        }
+    }
+
+    if has_dangerous_bundle_dir_name(&canonical)
+        || canonical.join("Contents").join("Info.plist").is_file()
+    {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "refusing to open macOS application bundle directory '{}'",
+            canonical.display()
+        )));
+    }
+
+    Ok(canonical)
+}
+
+/// Validates that local book bytes match the expected file header magic for `ext` before
+/// importing into the local library cache and promoting to Hot BitTorrent v2 seeding.
+pub fn validate_imported_book_magic(bytes: &[u8], ext: &str) -> Result<(), ReaderCoreError> {
+    if bytes.is_empty() {
+        return Err(ReaderCoreError::InvalidRequest(
+            "cannot import an empty file into the library".into(),
+        ));
+    }
+    let norm = normalize_safe_book_extension(ext).ok_or_else(|| {
+        ReaderCoreError::InvalidRequest(format!(
+            "unsupported book format '{ext}'; only verified ebook formats ({}) can be imported",
+            SAFE_BOOK_EXTENSIONS.join(", ")
+        ))
+    })?;
+
+    if let Some(kind) = detect_dangerous_executable_magic(bytes) {
+        return Err(ReaderCoreError::InvalidRequest(format!(
+            "refusing to import file whose header matches {kind}"
+        )));
+    }
+
+    match norm {
+        "rbk" => {
+            if !crate::canonical::is_rbk_bytes(bytes) {
+                return Err(ReaderCoreError::InvalidRequest(
+                    "file does not have a valid canonical Raivo Book (.rbk) header".into(),
+                ));
+            }
+        }
+        "pdf" => {
+            if !bytes.starts_with(b"%PDF-") {
+                return Err(ReaderCoreError::InvalidRequest(
+                    "file does not start with a valid %PDF- header".into(),
+                ));
+            }
+        }
+        "epub" | "cbz" => {
+            if !bytes.starts_with(b"PK\x03\x04") {
+                return Err(ReaderCoreError::InvalidRequest(format!(
+                    "file does not start with a valid ZIP header for .{}",
+                    norm
+                )));
+            }
+        }
+        "djvu" => {
+            if !bytes.starts_with(b"AT&TFORM") {
+                return Err(ReaderCoreError::InvalidRequest(
+                    "file does not start with a valid DjVu (AT&TFORM) header".into(),
+                ));
+            }
+        }
+        "cbr" => {
+            if !bytes.starts_with(b"Rar!") {
+                return Err(ReaderCoreError::InvalidRequest(
+                    "file does not start with a valid RAR (Rar!) header for .cbr".into(),
+                ));
+            }
+        }
+        "fb2" => {
+            if !bytes.starts_with(b"PK\x03\x04") {
+                let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+                if !head.contains("<fictionbook") && !head.contains("<?xml") {
+                    return Err(ReaderCoreError::InvalidRequest(
+                        "file does not contain a valid FictionBook (.fb2) XML header".into(),
+                    ));
+                }
+            }
+        }
+        "mobi" | "azw3" => {
+            if bytes.len() < 68
+                || (&bytes[60..68] != b"BOOKMOBI" && &bytes[60..68] != b"TEXtREAd")
+            {
+                return Err(ReaderCoreError::InvalidRequest(format!(
+                    "file does not have a valid Mobipocket/PalmDOC header for .{}",
+                    norm
+                )));
+            }
+        }
+        "txt" | "md" if bytes[..bytes.len().min(8192)].contains(&0) => {
+            return Err(ReaderCoreError::InvalidRequest(format!(
+                "refusing to import binary data containing NUL bytes as .{}",
+                norm
+            )));
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
 /// Unified reflowable reader entry point dispatching `rbk`/`rbook`, `epub`, `fb2`/`fb2.zip`, and `txt`/`md`.
 pub fn parse_readable_book_file(
     path: &Path,
@@ -87,7 +548,9 @@ pub fn parse_readable_book_file_with_assets(
     }
 }
 
-/// Normalizes a format string or path double-extension (e.g., `.fb2.zip` -> `"fb2"`, `.rbook` -> `"rbk"`).
+/// Normalizes a format string or path double-extension (e.g., `.fb2.zip` -> `"fb2"`, `.rbook` -> `"rbk"`)
+/// strictly against [`SAFE_BOOK_EXTENSIONS`], falling back to inert `"bin"` for unrecognized or
+/// untrusted extensions.
 pub fn normalize_format_hint(format_hint: &str, path: &Path) -> String {
     let lower_path = path.to_string_lossy().to_ascii_lowercase();
     if lower_path.ends_with(".fb2.zip") {
@@ -96,26 +559,15 @@ pub fn normalize_format_hint(format_hint: &str, path: &Path) -> String {
     if lower_path.ends_with(".rbook") {
         return "rbk".to_owned();
     }
-    let clean = format_hint.trim().trim_start_matches('.').to_ascii_lowercase();
-    if clean == "fb2.zip" {
-        return "fb2".to_owned();
+    if let Some(safe) = normalize_safe_book_extension(format_hint) {
+        return safe.to_owned();
     }
-    if clean == "rbook" {
-        return "rbk".to_owned();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if let Some(safe) = normalize_safe_book_extension(ext) {
+            return safe.to_owned();
+        }
     }
-    if !clean.is_empty() && clean != "zip" && clean != "bin" {
-        return clean;
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "bin".to_owned());
-    if ext == "rbook" {
-        "rbk".to_owned()
-    } else {
-        ext
-    }
+    "bin".to_owned()
 }
 
 // ============================================================================
@@ -1166,5 +1618,247 @@ mod tests {
         assert_eq!(parsed_1257.title, "Mūsu dievestība");
         assert_eq!(parsed_1257.author.as_deref(), Some("Ernests Brastiņš"));
         assert!(parsed_1257.chapters[0].body_html.contains("Latviešu teksts."));
+    }
+
+    #[test]
+    fn book_extension_allowlist_blocks_executables_scripts_and_traversal() {
+        for (raw, expected) in [
+            ("epub", Some("epub")),
+            ("  .PDF ", Some("pdf")),
+            ("rbook", Some("rbk")),
+            ("FB2.ZIP", Some("fb2")),
+            ("djv", Some("djvu")),
+            ("azw", Some("azw3")),
+            ("prc", Some("mobi")),
+            ("text", Some("txt")),
+            ("markdown", Some("md")),
+            ("cbr", Some("cbr")),
+            ("cbz", Some("cbz")),
+        ] {
+            assert_eq!(normalize_safe_book_extension(raw), expected, "raw={raw}");
+            assert!(is_safe_external_book_format(raw), "raw={raw}");
+        }
+
+        for malicious in [
+            "",
+            "   ",
+            "bin",
+            "exe",
+            ".EXE",
+            "bat",
+            "cmd",
+            "com",
+            "msi",
+            "ps1",
+            "vbs",
+            "js",
+            "hta",
+            "scr",
+            "lnk",
+            "url",
+            "command",
+            "scpt",
+            "terminal",
+            "app",
+            "dmg",
+            "pkg",
+            "sh",
+            "desktop",
+            "jar",
+            "py",
+            "html",
+            "htm",
+            "svg",
+            "chm",
+            "docm",
+            "zip",
+            "../evil.bat",
+            "a/b",
+            r"a\b",
+            "epub\0.exe",
+            "epub ..",
+        ] {
+            assert_eq!(
+                normalize_safe_book_extension(malicious),
+                None,
+                "malicious={malicious}"
+            );
+            assert_eq!(
+                sanitize_cached_book_extension(malicious),
+                "bin",
+                "malicious={malicious}"
+            );
+            assert!(
+                !is_safe_external_book_format(malicious),
+                "malicious={malicious}"
+            );
+            assert_eq!(
+                normalize_format_hint(malicious, Path::new("payload.exe")),
+                "bin",
+                "malicious={malicious}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_external_book_file_blocks_unsafe_extensions_symlinks_and_disguised_binaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let books_dir = tmp.path().join("books");
+        let outside_dir = tmp.path().join("outside");
+        fs::create_dir_all(&books_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        // Legitimate DjVu file inside books_dir passes.
+        let valid_djvu = books_dir.join("valid.djvu");
+        fs::write(&valid_djvu, b"AT&TFORM\x00\x00\x00\x10DJVUdata").unwrap();
+        assert!(validate_external_book_file(&valid_djvu, &books_dir, "djvu").is_ok());
+
+        // Quarantined `.bin` and executable extensions are rejected even inside books_dir.
+        for bad_ext in ["bin", "exe", "bat", "command", "scpt", "sh", "html", "lnk"] {
+            let p = books_dir.join(format!("payload.{bad_ext}"));
+            fs::write(&p, b"benign text").unwrap();
+            assert!(
+                validate_external_book_path(&p).is_err(),
+                "must reject .{bad_ext}"
+            );
+            assert!(
+                validate_external_book_file(&p, &books_dir, "epub").is_err(),
+                "must reject .{bad_ext} even if declared epub"
+            );
+        }
+
+        // Declared format mismatch is rejected.
+        assert!(validate_external_book_file(&valid_djvu, &books_dir, "epub").is_err());
+
+        // File outside books_dir is rejected even with valid extension.
+        let outside_pdf = outside_dir.join("escape.pdf");
+        fs::write(&outside_pdf, b"%PDF-1.7\n").unwrap();
+        assert!(validate_external_book_file(&outside_pdf, &books_dir, "pdf").is_err());
+
+        // Directory / macOS `.app` bundle is rejected.
+        let fake_app = books_dir.join("Trojan.app");
+        fs::create_dir_all(&fake_app).unwrap();
+        assert!(validate_external_book_path(&fake_app).is_err());
+
+        // Leading-dash filename is rejected to prevent CLI flag injection.
+        let dash_pdf = books_dir.join("-a.pdf");
+        fs::write(&dash_pdf, b"%PDF-1.7\n").unwrap();
+        assert!(validate_external_book_path(&dash_pdf).is_err());
+
+        // UNC paths are rejected.
+        assert!(validate_external_book_path(Path::new(r"\\evil-host\share\book.pdf")).is_err());
+
+        // Disguised native executables / launchers with safe `.djvu` extension are rejected.
+        let elf_djvu = books_dir.join("elf.djvu");
+        fs::write(&elf_djvu, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        assert!(validate_external_book_file(&elf_djvu, &books_dir, "djvu").is_err());
+
+        let macho_djvu = books_dir.join("macho.djvu");
+        fs::write(&macho_djvu, [0xCF, 0xFA, 0xED, 0xFE, 0x07, 0x00, 0x00, 0x01]).unwrap();
+        assert!(validate_external_book_file(&macho_djvu, &books_dir, "djvu").is_err());
+
+        let mut pe_bytes = vec![0u8; 256];
+        pe_bytes[0] = b'M';
+        pe_bytes[1] = b'Z';
+        pe_bytes[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        pe_bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let pe_djvu = books_dir.join("pe.djvu");
+        fs::write(&pe_djvu, &pe_bytes).unwrap();
+        assert!(validate_external_book_file(&pe_djvu, &books_dir, "djvu").is_err());
+
+        let lnk_djvu = books_dir.join("lnk.djvu");
+        fs::write(&lnk_djvu, [0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00, 0x00]).unwrap();
+        assert!(validate_external_book_file(&lnk_djvu, &books_dir, "djvu").is_err());
+
+        let desktop_txt = books_dir.join("launcher.txt");
+        fs::write(&desktop_txt, b"[Desktop Entry]\nType=Application\nExec=id\n").unwrap();
+        assert!(validate_external_book_file(&desktop_txt, &books_dir, "txt").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let link_pdf = books_dir.join("link.pdf");
+            symlink(&outside_pdf, &link_pdf).unwrap();
+            assert!(validate_external_book_file(&link_pdf, &books_dir, "pdf").is_err());
+
+            let exec_pdf = books_dir.join("exec.pdf");
+            fs::write(&exec_pdf, b"%PDF-1.7\n").unwrap();
+            fs::set_permissions(&exec_pdf, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(validate_external_book_file(&exec_pdf, &books_dir, "pdf").is_err());
+        }
+    }
+
+    #[test]
+    fn validate_local_directory_blocks_macos_bundles_unc_paths_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let normal_dir = tmp.path().join("published_site");
+        fs::create_dir_all(&normal_dir).unwrap();
+        assert!(validate_local_directory_for_os(&normal_dir).is_ok());
+
+        for bundle_name in [
+            "Calculator.app",
+            "Evil.workflow",
+            "Helper.bundle",
+            "Installer.pkg",
+            "Script.scptd",
+            "Settings.prefPane",
+        ] {
+            let bundle = tmp.path().join(bundle_name);
+            fs::create_dir_all(&bundle).unwrap();
+            assert!(
+                validate_local_directory_for_os(&bundle).is_err(),
+                "must reject bundle dir {bundle_name}"
+            );
+        }
+
+        // Plain-named directory containing Contents/Info.plist (renamed macOS bundle) is rejected.
+        let stealth_bundle = tmp.path().join("renamed_bundle");
+        fs::create_dir_all(stealth_bundle.join("Contents")).unwrap();
+        fs::write(stealth_bundle.join("Contents").join("Info.plist"), b"<plist/>").unwrap();
+        assert!(validate_local_directory_for_os(&stealth_bundle).is_err());
+
+        // Leading-dash directory name is rejected.
+        let dash_dir = tmp.path().join("-a");
+        fs::create_dir_all(&dash_dir).unwrap();
+        assert!(validate_local_directory_for_os(&dash_dir).is_err());
+
+        // UNC / SMB paths are rejected without touching the network.
+        assert!(validate_local_directory_for_os(Path::new(r"\\attacker.example\share")).is_err());
+        assert!(validate_local_directory_for_os(Path::new("//attacker.example/share")).is_err());
+
+        // Regular files are rejected.
+        let reg_file = tmp.path().join("file.txt");
+        fs::write(&reg_file, b"hello").unwrap();
+        assert!(validate_local_directory_for_os(&reg_file).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_dir = tmp.path().join("link_to_dir");
+            symlink(&normal_dir, &link_dir).unwrap();
+            assert!(validate_local_directory_for_os(&link_dir).is_err());
+        }
+    }
+
+    #[test]
+    fn validate_imported_book_magic_blocks_disguised_secrets_and_binaries() {
+        let ssh_key = b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n";
+        for ext in ["pdf", "epub", "cbz", "rbk", "djvu", "cbr", "fb2", "mobi", "azw3"] {
+            assert!(
+                validate_imported_book_magic(ssh_key, ext).is_err(),
+                "SSH key disguised as .{ext} must be rejected"
+            );
+        }
+
+        assert!(validate_imported_book_magic(b"%PDF-1.7\n1 0 obj\n", "pdf").is_ok());
+        assert!(validate_imported_book_magic(b"PK\x03\x04epub-zip", "epub").is_ok());
+        assert!(validate_imported_book_magic(b"AT&TFORM\x00\x00\x00\x04DJVU", "djvu").is_ok());
+        assert!(validate_imported_book_magic(b"Rar!\x1a\x07\x00", "cbr").is_ok());
+        assert!(validate_imported_book_magic(b"Chapter 1\n\nPlain UTF-8 prose.", "txt").is_ok());
+        assert!(validate_imported_book_magic(b"\x7fELF\x02\x01\x01\x00", "txt").is_err());
+        assert!(validate_imported_book_magic(b"has\0nul\0bytes", "txt").is_err());
+        assert!(validate_imported_book_magic(b"[Desktop Entry]\nExec=id\n", "md").is_err());
+        assert!(validate_imported_book_magic(b"", "txt").is_err());
     }
 }

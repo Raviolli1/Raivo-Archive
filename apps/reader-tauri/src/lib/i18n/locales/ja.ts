@@ -307,6 +307,9 @@ export const ja: Messages = {
   'modal.reader.external_body':
     'この検証済みローカル {format} ファイルは端末にキャッシュされシードされています。OS の既定ビューア（SumatraPDF、Calibre、Okular、プレビュー等）で開くか、Wi-Fi 同期で KOReader に送信してください。',
   'modal.reader.external_launched': '既定のシステムビューアで開きました。',
+  'modal.reader.unsupported_title': '未対応のファイル形式 ({format})',
+  'modal.reader.unsupported_body':
+    'セキュリティ上の理由から、未確認または電子書籍以外の .{format} ファイルは隔離されており、システムのビューアで開くことはできません。',
   'modal.reader.zoom_fit': '画面に合わせる',
   'publish.card_title': '独自のシャードを公開（5分で完了）',
   'publish.card_sub':

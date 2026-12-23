@@ -6,22 +6,12 @@ use tauri::{Emitter, Manager};
 use crate::AppState;
 
 pub(crate) fn open_allowed_release_url(url: &str) -> Result<(), String> {
-    let trimmed = url.trim();
-    let allowed_prefix = trimmed == "https://github.com/Raviolli1/Raivo-Archive"
-        || trimmed.starts_with("https://github.com/Raviolli1/Raivo-Archive/")
-        || trimmed == "https://raviolli1.github.io/Raivo-Archive"
-        || trimmed.starts_with("https://raviolli1.github.io/Raivo-Archive/");
-    let safe_chars = !trimmed.is_empty()
-        && trimmed.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-' | '_' | '~' | '#' | '?')
-        });
-    if !allowed_prefix || !safe_chars {
-        return Err("Refusing to open untrusted or malformed external URL.".into());
-    }
+    let validated =
+        reader_core::validate_trusted_release_page_url(url).map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", trimmed])
+            .args(["url.dll,FileProtocolHandler", &validated])
             .spawn()
             .map_err(|e| format!("failed to open browser: {e}"))?;
         Ok(())
@@ -29,7 +19,7 @@ pub(crate) fn open_allowed_release_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(trimmed)
+            .arg(&validated)
             .spawn()
             .map_err(|e| format!("failed to open browser: {e}"))?;
         Ok(())
@@ -37,7 +27,7 @@ pub(crate) fn open_allowed_release_url(url: &str) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(trimmed)
+            .arg(&validated)
             .spawn()
             .map_err(|e| format!("failed to open browser: {e}"))?;
         Ok(())
@@ -45,10 +35,24 @@ pub(crate) fn open_allowed_release_url(url: &str) -> Result<(), String> {
 }
 
 pub(crate) fn open_local_directory(dir: &Path) -> Result<(), String> {
+    let canonical =
+        reader_core::validate_local_directory_for_os(dir).map_err(|e| e.to_string())?;
+
     #[cfg(target_os = "windows")]
     {
+        // Strip extended-length verbatim drive prefix (`\\?\C:\...`) for explorer.exe while
+        // keeping UNC paths rejected (already blocked in `validate_local_directory_for_os`).
+        let launch_path = canonical
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .filter(|s| {
+                let bytes = s.as_bytes();
+                bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+            })
+            .map(PathBuf::from)
+            .unwrap_or(canonical);
         std::process::Command::new("explorer.exe")
-            .arg(dir)
+            .arg(&launch_path)
             .spawn()
             .map_err(|e| format!("failed to open Explorer: {e}"))?;
         Ok(())
@@ -56,7 +60,8 @@ pub(crate) fn open_local_directory(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(dir)
+            .arg("--")
+            .arg(&canonical)
             .spawn()
             .map_err(|e| format!("failed to open Finder: {e}"))?;
         Ok(())
@@ -64,7 +69,7 @@ pub(crate) fn open_local_directory(dir: &Path) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(dir)
+            .arg(&canonical)
             .spawn()
             .map_err(|e| format!("failed to open file manager: {e}"))?;
         Ok(())
@@ -72,10 +77,24 @@ pub(crate) fn open_local_directory(dir: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn open_local_file(path: &Path) -> Result<(), String> {
+    let canonical =
+        reader_core::validate_external_book_path(path).map_err(|e| e.to_string())?;
+
     #[cfg(target_os = "windows")]
     {
+        // Strip extended-length verbatim drive prefix (`\\?\C:\...`) for explorer.exe while
+        // keeping UNC paths rejected (already blocked in `validate_external_book_path`).
+        let launch_path = canonical
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .filter(|s| {
+                let bytes = s.as_bytes();
+                bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+            })
+            .map(PathBuf::from)
+            .unwrap_or(canonical);
         std::process::Command::new("explorer.exe")
-            .arg(path)
+            .arg(&launch_path)
             .spawn()
             .map_err(|e| format!("failed to open book in system reader: {e}"))?;
         Ok(())
@@ -83,7 +102,8 @@ pub(crate) fn open_local_file(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(path)
+            .arg("--")
+            .arg(&canonical)
             .spawn()
             .map_err(|e| format!("failed to open book in system reader: {e}"))?;
         Ok(())
@@ -91,20 +111,20 @@ pub(crate) fn open_local_file(path: &Path) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(path)
+            .arg(&canonical)
             .spawn()
             .map_err(|e| format!("failed to open book in system reader: {e}"))?;
         Ok(())
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = path;
+        let _ = canonical;
         Err("External system reader launch is only available on desktop platforms; use Wi-Fi Sync on mobile.".into())
     }
 }
 
 const SUPPORTED_OPEN_FILE_EXTS: &[&str] = &[
-    "rbk", "rbook", "rpk", "epub", "pdf", "fb2", "cbz", "cbr", "djvu", "mobi", "azw3", "txt",
+    "rbk", "rbook", "rpk", "epub", "pdf", "fb2", "cbz", "cbr", "djvu", "mobi", "azw3", "txt", "md",
     "zdict", "rnlm",
 ];
 
@@ -127,10 +147,15 @@ pub fn is_supported_open_file_path(path: &Path) -> bool {
         .any(|supported| *supported == lower_ext)
 }
 
-/// Parses a single OS launch argument or `file://` URL into an existing, supported local file path.
+/// Parses a single OS launch argument or `file://` URL into an existing, supported regular local file path.
 pub fn extract_openable_file_path(raw: &str, cwd: Option<&Path>) -> Option<String> {
     let trimmed = raw.trim().trim_matches('"');
-    if trimmed.is_empty() || trimmed.starts_with('-') {
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.contains('\0')
+    {
         return None;
     }
     if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("raivo://") {
@@ -153,12 +178,20 @@ pub fn extract_openable_file_path(raw: &str, cwd: Option<&Path>) -> Option<Strin
         }
     };
 
-    if !is_supported_open_file_path(&candidate) || !candidate.is_file() {
+    if !is_supported_open_file_path(&candidate) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
     }
 
-    let resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
-    Some(resolved.to_string_lossy().into_owned())
+    let resolved = fs::canonicalize(&candidate).ok()?;
+    let resolved_str = resolved.to_string_lossy();
+    if resolved_str.starts_with(r"\\?\UNC\") || resolved_str.starts_with(r"\\?\unc\") {
+        return None;
+    }
+    Some(resolved_str.into_owned())
 }
 
 /// Splits raw CLI / single-instance arguments into deduplicated `(raivo_deep_links, open_file_paths)`.
@@ -209,10 +242,23 @@ pub(crate) fn enqueue_and_emit_open_files(app: &tauri::AppHandle, files: Vec<Str
     if files.is_empty() {
         return;
     }
+    let mut granted_files = Vec::with_capacity(files.len());
     if let Some(state) = app.try_state::<AppState>() {
-        let mut guard = state.lock_pending_open_files();
-        push_unique_paths(&mut guard, &files);
+        {
+            let mut grants = state.lock_fs_grants();
+            for fp in &files {
+                if let Ok(canon) = grants.grant_read_file(Path::new(fp)) {
+                    granted_files.push(canon.to_string_lossy().into_owned());
+                }
+            }
+        }
+        if !granted_files.is_empty() {
+            let mut guard = state.lock_pending_open_files();
+            push_unique_paths(&mut guard, &granted_files);
+        }
     }
-    let _ = app.emit("raivo-open-files", &files);
-    focus_main_window(app);
+    if !granted_files.is_empty() {
+        let _ = app.emit("raivo-open-files", &granted_files);
+        focus_main_window(app);
+    }
 }

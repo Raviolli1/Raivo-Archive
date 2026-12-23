@@ -243,6 +243,11 @@ impl RollingCacheManager {
             for mut b in parsed.books {
                 if b.file_path.exists() {
                     b.seeding_active = false;
+                    let safe_fmt = crate::formats::sanitize_cached_book_extension(&b.format);
+                    if b.format != safe_fmt {
+                        b.format = safe_fmt.to_owned();
+                        healed_entities = true;
+                    }
                     b.shelves = normalize_label_list(b.shelves);
                     b.tags = normalize_label_list(b.tags);
                     if b.title.contains("&#") {
@@ -484,31 +489,49 @@ impl RollingCacheManager {
         session: &LibtorrentSession,
         opts: StorePromoteOptions,
     ) -> Result<(CachedBookEntry, Vec<String>), ReaderCoreError> {
-        let file_sha256 = opts.precomputed_sha256.unwrap_or_else(|| {
-            let mut sha = Sha256::new();
-            sha.update(bytes);
-            hex::encode(sha.finalize())
-        });
+        let file_sha256 = match opts.precomputed_sha256 {
+            Some(ref pre)
+                if pre.len() == 64 && pre.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                pre.to_ascii_lowercase()
+            }
+            _ => {
+                let mut sha = Sha256::new();
+                sha.update(bytes);
+                hex::encode(sha.finalize())
+            }
+        };
 
         let mut bep52 = Bep52Hasher::new();
         bep52.update(bytes);
         let bt2_merkle_root = bep52.finalize().map(hex::encode);
 
-        let clean_ext = format
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase();
-        let ext = if clean_ext.is_empty() {
-            "bin".to_owned()
-        } else {
-            clean_ext
-        };
+        // Strictly allowlist cached book extensions so untrusted catalog metadata can never
+        // write executable/script files (e.g. `.exe`, `.bat`, `.command`, `.scpt`, `.sh`) or
+        // traverse outside `book_dir`. Unrecognized formats are quarantined as inert `.bin`.
+        let ext = crate::formats::sanitize_cached_book_extension(&format).to_owned();
 
         let book_dir = self.cache_dir.join(&file_sha256[..2]).join(&file_sha256);
         fs::create_dir_all(&book_dir)?;
         let file_path = book_dir.join(format!("{file_sha256}.{ext}"));
+        if file_path.parent() != Some(book_dir.as_path()) {
+            return Err(ReaderCoreError::InvalidRequest(
+                "refusing to write cached book outside content-addressed directory".into(),
+            ));
+        }
         let tmp_path = book_dir.join(format!("{file_sha256}.{ext}.tmp"));
         fs::write(&tmp_path, bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
+        }
+        if fs::symlink_metadata(&file_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&file_path);
+        }
         fs::rename(&tmp_path, &file_path)?;
 
         // Promote to standalone BitTorrent v2 (BEP 52) torrent for Hot-tier background seeding
@@ -1537,5 +1560,126 @@ mod tests {
         let after_del = mgr.delete_shelf("Favorites").unwrap();
         assert!(!after_del.contains(&"Favorites".to_owned()));
         assert!(mgr.get(&dune.file_sha256).unwrap().shelves.is_empty());
+    }
+
+    #[test]
+    fn store_and_promote_quarantines_malicious_catalog_formats_and_heals_poisoned_index() {
+        let tmp = tempdir().unwrap();
+        let session = LibtorrentSession::new(&loopback_session_config()).unwrap();
+        let mut mgr = RollingCacheManager::open(tmp.path(), 50_000_000, false).unwrap();
+
+        for (idx, malicious_fmt) in [
+            "exe",
+            "bat",
+            "command",
+            "scpt",
+            "sh",
+            "app",
+            "html",
+            "../evil.bat",
+            "",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let payload = format!("malicious-catalog-payload-{idx}-{malicious_fmt}").into_bytes();
+            let (entry, _) = mgr
+                .store_and_promote(
+                    &payload,
+                    None,
+                    format!("Untrusted Book {idx}"),
+                    None,
+                    (*malicious_fmt).to_owned(),
+                    None,
+                    None,
+                    "open-access".into(),
+                    vec![],
+                    &session,
+                )
+                .unwrap();
+
+            assert_eq!(
+                entry.format, "bin",
+                "malicious format '{malicious_fmt}' must be quarantined as 'bin'"
+            );
+            assert_eq!(
+                entry.file_path.extension().and_then(|e| e.to_str()),
+                Some("bin"),
+                "cached file must use .bin extension, got {:?}",
+                entry.file_path
+            );
+            assert!(
+                entry.file_path.starts_with(mgr.books_dir()),
+                "cached file must remain inside books_dir"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&entry.file_path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o111, 0, "cached file must not be executable");
+            }
+            assert!(
+                crate::formats::validate_external_book_file(
+                    &entry.file_path,
+                    mgr.books_dir(),
+                    &entry.format
+                )
+                .is_err(),
+                "quarantined .bin file must be rejected by external book launcher"
+            );
+        }
+
+        // Simulate a legacy poisoned library_cache.json entry written before this fix.
+        let poisoned_sha = hex::encode(Sha256::digest(b"legacy-exe-payload"));
+        let poisoned_dir = mgr
+            .books_dir()
+            .join(&poisoned_sha[..2])
+            .join(&poisoned_sha);
+        fs::create_dir_all(&poisoned_dir).unwrap();
+        let poisoned_path = poisoned_dir.join(format!("{poisoned_sha}.exe"));
+        fs::write(&poisoned_path, b"not-a-book").unwrap();
+
+        let index_path = tmp.path().join("library_cache.json");
+        let mut index_file: CacheIndexFile =
+            serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+        index_file.books.push(CachedBookEntry {
+            file_sha256: poisoned_sha.clone(),
+            work_cluster_id: None,
+            title: "Poisoned Legacy Entry".into(),
+            author: None,
+            format: "exe".into(),
+            language: None,
+            year: None,
+            size_bytes: 10,
+            bt2_merkle_root: None,
+            v2_infohash: None,
+            v2_torrent_path: None,
+            file_path: poisoned_path.clone(),
+            acquired_at: 1,
+            last_accessed_at: 1,
+            pinned_by_user: false,
+            seeding_active: false,
+            bytes_uploaded: 0,
+            source_tier: "open-access".into(),
+            reading_status: ReadingStatus::Unread,
+            shelves: vec![],
+            tags: vec![],
+            series_name: None,
+            series_index: None,
+            isbn13: None,
+            doi: None,
+            metadata_updated_at: 0,
+        });
+        fs::write(&index_path, serde_json::to_vec_pretty(&index_file).unwrap()).unwrap();
+
+        let reopened = RollingCacheManager::open(tmp.path(), 50_000_000, false).unwrap();
+        let healed = reopened.get(&poisoned_sha).unwrap();
+        assert_eq!(healed.format, "bin");
+        assert!(crate::formats::validate_external_book_file(
+            &healed.file_path,
+            reopened.books_dir(),
+            &healed.format
+        )
+        .is_err());
     }
 }

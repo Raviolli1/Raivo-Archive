@@ -311,6 +311,9 @@ export const de: Messages = {
   'modal.reader.external_body':
     'Diese geprüfte lokale {format}-Datei ist zwischengespeichert und wird auf deinem Gerät geseedet. Öffne sie im Systemprogramm (SumatraPDF, Calibre, Okular, Evince, Vorschau) oder sende sie per WLAN-Sync an KOReader.',
   'modal.reader.external_launched': 'Im Standard-Systemprogramm geöffnet.',
+  'modal.reader.unsupported_title': 'Nicht unterstütztes Dateiformat ({format})',
+  'modal.reader.unsupported_body':
+    'Aus Sicherheitsgründen werden unbekannte oder Nicht-E-Book-Dateien (.{format}) isoliert und können nicht im System-Viewer geöffnet werden.',
   'modal.reader.zoom_fit': 'Einpassen',
   'publish.card_title': 'Eigenen Shard veröffentlichen (5 Minuten)',
   'publish.card_sub':
